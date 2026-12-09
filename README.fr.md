@@ -95,26 +95,25 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 ## Comment ça marche
 
 ```mermaid
-flowchart LR
-  subgraph you["Toi, sur ton Mac"]
-    UI["Interface web<br/>(127.0.0.1)"]
-  end
-  subgraph hub["SyS Hub"]
+flowchart TB
+  UI["Interface web · 127.0.0.1"] <--> HUB
+  subgraph HUB["SyS Hub · sur ton Mac"]
+    direction LR
     API["API JSON + SSE"] --> ENG["Moteur de workflows"]
     ENG --> DB[("SQLite<br/>lancements · journal")]
     ENG --> BR["Brains<br/>(dépôt Git)"]
   end
-  subgraph m1["Machine : dev"]
-    E1["entry.sh<br/>(liste blanche)"] --> C1["claude -p<br/>dans un worktree Git"]
+  HUB -- "SSH · clé restreinte · commandes fixes seulement" --> DEV & QA
+  subgraph DEV["Machine · dev"]
+    direction TB
+    E1["entry.sh<br/>liste blanche"] --> C1["claude -p<br/>dans un worktree Git"]
   end
-  subgraph m2["Machine : qa"]
-    E2["entry.sh<br/>(liste blanche)"] --> C2["claude -p<br/>dans un worktree Git"]
+  subgraph QA["Machine · qa"]
+    direction TB
+    E2["entry.sh<br/>liste blanche"] --> C2["claude -p<br/>dans un worktree Git"]
   end
-  UI <--> API
-  ENG -- "SSH, clé restreinte,<br/>commandes fixes seulement" --> E1
-  ENG -- "SSH, clé restreinte,<br/>commandes fixes seulement" --> E2
-  C1 -- "branche hub/xxxx" --> GIT[("Dépôt Git")]
-  GIT -- "même branche" --> C2
+  C1 -- "pousse la branche hub/…" --> GIT[("Dépôt Git")]
+  C2 -- "récupère la même branche" --> GIT
 ```
 
 1. Tu lances un workflow avec une tâche. Le moteur choisit une machine pour chaque étape selon ses capacités déclarées (`build`, `qa`…).

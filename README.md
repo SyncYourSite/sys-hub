@@ -95,26 +95,25 @@ forced command carries the orders, and a single journal records everything.
 ## How it works
 
 ```mermaid
-flowchart LR
-  subgraph you["You, on your Mac"]
-    UI["Web UI<br/>(127.0.0.1)"]
-  end
-  subgraph hub["SyS Hub"]
+flowchart TB
+  UI["Web UI · 127.0.0.1"] <--> HUB
+  subgraph HUB["SyS Hub · on your Mac"]
+    direction LR
     API["JSON API + SSE"] --> ENG["Workflow engine"]
     ENG --> DB[("SQLite<br/>runs · journal")]
     ENG --> BR["Brains<br/>(Git repo)"]
   end
-  subgraph m1["Machine: dev"]
-    E1["entry.sh<br/>(whitelist)"] --> C1["claude -p<br/>in a Git worktree"]
+  HUB -- "SSH · restricted key · fixed commands only" --> DEV & QA
+  subgraph DEV["Machine · dev"]
+    direction TB
+    E1["entry.sh<br/>whitelist"] --> C1["claude -p<br/>in a Git worktree"]
   end
-  subgraph m2["Machine: qa"]
-    E2["entry.sh<br/>(whitelist)"] --> C2["claude -p<br/>in a Git worktree"]
+  subgraph QA["Machine · qa"]
+    direction TB
+    E2["entry.sh<br/>whitelist"] --> C2["claude -p<br/>in a Git worktree"]
   end
-  UI <--> API
-  ENG -- "SSH, restricted key,<br/>fixed commands only" --> E1
-  ENG -- "SSH, restricted key,<br/>fixed commands only" --> E2
-  C1 -- "branch hub/xxxx" --> GIT[("Git remote")]
-  GIT -- "same branch" --> C2
+  C1 -- "pushes branch hub/…" --> GIT[("Git remote")]
+  C2 -- "fetches the same branch" --> GIT
 ```
 
 1. You launch a workflow with a task. The engine picks a machine for each step from its declared capabilities (`build`, `qa`…).
