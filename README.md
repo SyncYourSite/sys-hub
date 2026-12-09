@@ -3,6 +3,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/SyncYourSite/sys-hub/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/SyncYourSite/sys-hub/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Status: work in progress" src="https://img.shields.io/badge/status-work%20in%20progress-e5a23c">
   <img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-4cc9f0">
   <img alt="Node.js 22.18 or later" src="https://img.shields.io/badge/node-%E2%89%A5%2022.18-6dbb86">
