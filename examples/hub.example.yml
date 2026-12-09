@@ -1,0 +1,14 @@
+# Copie en hub.yml (à côté d'où tu lances `npm start`) — tout est optionnel.
+brains: ./brains          # dossier Brains (Markdown + infra/nodes.yml + projects/<p>/pipelines/*.yml)
+data: ./data              # base SQLite (WAL) et fichiers du hub
+host: 127.0.0.1           # ne change pas sans définir un jeton (le hub refuse de démarrer sinon)
+port: 8787
+transport: ssh            # ssh (réel) | local (tests et démo)
+poll_ms: 1000             # cadence de lecture du flux des agents
+health_ms: 60000          # cadence du health check des nœuds
+scripts: [scan]           # scripts de nœud autorisés dans les pipelines
+brains_repo: git@github.com:toi/brains.git   # cloné par chaque machine avec SES propres accès Git (le hub n'a aucun compte GitHub)
+github_owners: [toi, ton-agence]             # propriétaires GitHub que les machines ont le droit de cloner
+# token: ...              # ou variable HUB_TOKEN (à préférer)
+ssh:
+  control_dir: ./data/ssh # sockets ControlMaster

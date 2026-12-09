@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+HUB="${HUB_HOME:-$HOME/hub}"
+# sshd lance la commande forcée avec un PATH minimal: y ajouter où se trouvent claude (installeur natif) et Homebrew.
+# À la FIN: un PATH fourni explicitement garde la priorité. En tête, ~/.local/bin/claude (le vrai) passait devant le faux
+# claude des tests et de la démo sur toute machine où Claude Code est installé: vraies sessions, vrai usage.
+export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+read -r cmd a1 a2 _ <<<"${SSH_ORIGINAL_COMMAND:-}"
+bad() { echo "arguments invalides" >&2; exit 64; }
+# Journal d'audit local: tout ce que le moteur a demandé à ce nœud (sauf le suivi de routine). Visible via la commande `logs`.
+audit() {
+  local f="$HUB/audit.log"; mkdir -p "$HUB" 2>/dev/null || return 0
+  local c="${SSH_ORIGINAL_COMMAND:-}"; c="${c//[$'\n\r']/ }"
+  printf '%s %s\n' "$(date -u +%FT%TZ)" "${c:0:200}" >>"$f" 2>/dev/null || return 0
+  if [[ $(wc -c <"$f" 2>/dev/null || echo 0) -gt 1048576 ]]; then tail -n 2000 "$f" >"$f.tmp" && mv "$f.tmp" "$f"; fi
+}
+case "${cmd:-}" in status|tail|stderr|logs|health|preview-http|vscode-pipe|vscode-status|vscode-requests|github-status) ;; *) audit ;; esac
+id_ok() { [[ "${1:-}" =~ ^[A-Za-z0-9_-]{8,64}$ ]]; }
+case "${cmd:-}" in
+  start|status|cancel|push|cleanup)
+    id_ok "$a1" || bad
+    exec "$HUB/bin/run.sh" "$cmd" "$a1" ;;
+  preview-http)
+    id_ok "$a1" && [[ -z "${a2:-}" ]] || bad
+    exec "$HUB/bin/run.sh" preview-http "$a1" ;;
+  tail|stderr)
+    id_ok "$a1" && [[ "${a2:-0}" =~ ^[0-9]+$ ]] || bad
+    exec "$HUB/bin/run.sh" "$cmd" "$a1" "${a2:-0}" ;;
+  logs)
+    [[ -z "${a1:-}" || "$a1" =~ ^[0-9]{1,3}$ ]] || bad
+    tail -n "${a1:-200}" "$HUB/audit.log" 2>/dev/null || true ;;
+  mcp-apply)  exec "$HUB/bin/mcp-apply.sh" apply ;;
+  mcp-status) exec "$HUB/bin/mcp-apply.sh" status ;;
+  artifact)
+    id_ok "$a1" && [[ "${a2:-}" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || bad
+    exec "$HUB/bin/run.sh" artifact "$a1" "$a2" ;;
+  clone)
+    [[ "${a1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "${a2:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || bad
+    exec "$HUB/bin/clone.sh" "$a1" "$a2" ;;
+  sync)   exec "$HUB/bin/sync.sh" ;;
+  claude-login)
+    # Connexion du compte Claude de l'agent, pilotée depuis l'interface du hub: claude affiche un lien, l'humain colle le code
+    # reçu (stdin). Les jetons restent sur cette machine (~/.claude); le hub ne les voit jamais.
+    [[ -z "${a1:-}" ]] || bad
+    if [[ -n "${HUB_LOGIN_NOPTY:-}" ]] || ! command -v script >/dev/null 2>&1; then exec claude auth login --claudeai; fi
+    if script --version 2>/dev/null | grep -q util-linux; then
+      exec script -qfec "stty cols 2000 rows 40 2>/dev/null; exec claude auth login --claudeai" /dev/null
+    fi
+    exec script -q /dev/null claude auth login --claudeai ;;                       # script BSD (macOS)
+  vscode-install|vscode-start|vscode-stop|vscode-status|vscode-pipe|vscode-focus|vscode-requests)
+    # VS Code dans le navigateur (127.0.0.1 de cette machine); « pipe » relie une connexion du hub à son port, rien d'autre
+    [[ -z "${a1:-}" ]] || bad
+    exec "$HUB/bin/vscode.sh" "${cmd#vscode-}" ;;
+  github-install|github-status|github-login|github-cancel|github-token|github-logout|github-repos)
+    # compte GitHub de la machine (jeton gardé ici, jamais envoyé au hub); « token » lit le jeton sur stdin
+    [[ -z "${a1:-}" ]] || bad
+    exec "$HUB/bin/github.sh" "${cmd#github-}" ;;
+  health) [[ -z "${a1:-}" || "$a1" == deep ]] || bad
+          exec "$HUB/bin/health.sh" "${a1:-}" ;;
+  *) echo "commande refusée" >&2; exit 64 ;;
+esac

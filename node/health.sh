@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# État de santé du nœud, en JSON. Sans argument: aucun appel à l'API Anthropic.
+# Avec "deep": un claude -p minimal pour prouver que le login marche (consomme un peu d'usage).
+set -uo pipefail
+HUB="${HUB_HOME:-$HOME/hub}"; WORK="${WORK_HOME:-$HOME/work}"; BRAINS="${BRAINS_HOME:-$HOME/brains}"
+mode="${1:-}"
+to() { if command -v timeout >/dev/null 2>&1; then timeout "$@"; else shift; "$@"; fi; }
+
+ver=$(claude --version 2>/dev/null | head -1); ver=${ver:-absent}
+jqv=$(jq --version 2>/dev/null); gitv=$(git --version 2>/dev/null | awk '{print $3}')
+disk=$(df -Pk "$WORK" 2>/dev/null | awk 'NR==2{printf "%.1f", $4/1048576}')
+load=$(uptime | sed 's/.*load averages*: //' | awk '{gsub(",", ""); print $1}')   # Linux: "0.5, 0.6" / macOS: "0.5 0.6"
+brains=$(git -C "$BRAINS" rev-parse --short HEAD 2>/dev/null || echo none)
+
+mcp_hash=$(jq -r '.hash // "none"' "$HUB/mcp-state/state.json" 2>/dev/null || echo none)
+node_v=$(node --version 2>/dev/null || echo absent)
+npm_v=$(npm --version 2>/dev/null || echo absent)
+os=$( (. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-}") ); [[ -z "$os" ]] && os=$(sw_vers -productVersion 2>/dev/null | sed 's/^/macOS /'); os=${os:-inconnu}
+arch=$(uname -m 2>/dev/null || echo ?)
+virt=machine; dv=$(systemd-detect-virt 2>/dev/null || true)
+if [[ -f /.dockerenv || -f /run/.containerenv || "$dv" =~ ^(docker|podman)$ ]]; then virt=conteneur
+elif [[ "$dv" =~ ^(lxc|lxc-libvirt|systemd-nspawn|openvz)$ ]]; then virt=systeme
+elif [[ -n "$dv" && "$dv" != none ]]; then virt=vm; fi
+hostv=""; case "$(uname -r 2>/dev/null)" in *orbstack*) hostv=OrbStack ;; *microsoft*|*WSL*) hostv=WSL ;; esac
+cpus=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 0)
+mem=$(awk '/MemTotal/{printf "%.1f", $2/1048576}' /proc/meminfo 2>/dev/null); [[ -z "$mem" ]] && mem=$(sysctl -n hw.memsize 2>/dev/null | awk '{printf "%.1f", $1/1073741824}'); mem=${mem:-0}
+wts=$(ls -1 "$WORK/.wt" 2>/dev/null | wc -l | tr -d ' ')
+wt_list=$(ls -1 "$WORK/.wt" 2>/dev/null | grep -E '^[A-Za-z0-9_-]{8,64}$' | head -500 | jq -R . | jq -sc . 2>/dev/null); wt_list=${wt_list:-[]}
+
+repos='{}'
+for d in "$WORK"/*/; do
+  [[ -e "$d/.git" ]] || continue
+  n=$(basename "$d")
+  if to 10 git -C "$d" ls-remote --heads origin >/dev/null 2>&1; then s=ok; else s=ko; fi
+  repos=$(jq -c --arg n "$n" --arg s "$s" '.[$n]=$s' <<<"$repos")
+done
+
+# connexion du compte Claude: lecture locale (claude auth status), sans appel facturé. Le faux claude n'en a pas.
+auth='{}'
+if [[ "$ver" != absent && "$ver" != *lab-stub* ]]; then
+  a=$(to 15 claude auth status 2>/dev/null) || true
+  auth=$(jq -c '{loggedIn:(.loggedIn == true), method:(.authMethod // "none"), plan:(.subscriptionType // null)}' <<<"$a" 2>/dev/null) || auth='{}'
+  [[ -n "$auth" ]] || auth='{}'
+fi
+
+login=unknown
+if [[ "$mode" == deep ]]; then
+  if to 90 claude -p "réponds ok" --output-format json >/dev/null 2>&1; then login=ok; else login=ko; fi
+fi
+
+jq -nc --arg claude "$ver" --arg jq "${jqv:-absent}" --arg git "${gitv:-absent}" \
+  --arg disk "${disk:-0}" --arg load "${load:-0}" --arg brains "$brains" --arg login "$login" \
+  --arg mcp "$mcp_hash" --arg nodev "$node_v" --argjson repos "$repos" \
+  --arg npmv "$npm_v" --arg os "$os" --arg arch "$arch" --arg virt "$virt" --arg hostv "$hostv" --argjson wtl "$wt_list" --argjson auth "$auth" --arg cpus "${cpus:-0}" --arg mem "$mem" --arg wts "${wts:-0}" \
+  '{claude_version:$claude, jq:$jq, git:$git, disk_free_gb:($disk|tonumber), load:($load|tonumber? // 0),
+    brains_commit:$brains, claude_login:$login, mcp_hash:$mcp, node:$nodev, repos:$repos,
+    npm:$npmv, os:$os, arch:$arch, virt:$virt, host:$hostv, cpus:($cpus|tonumber? // 0), mem_gb:($mem|tonumber? // 0), workspaces:($wts|tonumber? // 0), wt_ids:$wtl, claude_auth:$auth}'

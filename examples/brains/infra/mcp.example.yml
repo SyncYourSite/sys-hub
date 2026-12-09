@@ -1,0 +1,27 @@
+# Config MCP — faite UNE fois ici, sur le hub. Le hub l'applique automatiquement sur toutes les machines
+# (au démarrage, quand tu modifies ce fichier, et quand une machine revient en ligne).
+#
+# Aucun secret dans ce fichier ni dans les Brains: seulement des références ${NOM}, résolues avec
+# ~/hub/mcp.env sur chaque machine (fichier local que tu remplis toi-même, chmod 600).
+# Et chaque machine garde le dernier mot: elle n'installe que ce que ~/hub/mcp.allow l'autorise
+# (sans ce fichier: uniquement « brains »).
+version: 1
+servers:
+  # Lecture seule des Brains depuis n'importe quelle machine. Aucun agent ne peut les écrire.
+  brains:
+    preset: brains
+    default: true            # attaché automatiquement à chaque run d'agent (désactivable par étape: mcp: none)
+
+  # Exemple de serveur local (stdio). Autorisation à ajouter sur la machine: « docs cmd npx » dans ~/hub/mcp.allow
+  # docs:
+  #   command: npx
+  #   args: ["-y", "@upstash/context7-mcp"]
+  #   default: false          # utilisé seulement par les étapes qui le demandent: mcp: [docs]
+  #   nodes: [dev-hub]        # optionnel: seulement ces machines
+
+  # Exemple de serveur distant (https obligatoire). Autorisation: « tracker host mcp.exemple.com »
+  # tracker:
+  #   type: http
+  #   url: https://mcp.exemple.com/v1
+  #   headers:
+  #     Authorization: "Bearer ${TRACKER_TOKEN}"   # TRACKER_TOKEN=... dans ~/hub/mcp.env de la machine

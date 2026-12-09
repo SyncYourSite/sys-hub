@@ -1,0 +1,46 @@
+# Lab (phase mécanique): demo-live du hub, verdict QA échec puis succès pour tester la boucle entre deux machines.
+# Le faux claude joue une vraie session: sous-agent Explore, Write, Update (diff), Bash, guide de relecture (.hub/review.json).
+# À la porte « review », le hub démarre l'application (npm run demo, données de démo) sur la machine qa et ouvre le navigateur.
+name: lab-stub
+repo: demo
+steps:
+  - { id: task,   type: input,  ui: { x: 30,  y: 170 } }
+  - id: build
+    role: build
+    node_cap: build
+    push: true
+    tools: [Edit, "Bash(git *)"]
+    ui: { x: 370, y: 170 }
+    prompt: |
+      STUB say Je lis la tâche et je prépare la page.
+      STUB agent Explore|Repérer la navigation et les pages existantes|3
+      STUB write contact.html <!doctype html>\n<html lang="fr"><head><meta charset="utf-8"><title>Contact</title></head>\n<body><h1>Contact</h1><nav><a href="index.html">Accueil</a></nav>\n<form id="f"><input name="from" placeholder="Nom"> <input name="email" type="email" placeholder="E-mail"> <textarea name="text" placeholder="Message"></textarea> <button>Envoyer</button></form>\n<p id="ok"></p>\n<script src="contact.js"></script></body></html>
+      STUB write contact.js document.getElementById('f').addEventListener('submit', async (e) => {\n  e.preventDefault();\n  const d = Object.fromEntries(new FormData(e.target));\n  const r = await fetch('/api/messages', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(d) });\n  document.getElementById('ok').textContent = r.ok ? 'Message envoyé, merci !' : 'E-mail invalide.';\n});
+      STUB edit index.html <a href="index.html">Accueil</a></nav>|<a href="index.html">Accueil</a> <a href="contact.html">Contact</a></nav>
+      STUB bash npm test 2>&1 | tail -n 6
+      STUB write .hub/review.json {"summary":"Nouvelle page Contact avec un formulaire (nom, e-mail, message) et un lien dans la navigation. Les messages arrivent dans l'API de démo.","open":"/contact.html","checklist":["Le lien Contact apparaît dans la navigation de l'accueil","Le formulaire refuse un e-mail invalide (ex: alice@)","Un message valide affiche « Message envoyé, merci ! »","Le nouveau message apparaît sur l'accueil après rechargement"],"accounts":[{"login":"demo@exemple.ch","password":"demo1234","role":"admin"}],"data":"3 messages de démo (Alice, Bruno, Chloé) chargés au démarrage par npm run demo."}
+      STUB commit Ajoute la page contact
+      STUB ask Quelle couleur pour le bouton d'envoi ?|bleu|vert
+  - id: test
+    role: qa
+    node_cap: qa
+    detach: true
+    verdict: .hub/verdict.json
+    ui: { x: 710, y: 60 }
+    prompt: |
+      STUB require contact.html
+      STUB say Je teste le parcours: le formulaire s'affiche et envoie.
+      STUB sleep 2
+      STUB verdict lab fail,pass
+  - { id: scan,   type: script, script: scan, node_cap: qa, detach: true, ui: { x: 710, y: 290 } }
+  - { id: review, type: gate,   ui: { x: 1050, y: 170 }, preview: { node_cap: qa } }
+  - { id: ship,   type: command, command: ship, ui: { x: 1390, y: 170 } }
+edges:
+  - { id: e_start,  from: task,   to: build,  label: "Implémente la page contact demandée.", handoff: { task: true } }
+  - { id: e_build,  from: build,  to: test,   label: "Teste le parcours modifié puis écris .hub/verdict.json.", handoff: { summary: true } }
+  - { id: e_fix,    from: test,   to: build,  when: fail, label: "Les tests échouent: {{from.test.summary}}", max: 3, then: stuck }
+  - { id: e_scan,   from: test,   to: scan,   when: pass, label: "Cherche des secrets dans le diff." }
+  - { id: e_leak,   from: scan,   to: build,  when: fail, label: "Le scan a trouvé un problème: {{from.scan.summary}}", max: 2, then: stuck }
+  - { id: e_review, from: scan,   to: review, when: pass, label: "Relecture humaine avant livraison." }
+  - { id: e_ship,   from: review, to: ship,   when: ok }
+  - { id: e_rework, from: review, to: build,  when: fix, label: "Correction demandée: {{human.comment}}", max: 2, then: stuck }

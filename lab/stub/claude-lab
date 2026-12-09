@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Faux `claude` du lab (phase « mécanique »): n'appelle AUCUNE API. Délègue au stub des tests (directives STUB).
+# Installé à la place du vrai claude par lab/claude-mode.sh <machine> stub; remis par ... real.
+D="$(dirname "$(readlink -f "$0")")"
+case "${1:-}" in --version) echo "0.0.0-lab-stub (Claude Code)"; exit 0 ;; esac
+# health deep: claude -p "réponds ok" --output-format json
+if [[ "${1:-}" == -p && "${3:-}" == --output-format && "${4:-}" == json ]]; then
+  echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'; exit 0
+fi
+exec node "$HOME/.local/share/lab-stub/claude.mjs" "$@"

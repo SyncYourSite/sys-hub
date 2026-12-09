@@ -1,0 +1,8 @@
+{
+  "accounts": [{ "login": "demo@exemple.ch", "password": "demo1234", "role": "admin" }],
+  "messages": [
+    { "from": "Alice Martin", "email": "alice@exemple.ch", "text": "Bonjour, quels sont vos horaires ?" },
+    { "from": "Bruno Keller", "email": "bruno@exemple.ch", "text": "Je n'arrive pas à me connecter." },
+    { "from": "Chloé Dubois", "email": "chloe@exemple.ch", "text": "Merci pour la livraison rapide !" }
+  ]
+}

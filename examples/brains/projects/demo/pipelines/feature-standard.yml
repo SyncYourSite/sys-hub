@@ -1,0 +1,20 @@
+# Pipeline de démonstration: build -> test -> scan -> relecture humaine -> livraison.
+# Les flèches portent la mission donnée à l'agent suivant ({{task}}, {{from.<étape>.summary}}, {{human.comment}}).
+name: feature-standard
+repo: demo
+steps:
+  - { id: task,   type: input,  ui: { x: 40,  y: 160 } }
+  - { id: build,  type: agent,  role: build, node_cap: build, push: true, tools: ["Edit", "Write", "Bash(git *)"], ui: { x: 380, y: 160 } }
+  - { id: test,   type: agent,  role: qa,    node_cap: qa,    detach: true, verdict: .hub/verdict.json, tools: ["Read", "Bash(npm test)"], ui: { x: 720, y: 60 } }
+  - { id: scan,   type: script, script: scan, node_cap: qa,   detach: true, ui: { x: 720, y: 270 } }
+  - { id: review, type: gate,   ui: { x: 1060, y: 160 } }
+  - { id: ship,   type: command, command: ship, ui: { x: 1400, y: 160 } }
+edges:
+  - { id: e_start,  from: task,   to: build,  label: "Implémente la tâche.", handoff: { task: true } }
+  - { id: e_build,  from: build,  to: test,   label: "Teste le parcours modifié. Écris .hub/verdict.json.", handoff: { summary: true } }
+  - { id: e_fix,    from: test,   to: build,  when: fail, label: "Les tests échouent: {{from.test.summary}}", max: 3, then: stuck }
+  - { id: e_scan,   from: test,   to: scan,   when: pass, label: "Cherche des secrets dans le diff." }
+  - { id: e_leak,   from: scan,   to: build,  when: fail, label: "Le scan a trouvé un problème: {{from.scan.summary}}", max: 2, then: stuck }
+  - { id: e_review, from: scan,   to: review, when: pass, label: "Relecture humaine avant livraison." }
+  - { id: e_ship,   from: review, to: ship,   when: ok }
+  - { id: e_rework, from: review, to: build,  when: fix, label: "Correction demandée: {{human.comment}}", max: 2, then: stuck }

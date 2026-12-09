@@ -1,0 +1,43 @@
+{
+  "name": "sys-hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-hosted control room for Claude Code agents: workflows across your machines over SSH, humans in the loop, no stored credentials.",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SyncYourSite/sys-hub.git"
+  },
+  "homepage": "https://github.com/SyncYourSite/sys-hub#readme",
+  "keywords": [
+    "claude-code",
+    "ai-agents",
+    "multi-agent",
+    "orchestration",
+    "workflow",
+    "ssh",
+    "human-in-the-loop",
+    "self-hosted",
+    "mcp"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/cli.ts serve",
+    "demo": "node --disable-warning=ExperimentalWarning src/cli.ts demo",
+    "test": "node --disable-warning=ExperimentalWarning --test --test-concurrency=1 test/*.test.ts",
+    "test:fast": "node --disable-warning=ExperimentalWarning --test --test-concurrency=1 --test-skip-pattern='Playwright' test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "hubctl": "node --disable-warning=ExperimentalWarning src/cli.ts"
+  },
+  "dependencies": {
+    "yaml": "^2.6.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0",
+    "@types/node": "^22.0.0",
+    "playwright-core": "^1.49.0"
+  }
+}

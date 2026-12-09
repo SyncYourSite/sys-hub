@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Faux « gh » (client GitHub) pour les tests: aucun accès réseau. État dans $STUB_STATE/gh.
+# Connexion par code: affiche un code, attend le fichier $STUB_STATE/gh/authorize (= « l'humain a autorisé sur github.com »).
+set -uo pipefail
+D="${STUB_STATE:-/tmp}/gh"; mkdir -p "$D"
+LOGIN=octo-stub
+case "${1:-} ${2:-}" in
+  "--version "*) echo "gh version 2.106.1 (stub)" ;;
+  "auth status") [[ -f "$D/hosts" ]] ;;
+  "auth login")
+    if printf '%s ' "$@" | grep -q -- '--with-token'; then
+      IFS= read -r tok || true
+      [[ "$tok" == *bad* ]] && { echo "error validating token" >&2; exit 1; }
+      echo "token" >"$D/hosts"; exit 0
+    fi
+    echo "! First copy your one-time code: ABCD-1234"
+    echo "Open this URL to continue in your web browser: https://github.com/login/device"
+    for _ in $(seq 1 600); do [[ -f "$D/authorize" ]] && { rm -f "$D/authorize"; echo "device" >"$D/hosts"; echo "✓ Logged in as $LOGIN"; exit 0; }; sleep 0.1; done
+    echo "error: device code expired" >&2; exit 1 ;;
+  "auth logout") rm -f "$D/hosts" ;;
+  "auth setup-git") echo "setup-git" >>"$D/calls" ;;
+  "api user") [[ -f "$D/hosts" ]] || exit 1; echo "$LOGIN" ;;
+  "api -i") [[ -f "$D/hosts" ]] || exit 1; printf 'HTTP/2.0 200 OK\r\nX-Oauth-Scopes: repo, read:org\r\n\r\n{"login":"%s"}\n' "$LOGIN" ;;
+  "repo list") [[ -f "$D/hosts" ]] || exit 1
+    echo '[{"nameWithOwner":"octo-stub/site-vitrine","description":"Site","isPrivate":false,"updatedAt":"2026-12-01T10:00:00Z"},{"nameWithOwner":"octo-stub/api","description":"API privée","isPrivate":true,"updatedAt":"2026-11-01T10:00:00Z"}]' ;;
+  "repo view") [[ -f "$D/hosts" && "${3:-}" == octo-stub/* ]] ;;
+  *) echo "gh (stub): commande non simulée: $*" >&2; exit 2 ;;
+esac

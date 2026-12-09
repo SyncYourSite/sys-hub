@@ -1,0 +1,16 @@
+# Config du hub pour le lab (lancée depuis le dossier du projet: npm start -- --config lab/hub.yml).
+# Les chemins sont relatifs à CE fichier: tout l'état du lab reste dans lab/.state (ignoré par git).
+brains: ./.state/hub-brains     # clone Git du dépôt brains.git du faux GitHub
+data: ./.state/hub-data
+host: 127.0.0.1
+port: 8790
+transport: ssh
+poll_ms: 1000
+health_ms: 30000
+scripts: [scan, preview]
+# Relecture humaine: le hub ouvre ton navigateur sur l'application de test dès qu'elle répond.
+review:
+  open_browser: true
+# Les machines voient le Mac (et donc le faux GitHub publié sur 127.0.0.1:2223) sous host.orb.internal
+brains_repo: ssh://git@host.orb.internal:2223/srv/git/brains.git
+github_owners: [labowner]

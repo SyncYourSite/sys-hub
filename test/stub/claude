@@ -1,0 +1,175 @@
+#!/usr/bin/env node
+// Faux `claude` pour les tests: n'appelle aucune API. Il lit des directives "STUB ..." dans le prompt (une par ligne),
+// écrit des fichiers / commits dans le worktree courant et émet un flux stream-json au format supposé par le hub.
+import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { join } from 'node:path';
+
+const args = process.argv.slice(2);
+const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
+const prompt = opt('-p') ?? '';
+const resume = opt('--resume');
+const allowed = (opt('--allowedTools') ?? '').split(',').filter(Boolean);
+const state = process.env.STUB_STATE ?? '/tmp';
+// connexion du compte (claude auth status | login): connecté par défaut; le fichier <STUB_STATE>/auth-out simule une machine
+// déconnectée. login affiche un lien comme le vrai claude, lit le code: sans « # » il le redemande, « bon-…#… » connecte,
+// tout autre code est refusé (sortie en erreur).
+if (args[0] === '--version' || args[0] === '-v') { process.stdout.write('2.1.0 (Claude Code) · faux claude de démo\n'); process.exit(0); }
+if (args[0] === 'auth') {
+  const out = join(state, 'auth-out');
+  if (args[1] === 'status') { process.stdout.write(JSON.stringify({ loggedIn: !existsSync(out), authMethod: existsSync(out) ? 'none' : 'claude.ai', apiProvider: 'firstParty' }, null, 2) + '\n'); process.exit(0); }
+  if (args[1] === 'login') {
+    const u = 'https://claude.ai/oauth/authorize?code=true&client_id=stub&response_type=code&state=st1';
+    process.stdout.write(`Opening browser to sign in…\r\nIf the browser didn't open, visit:\r\n\x1b]8;;${u}\x07${u}\x1b]8;;\x07\r\nPaste code here if prompted > `);
+    let buf = '';
+    const line = (c) => {
+      if (!c.includes('#')) { process.stdout.write(`${c}\r\r\nThat doesn't look like the full code. Copy all of it, including the # in the middle.\r\nPaste code here if prompted > `); return; }   // comme le vrai: redemande
+      if (c.startsWith('bon-')) { try { unlinkSync(out); } catch { /* déjà connecté */ } process.stdout.write('\r\nLogin successful.\r\n'); process.exit(0); }
+      process.stdout.write('\r\nOAuth error: Invalid code\r\n'); process.exit(1);
+    };
+    process.stdin.on('data', (d) => { buf += d.toString(); let m; while ((m = buf.match(/^([^\r\n]*)\r?\n?\r?/)) && /[\r\n]/.test(buf)) { buf = buf.slice(m[0].length); line(m[1]); } });
+    process.stdin.on('end', () => process.exit(1));
+  }
+} else {
+if (process.env.STUB_LOG) appendFileSync(process.env.STUB_LOG, JSON.stringify({ cwd: process.cwd(), args, mcpenv: process.env.MCP_TEST_VAR ?? null }) + '\n');
+
+const sessionId = resume ?? `sess-${randomBytes(4).toString('hex')}`;
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+// parent = id de l'appel Agent quand le message vient d'un sous-agent (parent_tool_use_id, comme le vrai claude)
+const say = (text, parent = null) => out({ type: 'assistant', message: { content: [{ type: 'text', text }] }, parent_tool_use_id: parent, session_id: sessionId });
+const tid = () => `toolu_${randomBytes(6).toString('hex')}`;
+const call = (name, input, result, o = {}) => {                  // un appel d'outil et son résultat, liés par l'id
+  const id = tid();
+  out({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] }, parent_tool_use_id: o.parent ?? null, session_id: sessionId });
+  out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: result, is_error: !!o.error }] }, parent_tool_use_id: o.parent ?? null, session_id: sessionId, ...(o.tur ? { tool_use_result: o.tur } : {}) });
+  return id;
+};
+// diff ligne à ligne minimal (LCS) pour produire un structuredPatch comme le vrai Edit
+function patch(before, after) {
+  const a = before.split('\n'), b = after.split('\n'), n = a.length, m = b.length;
+  const L = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = a[i] === b[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const lines = []; let i = 0, j = 0;
+  while (i < n || j < m) { if (i < n && j < m && a[i] === b[j]) { lines.push(' ' + a[i]); i++; j++; } else if (i < n && (j >= m || L[i + 1][j] >= L[i][j + 1])) { lines.push('-' + a[i]); i++; } else { lines.push('+' + b[j]); j++; } }
+  return [{ oldStart: 1, oldLines: n, newStart: 1, newLines: m, lines }];
+}
+const denials = [];
+let cost = 0.01;
+let exitCode = 0;
+
+out({ type: 'system', subtype: 'init', session_id: sessionId, cwd: process.cwd() });
+
+process.on('SIGINT', () => {
+  out({ type: 'result', subtype: 'error_during_execution', is_error: false, session_id: sessionId, total_cost_usd: cost, result: 'interrompu' });
+  process.exit(130);
+});
+
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const git = (...a) => execFileSync('git', ['-c', 'user.name=stub', '-c', 'user.email=stub@example.test', ...a], { stdio: 'pipe' }).toString();
+let asked = false;
+
+// reprise d'une session: l'agent retente les actions qui avaient été refusées (comme un vrai agent à qui on dit « tu es autorisé »)
+const pendingFile = join(state, `pending-${sessionId}`);
+const retried = [];
+if (resume && existsSync(pendingFile)) {
+  for (const rule of readFileSync(pendingFile, 'utf8').split('\n').filter(Boolean)) {
+    if (allowed.includes(rule)) { say(`exécuté: ${rule}`); mkdirSync('.hub', { recursive: true }); writeFileSync(`.hub/ran-${Buffer.from(rule).toString('hex').slice(0, 16)}`, rule); }
+    else retried.push(rule);
+  }
+  writeFileSync(pendingFile, retried.join('\n'));
+}
+
+say(`reçu: ${prompt.split('\n').filter(l => !l.startsWith('STUB ')).join(' ').slice(0, 1500)}`);
+
+for (const raw of prompt.split('\n')) {
+  if (!raw.startsWith('STUB ')) continue;
+  const [, cmd, ...rest] = raw.split(' ');
+  const arg = rest.join(' ');
+  switch (cmd) {
+    case 'say': say(arg); break;
+    case 'write': {                                   // STUB write <chemin> <contenu avec \n>
+      const [path, ...c] = rest;
+      const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+      if (dir) mkdirSync(dir, { recursive: true });
+      const content = c.join(' ').replace(/\\n/g, '\n');
+      writeFileSync(path, content);
+      call('Write', { file_path: path, content }, `File created successfully at: ${path}`);
+      break;
+    }
+    case 'edit': {                                    // STUB edit <chemin> <ancien>|<nouveau>   (\n permis)
+      const [path, ...c] = rest; const [from, to = ''] = c.join(' ').replace(/\\n/g, '\n').split('|');
+      const before = existsSync(path) ? readFileSync(path, 'utf8') : '';
+      if (!before.includes(from)) { call('Edit', { file_path: path, old_string: from, new_string: to }, `<tool_use_error>String to replace not found in file.</tool_use_error>`, { error: true }); break; }
+      const after = before.replace(from, to); writeFileSync(path, after);
+      call('Edit', { file_path: path, old_string: from, new_string: to }, `The file ${path} has been updated successfully.`, { tur: { filePath: path, oldString: from, newString: to, structuredPatch: patch(before, after) } });
+      break;
+    }
+    case 'bash': {                                    // STUB bash <commande>   (exécutée pour de vrai dans le worktree)
+      let res = ''; let error = false;
+      try { res = execFileSync('bash', ['-c', arg], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { error = true; res = `${e.stdout ?? ''}${e.stderr ?? ''}`.trim() || String(e.message); }
+      call('Bash', { command: arg, description: `Exécute ${arg.split(' ')[0]}` }, res.trimEnd() || '(aucune sortie)', { error });
+      break;
+    }
+    case 'agent': {                                   // STUB agent <type>|<description>|<nb d'outils>[|bg]
+      const [type, description = 'sous-tâche', n = '2', bg] = arg.split('|');
+      const id = tid(); const task = `t_${randomBytes(3).toString('hex')}`;
+      out({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Agent', input: { description, subagent_type: type, prompt: `${description} (lancé par le stub)`, ...(bg ? { run_in_background: true } : {}) } }] }, parent_tool_use_id: null, session_id: sessionId });
+      out({ type: 'system', subtype: 'task_started', task_id: task, tool_use_id: id, description, subagent_type: type, is_backgrounded: !!bg, session_id: sessionId });
+      say(`Je m'occupe de: ${description}.`, id);
+      for (let k = 0; k < Number(n); k++) {
+        if (k % 2 === 0) call('Read', { file_path: 'README.md' }, existsSync('README.md') ? readFileSync('README.md', 'utf8') : '(absent)', { parent: id });
+        else call('Grep', { pattern: 'contact', path: '.' }, 'contact.html', { parent: id });
+        await sleep(150);
+      }
+      const summary = `${description}: rien de bloquant (${n} outils).`;
+      out({ type: 'system', subtype: 'task_notification', task_id: task, tool_use_id: id, status: 'completed', summary, session_id: sessionId });
+      out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text: summary }] }] }, parent_tool_use_id: null, session_id: sessionId });
+      break;
+    }
+    case 'commit': {
+      git('add', '-A'); git('commit', '--allow-empty', '-m', arg || 'stub');
+      call('Bash', { command: `git add -A && git commit -m "${arg}"`, description: 'Commit' }, `[stub] ${arg}`);
+      break;
+    }
+    case 'verdict': {                                  // STUB verdict <clé> pass,fail,pass : le n-ième appel prend le n-ième
+      const [key, seq] = rest; const f = join(state, `verdict-${key}`);
+      const n = existsSync(f) ? Number(readFileSync(f, 'utf8')) : 0; writeFileSync(f, String(n + 1));
+      const list = seq.split(','); const v = list[Math.min(n, list.length - 1)];
+      mkdirSync('.hub', { recursive: true });
+      writeFileSync('.hub/verdict.json', JSON.stringify({ verdict: v, summary: `verdict ${v} (appel ${n + 1})` }));
+      break;
+    }
+    case 'ask': {                                      // STUB ask <question>|<option1>|<option2>
+      const [q, ...o] = arg.split('|'); mkdirSync('.hub', { recursive: true });
+      writeFileSync('.hub/question.json', JSON.stringify({ question: q, options: o.length ? o : undefined, context: 'contexte de test' }));
+      asked = true; break;
+    }
+    case 'deny': {                                     // STUB deny Bash(docker compose up)
+      if (allowed.includes(arg)) { say(`exécuté: ${arg}`); mkdirSync('.hub', { recursive: true }); writeFileSync(`.hub/ran-${Buffer.from(arg).toString('hex').slice(0, 16)}`, arg); }
+      else {
+        const m = arg.match(/^(\w+)\((.*)\)$/) ?? [null, arg, ''];
+        const input = m[1] === 'Bash' ? { command: m[2] } : { file_path: m[2] };
+        out({ type: 'system', subtype: 'permission_denied', tool_name: m[1], tool_input: input });
+        denials.push({ tool_name: m[1], tool_input: input });
+        appendFileSync(pendingFile, arg + '\n');
+      }
+      break;
+    }
+    case 'require': say(existsSync(arg) ? `fichier présent: ${arg}` : `fichier manquant: ${arg}`); break;
+    case 'sleep': await sleep(Number(arg) * 1000); break;
+    case 'cost': cost = Number(arg); break;
+    case 'ratelimit': out({ type: 'system', subtype: 'api_retry', error: 'rate_limit', attempt: 1 }); break;
+    case 'exit': exitCode = Number(arg); break;
+    case 'stderr': process.stderr.write(arg + '\n'); break;
+    case 'partial': process.stdout.write('{"type":"assistant","message":{"content":[{"type":"text","text":"ligne coupée'); await sleep(Number(rest[0] ?? 1) * 1000); process.stdout.write('"}]}}\n'); break;
+    default: say(`directive inconnue: ${cmd}`);
+  }
+}
+
+out({
+  type: 'result', subtype: exitCode === 0 ? 'success' : 'error', is_error: exitCode !== 0, session_id: sessionId,
+  total_cost_usd: cost, result: asked ? 'question posée' : `terminé (${sessionId})`, permission_denials: denials,
+});
+process.exit(exitCode);
+}

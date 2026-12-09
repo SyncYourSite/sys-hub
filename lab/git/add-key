@@ -1,0 +1,8 @@
+#!/bin/bash
+# add-key "<clé publique ssh>"  — équivalent lab de « Add deploy key » sur GitHub. Idempotent.
+set -euo pipefail
+key="${1:?clé publique attendue}"
+[[ "$key" =~ ^ssh-(ed25519|rsa)\ [A-Za-z0-9+/=]+(\ .*)?$ ]] || { echo "clé invalide" >&2; exit 2; }
+f=/srv/git/.ssh/authorized_keys
+grep -qxF -- "$key" "$f" || printf '%s\n' "$key" >> "$f"
+echo "clé ajoutée: ${key##* }"

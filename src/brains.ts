@@ -1,0 +1,121 @@
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { join, relative, basename } from 'node:path';
+import { parse as parseYaml, parseDocument } from 'yaml';
+import type { Db } from './db.ts';
+import type { NodeConf, RunRow } from './types.ts';
+import { redact } from './redactor.ts';
+
+const PIPE_ID = /^[a-z0-9][a-z0-9_-]*\/[a-z0-9][a-z0-9._-]*\.ya?ml$/;
+
+export function loadNodes(brainsDir: string): NodeConf[] {
+  const f = join(brainsDir, 'infra', 'nodes.yml');
+  if (!existsSync(f)) return [];
+  const y = parseYaml(readFileSync(f, 'utf8')) as any;
+  const out: NodeConf[] = [];
+  for (const n of y?.nodes ?? []) {
+    if (!n?.id || !/^[a-z0-9][a-z0-9_-]*$/.test(String(n.id))) throw new Error(`infra/nodes.yml: id invalide (${n?.id})`);
+    out.push({
+      id: String(n.id), host: n.host, ssh_port: n.ssh_port, user: n.user, key: n.key, admin_user: n.admin_user,
+      caps: Array.isArray(n.caps) ? n.caps.map(String) : [], max_parallel: Number(n.max_parallel ?? 2), local: n.local,
+    });
+  }
+  return out;
+}
+
+export function listRoles(brainsDir: string): Set<string> {
+  const d = join(brainsDir, 'global', 'claude', 'roles');
+  if (!existsSync(d)) return new Set();
+  return new Set(readdirSync(d).filter(f => f.endsWith('.md')).map(f => f.slice(0, -3)));
+}
+
+export function listPipelines(brainsDir: string): { id: string; project: string; file: string }[] {
+  const root = join(brainsDir, 'projects'); const out: { id: string; project: string; file: string }[] = [];
+  if (!existsSync(root)) return out;
+  for (const project of readdirSync(root)) {
+    const d = join(root, project, 'pipelines');
+    if (!existsSync(d)) continue;
+    for (const file of readdirSync(d)) if (/\.ya?ml$/.test(file)) out.push({ id: `${project}/${file}`, project, file });
+  }
+  return out;
+}
+
+function pipePath(brainsDir: string, id: string): string {
+  if (!PIPE_ID.test(id)) throw new Error('identifiant de pipeline invalide');
+  const [project, file] = id.split('/') as [string, string];
+  return join(brainsDir, 'projects', project, 'pipelines', file);
+}
+export function readPipeline(brainsDir: string, id: string): string {
+  const p = pipePath(brainsDir, id);
+  if (!existsSync(p)) throw new Error('pipeline introuvable');
+  return readFileSync(p, 'utf8');
+}
+export function writePipeline(brainsDir: string, id: string, text: string): void {
+  const p = pipePath(brainsDir, id);
+  mkdirSync(join(p, '..'), { recursive: true }); writeFileSync(p, text);
+}
+
+/** Le hub est le seul à écrire le journal dans Brains. */
+export function writeJournal(brainsDir: string, run: RunRow): string | null {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(run.repo)) return null;
+  const dir = join(brainsDir, 'projects', run.repo, 'journal');
+  mkdirSync(dir, { recursive: true });
+  const day = new Date(run.created_at).toISOString().slice(0, 10);
+  const file = join(dir, `${day}-${run.id}.md`);
+  const dens = run.denials ? (JSON.parse(run.denials) as { rule: string }[]).map(d => `- ${d.rule}`).join('\n') : '';
+  writeFileSync(file, redact([
+    `# Run ${run.id}`, '',
+    `- étape: ${run.step_id ?? '(hors pipeline)'} · rôle: ${run.role ?? '-'} · nœud: ${run.node_id ?? '-'}`,
+    `- branche: ${run.branch} · état: ${run.state} · coût: ${run.cost_usd ?? '?'} $`,
+    run.note ? `- note: ${run.note}` : '', '',
+    '## Résultat', run.result_text ?? '(aucun résumé)', '',
+    dens ? `## Autorisations refusées\n${dens}\n` : '',
+  ].filter(x => x !== undefined).join('\n')));
+  return file;
+}
+
+function* walk(dir: string): Generator<string> {
+  for (const e of readdirSync(dir)) {
+    if (e === '.git' || e === 'node_modules') continue;
+    const p = join(dir, e); const s = statSync(p);
+    if (s.isDirectory()) yield* walk(p); else if (e.endsWith('.md')) yield p;
+  }
+}
+
+export function indexBrains(db: Db, brainsDir: string): number {
+  if (!existsSync(brainsDir)) return 0;
+  let n = 0;
+  db.tx(() => {
+    try { db.run('DELETE FROM brains_fts'); } catch { /* FTS5 absent */ }
+    db.run('DELETE FROM brains_links');
+    for (const f of walk(brainsDir)) {
+      const rel = relative(brainsDir, f); const body = readFileSync(f, 'utf8');
+      const title = body.match(/^#\s+(.+)$/m)?.[1] ?? basename(f, '.md');
+      try { db.run('INSERT INTO brains_fts(path,title,body) VALUES(?,?,?)', rel, title, body); } catch { /* FTS5 absent */ }
+      for (const m of body.matchAll(/\[\[([^\]]+)\]\]/g)) db.run('INSERT INTO brains_links(src,dst) VALUES(?,?)', rel, m[1]!.trim());
+      n++;
+    }
+  });
+  return n;
+}
+
+export function searchBrains(db: Db, q: string, limit = 20) {
+  const terms = q.split(/\s+/).filter(Boolean).slice(0, 8).map(t => `"${t.replace(/"/g, '')}"`).join(' ');
+  if (!terms) return [];
+  try {
+    return db.all<{ path: string; title: string; snippet: string }>(
+      `SELECT path, title, snippet(brains_fts, 2, '[', ']', '…', 12) AS snippet FROM brains_fts WHERE brains_fts MATCH ? ORDER BY rank LIMIT ?`, terms, limit);
+  } catch { return []; }
+}
+
+/** Ajoute une machine à infra/nodes.yml en gardant les commentaires. Refuse un id déjà pris. */
+export function addNodeToYaml(brainsDir: string, node: Record<string, unknown> & { id: string }): void {
+  const f = join(brainsDir, 'infra', 'nodes.yml');
+  mkdirSync(join(brainsDir, 'infra'), { recursive: true });
+  const doc = parseDocument(existsSync(f) ? readFileSync(f, 'utf8') : 'nodes: []\n');
+  const list = doc.get('nodes');
+  const ids = (parseYaml(String(doc)) as any)?.nodes?.map((n: any) => String(n?.id)) ?? [];
+  if (ids.includes(node.id)) throw new Error(`la machine "${node.id}" existe déjà`);
+  if (list && typeof (list as any).add === 'function') doc.addIn(['nodes'], doc.createNode(node));
+  else doc.set('nodes', doc.createNode([node]));
+  writeFileSync(`${f}.tmp`, String(doc)); renameSync(`${f}.tmp`, f);
+}

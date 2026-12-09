@@ -1,0 +1,20 @@
+# Copie ce fichier en infra/nodes.yml dans ton dossier Brains.
+# Une entrée = une machine qui a déjà son propre `claude` connecté (login fait par toi, à la main).
+# Le hub ne stocke ni compte Claude, ni compte GitHub: seulement une clé SSH restreinte par machine.
+nodes:
+  - id: dev-hub            # [a-z0-9_-]
+    host: 192.168.1.50
+    ssh_port: 22
+    user: agent            # utilisateur sans sudo qui porte le `claude` connecté
+    admin_user: alice     # utilisé UNIQUEMENT par `hubctl bootstrap --plan` (affiché, jamais exécuté par le hub)
+    key: ~/.hub/keys/dev-hub   # clé restreinte: authorized_keys = restrict,command="~/hub/bin/entry.sh" <clé>
+    caps: [build, architect]   # capacités: une étape `node_cap: build` ira sur un nœud qui l'a
+    max_parallel: 2
+
+  - id: qa-hub
+    host: 192.168.1.51
+    user: agent
+    admin_user: alice
+    key: ~/.hub/keys/qa-hub
+    caps: [qa]
+    max_parallel: 3

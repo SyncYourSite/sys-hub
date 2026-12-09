@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="fr" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>SyS Hub</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="app">
+    <aside id="side" aria-label="Navigation">
+      <div class="brand">SyS Hub</div>
+      <nav id="tabs"></nav>
+      <div class="side-title">Machines</div>
+      <div id="side-nodes"></div>
+      <div class="side-foot">
+        <button id="inbox-btn" class="inbox-btn" title="Ce qui attend une action de ta part">À traiter <span id="inbox-count" class="badge">0</span></button>
+        <div class="foot-row">
+          <span id="conn" class="conn" title="Connexion en direct avec le hub">hors ligne</span>
+          <button id="theme-btn" class="ghost" title="Thème clair ou sombre" aria-label="Changer de thème"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 2a6 6 0 0 1 0 12z" fill="currentColor"/></svg></button>
+        </div>
+      </div>
+    </aside>
+    <main id="main"></main>
+    <aside id="live" aria-label="Activité en direct">
+      <header><b>Activité en direct</b><span class="grow"></span><span id="live-count" class="muted"></span></header>
+      <div id="live-feed" class="logfeed"></div>
+    </aside>
+  </div>
+  <aside id="drawer" class="drawer hidden"></aside>
+  <div id="modal" class="modal hidden" role="dialog" aria-modal="true"></div>
+  <div id="toast" class="toast hidden" role="status"></div>
+  <script src="/app.js" type="module"></script>
+</body>
+</html>

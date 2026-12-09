@@ -1,0 +1,227 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { makeHub, waitFor, events, branchExists, gitOut, sleep, type TestHub } from './helpers.ts';
+import type { RunRow } from '../src/types.ts';
+
+const NODES = [{ id: 'dev', caps: ['build'], max_parallel: 2 }, { id: 'qa1', caps: ['qa'], max_parallel: 3 }];
+
+interface FlowOpts { buildPrompt?: string; testVerdicts?: string; fixMax?: number; testPrompt?: string; withScan?: boolean }
+function flow(o: FlowOpts = {}) {
+  return `
+name: t-flow
+repo: demo
+steps:
+  - { id: task, type: input }
+  - { id: build, type: agent, role: build, node_cap: build, push: true, tools: [Edit], prompt: "${(o.buildPrompt ?? 'STUB write feature.txt v1\\nSTUB commit feat').replace(/"/g, '\\"')}" }
+  - { id: test, type: agent, role: qa, node_cap: qa, detach: true, verdict: .hub/verdict.json, prompt: "${o.testPrompt ?? `STUB require feature.txt\\nSTUB verdict test ${o.testVerdicts ?? 'pass'}`}" }
+  - { id: scan, type: script, script: scan, node_cap: qa, detach: true }
+  - { id: review, type: gate }
+  - { id: ship, type: command, command: ship }
+edges:
+  - { id: e_start, from: task, to: build, label: "Implémente.", handoff: { task: true } }
+  - { id: e_build, from: build, to: test, label: "Teste le parcours.", handoff: { summary: true } }
+  - { id: e_fix, from: test, to: build, when: fail, label: "Échec: {{from.test.file.verdict.json}}", max: ${o.fixMax ?? 3}, then: stuck }
+  - { id: e_scan, from: test, to: scan, when: pass, label: "Scan." }
+  - { id: e_review, from: scan, to: review, when: pass }
+  - { id: e_ship, from: review, to: ship, when: ok }
+  - { id: e_rework, from: review, to: build, when: fix, label: "Correction demandée: {{human.comment}}", max: 2, then: stuck }
+`;
+}
+
+const prState = (t: TestHub, id: string) => t.hub.db.get<{ state: string; stuck_reason: string | null }>('SELECT state, stuck_reason FROM pipeline_runs WHERE id=?', id)!;
+const stepRuns = (t: TestHub, pr: string, step: string) => t.hub.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? AND step_id=? ORDER BY created_at, id', pr, step);
+const waitPipe = (t: TestHub, id: string, st: string, ms = 30_000) => waitFor(() => prState(t, id).state === st && prState(t, id), ms, `pipeline ${id} → ${st} (actuel: ${JSON.stringify(prState(t, id))})`);
+const openGate = (t: TestHub, pr: string) => waitFor(() => t.hub.db.get<{ id: string }>(`SELECT id FROM gates WHERE pipeline_run_id=? AND state='pending'`, pr), 30_000, 'porte ouverte');
+
+describe('pipeline: graphe de bout en bout (faux claude, deux nœuds, dépôt Git d\'origine)', () => {
+  it('chemin heureux avec boucle: build → test (échec) → build repris → test → scan → porte → ship', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      const id = await t.hub.engine.start(flow({ testVerdicts: 'fail,pass' }), 'Ajoute la fonction X');
+      const gate = await openGate(t, id);
+      await waitPipe(t, id, 'waiting');
+      const builds = stepRuns(t, id, 'build'); const tests = stepRuns(t, id, 'test');
+      assert.equal(builds.length, 2, 'build rejoué après l\'échec'); assert.equal(tests.length, 2);
+      assert.equal(builds[1]!.session_id, builds[0]!.session_id, 'l\'agent build reprend sa session');
+      assert.equal(builds[1]!.wt_owner, builds[0]!.wt_owner, 'même worktree');
+      assert.equal(builds[0]!.node_id, builds[1]!.node_id, 'même nœud (collant)');
+      assert.equal(tests[0]!.node_id, 'qa1');
+      assert.match(JSON.parse(builds[0]!.task).prompt, /Ajoute la fonction X/);
+      assert.match(JSON.parse(builds[1]!.task).prompt, /Échec: .*verdict fail \(appel 1\)/s, 'le verdict échoué est transmis dans la mission de la flèche');
+      for (const tr of tests) assert.ok(events(t.hub, tr.id).some(e => e.text === 'fichier présent: feature.txt'), 'le code du build est arrivé sur le nœud de test par Git (branche poussée)');
+      const pr = t.hub.db.get<{ branch: string }>('SELECT branch FROM pipeline_runs WHERE id=?', id)!;
+      assert.ok(branchExists(t.sb.origin('demo'), pr.branch), 'branche poussée sur origin');
+      assert.equal(gitOut(t.sb.origin('demo'), 'show', `${pr.branch}:feature.txt`), 'v1');
+      assert.equal(stepRuns(t, id, 'scan')[0]!.state, 'done'); assert.equal(stepRuns(t, id, 'scan')[0]!.node_id, 'qa1');
+      assert.deepEqual(JSON.parse(t.hub.db.get<{ iterations: string }>('SELECT iterations FROM pipeline_runs WHERE id=?', id)!.iterations), { e_fix: 1 });
+      const ev = t.hub.db.all<{ edge_id: string }>('SELECT edge_id FROM edge_events WHERE pipeline_run_id=? ORDER BY ts', id).map(e => e.edge_id);
+      assert.deepEqual(ev, ['e_start', 'e_build', 'e_fix', 'e_build', 'e_scan', 'e_review']);
+      await t.hub.engine.decideGate(gate.id, 'ok', '');
+      await waitPipe(t, id, 'done');
+      const snap = t.hub.engine.snapshot(id)!;
+      assert.equal(snap.steps.find(s => s.id === 'ship')!.state, 'done');
+      assert.equal(snap.steps.find(s => s.id === 'review')!.state, 'done');
+    } finally { await t.close(); }
+  });
+
+  it('porte « corriger »: le commentaire humain part dans la mission, build reprend, puis nouvelle relecture', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      const id = await t.hub.engine.start(flow(), 'Tâche');
+      const g1 = await openGate(t, id);
+      await t.hub.engine.decideGate(g1.id, 'fix', 'Renomme la variable foo en bar');
+      const g2 = await waitFor(() => t.hub.db.get<{ id: string }>(`SELECT id FROM gates WHERE pipeline_run_id=? AND state='pending'`, id), 30_000, 'seconde porte');
+      assert.notEqual(g2.id, g1.id);
+      const builds = stepRuns(t, id, 'build');
+      assert.equal(builds.length, 2);
+      assert.match(JSON.parse(builds[1]!.task).prompt, /Correction demandée: Renomme la variable foo en bar/);
+      assert.equal(builds[1]!.session_id, builds[0]!.session_id);
+      await t.hub.engine.decideGate(g2.id, 'ok', '');
+      await waitPipe(t, id, 'done');
+      await assert.rejects(() => t.hub.engine.decideGate(g2.id, 'ok', ''), /déjà décidée/);
+    } finally { await t.close(); }
+  });
+
+  it('boucle épuisée (max): le pipeline passe en stuck avec la raison, sans nouveau run', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      const id = await t.hub.engine.start(flow({ testVerdicts: 'fail', fixMax: 2 }), 'Tâche');
+      const p = await waitPipe(t, id, 'stuck');
+      assert.match(p.stuck_reason ?? '', /e_fix.*bloquée.*2 tentative/);
+      assert.equal(stepRuns(t, id, 'build').length, 3, '1 build initial + 2 corrections');
+      assert.equal(stepRuns(t, id, 'test').length, 3);
+      await sleep(500); assert.equal(stepRuns(t, id, 'build').length, 3, 'rien de plus ne démarre');
+    } finally { await t.close(); }
+  });
+
+  it('verdict absent: stuck explicite (jamais « pass » par défaut)', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      const id = await t.hub.engine.start(flow({ testPrompt: 'STUB say pas de verdict ici' }), 'Tâche');
+      const p = await waitPipe(t, id, 'stuck');
+      assert.match(p.stuck_reason ?? '', /verdict absent/);
+    } finally { await t.close(); }
+  });
+
+  it('question en plein pipeline: waiting, répondre depuis l\'interface relance la même étape puis la suite', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      const id = await t.hub.engine.start(flow({ buildPrompt: 'STUB write feature.txt v1\\nSTUB commit feat\\nSTUB ask Quelle base de données ?|sqlite|postgres' }), 'Tâche');
+      const q = await waitFor(() => t.hub.db.get<RunRow>(`SELECT * FROM runs WHERE pipeline_run_id=? AND state='waiting_human'`, id), 30_000, 'question');
+      assert.equal((await waitPipe(t, id, 'waiting')).state, 'waiting');
+      assert.equal(stepRuns(t, id, 'test').length, 0, 'la suite n\'a pas démarré');
+      t.hub.runs.answer(q.id, 'postgres');
+      const g = await openGate(t, id);
+      const builds = stepRuns(t, id, 'build');
+      assert.equal(builds.length, 2); assert.equal(builds[1]!.session_id, builds[0]!.session_id);
+      assert.equal(stepRuns(t, id, 'test').length, 1, 'le test part une seule fois, après la réponse');
+      await t.hub.engine.decideGate(g.id, 'ok', ''); await waitPipe(t, id, 'done');
+    } finally { await t.close(); }
+  });
+
+  it('autorisation demandée en plein pipeline: approuver reprend et le pipeline continue', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      const id = await t.hub.engine.start(flow({ buildPrompt: 'STUB write feature.txt v1\\nSTUB commit feat\\nSTUB deny Bash(npm install)' }), 'Tâche');
+      const r = await waitFor(() => t.hub.db.get<RunRow>(`SELECT * FROM runs WHERE pipeline_run_id=? AND state='waiting_human'`, id), 30_000, 'autorisation');
+      assert.equal(r.waiting_for, 'approval');
+      assert.equal(stepRuns(t, id, 'test').length, 0);
+      t.hub.runs.approve(r.id);
+      const g = await openGate(t, id);
+      assert.match(JSON.parse(stepRuns(t, id, 'build')[1]!.task).allowedTools.join(','), /Bash\(npm install\)/);
+      await t.hub.engine.decideGate(g.id, 'ok', ''); await waitPipe(t, id, 'done');
+    } finally { await t.close(); }
+  });
+
+  it('run en échec: stuck, relancer reprend le pipeline là où il s\'est arrêté', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      const id = await t.hub.engine.start(flow({ testPrompt: 'STUB require feature.txt\\nSTUB verdict test pass\\nSTUB exit 0' }), 'Tâche');
+      const g = await openGate(t, id);
+      await t.hub.engine.decideGate(g.id, 'fix', 'encore');
+      await openGate(t, id);                                   // 2e passage OK
+      const id2 = await t.hub.engine.start(flow({ buildPrompt: 'STUB exit 2' }), 'Tâche qui échoue');
+      const p = await waitPipe(t, id2, 'stuck');
+      assert.match(p.stuck_reason ?? '', /failed à l'étape build/);
+      const failed = stepRuns(t, id2, 'build')[0]!;
+      const retry = t.hub.runs.retry(failed.id);
+      assert.equal(t.hub.runs.get(retry)!.step_id, 'build', 'même étape');
+      await waitFor(() => prState(t, id2).stuck_reason === null, 10_000, 'stuck levé par la relance');
+      await sleep(300);
+      assert.equal(t.hub.runs.get(failed.id)!.resolved_by, retry);
+    } finally { await t.close(); }
+  });
+
+  it('parallèle + join: deux contrôles détachés puis une seule porte', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      const yaml = `
+name: fan
+repo: demo
+steps:
+  - { id: task, type: input }
+  - { id: build, type: agent, role: build, node_cap: build, push: true, prompt: "STUB write f.txt v\\nSTUB commit c" }
+  - { id: qa_a, type: agent, role: qa, node_cap: qa, detach: true, verdict: .hub/verdict.json, prompt: "STUB require f.txt\\nSTUB sleep 0.6\\nSTUB verdict a pass" }
+  - { id: qa_b, type: agent, role: qa, node_cap: qa, detach: true, verdict: .hub/verdict.json, prompt: "STUB require f.txt\\nSTUB verdict b pass" }
+  - { id: gate, type: gate, join: all }
+edges:
+  - { id: s, from: task, to: build, handoff: { task: true } }
+  - { id: a, from: build, to: qa_a }
+  - { id: b, from: build, to: qa_b }
+  - { id: ga, from: qa_a, to: gate, when: pass }
+  - { id: gb, from: qa_b, to: gate, when: pass }
+`;
+      const id = await t.hub.engine.start(yaml, 'Tâche');
+      const g = await openGate(t, id);
+      const gates = t.hub.db.all(`SELECT * FROM gates WHERE pipeline_run_id=?`, id);
+      assert.equal(gates.length, 1, 'une seule porte malgré deux flèches entrantes');
+      assert.equal(stepRuns(t, id, 'qa_a')[0]!.state, 'done'); assert.equal(stepRuns(t, id, 'qa_b')[0]!.state, 'done');
+      assert.ok(g.id);
+    } finally { await t.close(); }
+  });
+
+  it('annulation du pipeline: runs actifs annulés, porte fermée', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      const id = await t.hub.engine.start(flow({ buildPrompt: 'STUB sleep 30' }), 'Tâche');
+      const r = await waitFor(() => stepRuns(t, id, 'build').find(x => x.state === 'running'), 20_000, 'build en cours');
+      await sleep(300);
+      await t.hub.engine.cancel(id);
+      await waitFor(() => t.hub.runs.get(r.id)!.state === 'cancelled', 20_000, 'run annulé');
+      assert.equal(prState(t, id).state, 'cancelled');
+      await sleep(400); assert.equal(stepRuns(t, id, 'test').length, 0, 'aucune étape ne démarre après l\'annulation');
+    } finally { await t.close(); }
+  });
+});
+
+describe('pipeline: redémarrage du hub', () => {
+  it('au milieu d\'une étape: le pipeline reprend et va au bout', async () => {
+    const t = makeHub({ nodes: NODES });
+    let hub2: ReturnType<typeof makeHub>['hub'] | undefined;
+    try {
+      const id = await t.hub.engine.start(flow({ buildPrompt: 'STUB write feature.txt v1\\nSTUB commit feat\\nSTUB sleep 1.5' }), 'Tâche');
+      await waitFor(() => stepRuns(t, id, 'build').find(x => x.state === 'running'), 20_000, 'build en cours');
+      await t.hub.stop();
+      const { createHub } = await import('../src/hub.ts');
+      hub2 = createHub({ ...t.sb.cfg }); hub2.reload(); hub2.start();
+      const g = await waitFor(() => hub2!.db.get<{ id: string }>(`SELECT id FROM gates WHERE pipeline_run_id=? AND state='pending'`, id), 30_000, 'porte après redémarrage');
+      assert.equal(hub2.db.all('SELECT 1 FROM runs WHERE pipeline_run_id=? AND step_id=?', id, 'test').length, 1);
+      await hub2.engine.decideGate(g.id, 'ok', '');
+      await waitFor(() => hub2!.db.get<{ state: string }>('SELECT state FROM pipeline_runs WHERE id=?', id)!.state === 'done', 20_000, 'pipeline terminé');
+    } finally { if (hub2) await hub2.stop(); await (async () => { try { await t.close(); } catch { /* déjà fermé */ } })(); }
+  });
+
+  it('reprise sans doublon: un run terminé « non traité » est rejoué mais ses flèches déjà tirées sont ignorées', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      const id = await t.hub.engine.start(flow(), 'Tâche');
+      await openGate(t, id);
+      const before = t.hub.db.all('SELECT id FROM runs WHERE pipeline_run_id=?', id).length;
+      t.hub.db.run(`UPDATE runs SET handled=0 WHERE pipeline_run_id=?`, id);   // comme si le hub était tombé avant de marquer « traité »
+      t.hub.engine.recover(); await t.hub.engine.idle();
+      assert.equal(t.hub.db.all('SELECT id FROM runs WHERE pipeline_run_id=?', id).length, before, 'aucun run en double');
+      assert.equal(t.hub.db.all(`SELECT id FROM gates WHERE pipeline_run_id=?`, id).length, 1);
+      assert.equal(t.hub.db.get<{ n: number }>(`SELECT COUNT(*) n FROM runs WHERE pipeline_run_id=? AND handled=0`, id)!.n, 0, 'tout est à nouveau marqué traité');
+    } finally { await t.close(); }
+  });
+});

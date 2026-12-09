@@ -1,0 +1,19 @@
+# Lab SyS Hub: un faux GitHub (gitserver) + une machine Docker fraîche (node-dev).
+# La 2e machine (node-qa) est une VM OrbStack: voir vm/create-qa-vm.sh. Le hub tourne sur le Mac (npm start).
+name: syshub-lab
+services:
+  gitserver:
+    build: ./git
+    container_name: syshub-git
+    ports: ["127.0.0.1:2223:22"]
+    volumes: [git-data:/srv/git]
+    restart: unless-stopped
+  node-dev:
+    build: ./node
+    container_name: syshub-node-dev
+    hostname: node-dev
+    ports: ["127.0.0.1:2222:22"]
+    volumes: ["./.state/keys/admin.pub:/lab/admin.pub:ro"]
+    restart: unless-stopped
+volumes:
+  git-data:
