@@ -5,6 +5,7 @@ import { icon, isStub } from './flow.js';
 import { authOf, authLabel, loginButton } from './claude.js';
 import { bot, botStateOf, humanCommand } from './bot.js';
 import { openWorkspaceInCode } from './vsweb.js';
+import { dockerSection, loadDocker, dockerSig } from './docker.js';
 
 const ROLE_ICON = { build: 'code', qa: 'test', test: 'test', architect: 'design', review: 'eye', docs: 'doc' };
 const ACTIVE = ['pending', 'starting', 'running', 'waiting_human'];
@@ -60,7 +61,7 @@ async function loadWorkspaces(force) {
 }
 
 export async function renderInfraPage(force = false) {
-  await Promise.all([loadWorkspaces(force), loadVscode(force)]);
+  await Promise.all([loadWorkspaces(force), loadVscode(force), loadDocker(force)]);
   if (S.tab !== 'infra') return;
   S.infraFilter ||= 'live';
   const nodes = S.state.nodes; const runs = S.state.runs; const ws = S.ws || [];
@@ -72,29 +73,31 @@ export async function renderInfraPage(force = false) {
   const machines = nodes.map((n) => {
     const hl = healthOf(n); const act1 = runs.filter((r) => r.nodeId === n.id && ACTIVE.includes(r.state));
     const repos = Object.entries(hl.repos || {});
-    const stub = isStub(n.id);
+    const stub = isStub(n.id); const dvm = (n.caps || []).length > 0 && n.caps.every((c) => c === 'docker');   // VM Docker: pas d'agent
     return h('div', { class: 'mcard', 'data-node': n.id },
       h('div', { class: 'mc-h' }, h('span', { class: `mc-ic ${n.state === 'ok' ? 'ok' : 'bad'}` }, icon(machineIcon(n))),
         h('div', {}, tint(h('b', { class: 'nm', text: n.id }), n.id), h('div', { class: 'muted sm', text: machineLine(n) || 'système inconnu (contrôle de santé à refaire)' })),
         h('span', { class: `pill ${n.state === 'ok' ? 'ok' : 'bad'}`, text: n.paused ? 'en pause' : n.state === 'ok' ? 'joignable' : n.state })),
       h('div', { class: 'mc-kv' },
-        kv('Claude Code', stub ? h('span', { class: 'warn', text: 'faux Claude (démo)' }) : (n.claude_version || '?').replace(' (Claude Code)', '')),
-        kv('Compte Claude', stub ? h('span', { class: 'muted', text: 'sans objet (faux Claude)' }) : authOf(n).loggedIn === true ? h('span', { class: 'ok', text: authLabel(n) }) : authOf(n).loggedIn === false ? h('span', { class: 'acct' }, h('span', { class: 'bad', text: 'non connecté' }), loginButton(n.id, 'Connecter')) : n.claude_login === 'ok' ? 'connecté' : n.claude_login === 'ko' ? h('span', { class: 'bad', text: 'non connecté' }) : 'non vérifié'),
+        dvm ? kv('Rôle', h('span', { text: 'VM Docker partagée : les conteneurs des agents, pas de session Claude ici' })) : null,
+        dvm ? null : kv('Claude Code', stub ? h('span', { class: 'warn', text: 'faux Claude (démo)' }) : (n.claude_version || '?').replace(' (Claude Code)', '')),
+        dvm ? null : kv('Compte Claude', stub ? h('span', { class: 'muted', text: 'sans objet (faux Claude)' }) : authOf(n).loggedIn === true ? h('span', { class: 'ok', text: authLabel(n) }) : authOf(n).loggedIn === false ? h('span', { class: 'acct' }, h('span', { class: 'bad', text: 'non connecté' }), loginButton(n.id, 'Connecter')) : n.claude_login === 'ok' ? 'connecté' : n.claude_login === 'ko' ? h('span', { class: 'bad', text: 'non connecté' }) : 'non vérifié'),
         kv('Ressources', [hl.cpus ? `${hl.cpus} processeurs` : '', hl.mem_gb ? `${hl.mem_gb} Go de mémoire` : '', hl.disk_free_gb !== undefined ? `${hl.disk_free_gb} Go libres` : ''].filter(Boolean).join(' · ') || '?'),
         kv('Outils', [hl.git && hl.git !== 'absent' ? `git ${hl.git}` : 'git absent', hl.node && hl.node !== 'absent' ? `node ${hl.node}` : 'node absent'].map((t) => h('span', { text: t })).concat(hl.npm && hl.npm !== 'absent' ? h('span', { text: `npm ${hl.npm}` }) : h('span', { class: 'warn', title: 'L\'application de test démarre quand même (script du package.json), mais les dépendances ne peuvent pas être installées.', text: 'npm absent' }))),
-        kv('Projets', repos.length ? repos.map(([k, v]) => h('span', { class: `repo ${v}` }, icon('repo', 'xs'), k)) : h('span', { class: 'muted', text: 'aucun' })),
+        dvm ? null : kv('Projets', repos.length ? repos.map(([k, v]) => h('span', { class: `repo ${v}` }, icon('repo', 'xs'), k)) : h('span', { class: 'muted', text: 'aucun' })),
         kv('Espaces', `${hl.workspaces ?? '?'} sur le disque · ${act1.length} session${act1.length > 1 ? 's' : ''} en cours`),
         vscodeRow(n)),
       act1.length ? h('div', { class: 'mc-run' }, act1.map((r) => h('button', { class: 'ghost', onclick: () => S.hooks.openDrawer({ type: 'run', id: r.id }) }, icon(ROLE_ICON[r.role] || 'agent', 'xs'), `${r.stepId || r.role || r.id} · ${r.repo || ''}`, h('span', { class: `dot ${r.state === 'waiting_human' ? 'attn' : 'run'}` })))) : null);
   });
   const cards = list.length ? list.map(wsCard) : [h('div', { class: 'card empty', text: S.wsBot ? 'Aucun espace dans cet état.' : 'Aucun espace de travail : il en sera créé un pour chaque session lancée.' })];
   const old = $('#main .page.infra'); const keep = old ? old.scrollTop : 0;
-  const sig = JSON.stringify([ws, nodes.map((n) => [n.id, n.state, n.paused, n.last_health]), runs.filter((r) => ACTIVE.includes(r.state)).map((r) => r.id + r.state), S.vscode, S.infraFilter, S.wsBot, Math.floor(Date.now() / 60000)]);
+  const sig = JSON.stringify([ws, nodes.map((n) => [n.id, n.state, n.paused, n.last_health]), runs.filter((r) => ACTIVE.includes(r.state)).map((r) => r.id + r.state), S.vscode, S.infraFilter, S.wsBot, dockerSig(), Math.floor(Date.now() / 60000)]);
   if (old && old.dataset.sig === sig) return;
   fill($('#main'), h('div', { class: 'page infra' },
     h('div', { class: 'page-head' }, h('h2', { text: 'Infrastructure' }), h('span', { class: 'sub', text: 'Tes machines, les espaces de travail créés pour chaque session, et ce qui y tourne.' })),
     h('h3', { class: 'sec', text: `Machines · ${nodes.length}` }),
     h('div', { class: 'mgrid' }, machines),
+    ...dockerSection(),
     h('div', { class: 'sec-row' }, h('h3', { class: 'sec', text: `Espaces de travail · ${list.length}` }), h('span', { class: 'grow' }),
       h('div', { class: 'seg' }, filters.map(([v, t]) => h('button', { id: `ws-f-${v}`, class: S.infraFilter === v ? 'on' : '', text: t, onclick: () => { S.infraFilter = v; renderInfraPage(); } })))),
     h('p', { class: 'hint ws-intro', text: 'Un espace de travail est une copie isolée du projet (worktree Git, sur sa propre branche) créée sur une machine pour une session. Chaque étape d\'un workflow a le sien, et les reprises d\'une session (réponse, boucle, discussion) restent dans le même. Il reste sur la machine jusqu\'à ce que tu le nettoies.' }),

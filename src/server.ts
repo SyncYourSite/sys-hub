@@ -18,7 +18,7 @@ import type { RunRow } from './types.ts';
 
 const WEB = join(fileURLToPath(new URL('..', import.meta.url)), 'web');
 const STATIC: Record<string, string> = { '/': 'index.html', '/index.html': 'index.html', '/style.css': 'style.css' };
-for (const m of ['app', 'core', 'blocks', 'canvas', 'drawer', 'pages', 'console', 'notify', 'flow', 'story', 'infra', 'agents', 'projects', 'workflows', 'claude', 'vsweb', 'github', 'bot', 'brains']) STATIC[`/${m}.js`] = `${m}.js`;
+for (const m of ['app', 'core', 'blocks', 'canvas', 'drawer', 'pages', 'console', 'notify', 'flow', 'story', 'infra', 'agents', 'projects', 'workflows', 'claude', 'vsweb', 'github', 'bot', 'brains', 'plane', 'docker']) STATIC[`/${m}.js`] = `${m}.js`;
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
 const SEC = {
   'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
@@ -122,6 +122,8 @@ export function createServerFor(hub: Hub): Server {
         if (m === 'GET' && c === 'feed') return send(res, 200, runs.feed(b, Number(url.searchParams.get('after') ?? 0)));
         if (m === 'GET' && c === 'chain') return send(res, 200, runs.chain(b).map(id => chainEntry(runs.get(id)!)));
         if (m === 'GET' && c === 'artifacts' && d) { if (!/^[a-z0-9][a-z0-9._-]*$/.test(d)) throw bad('nom invalide'); const t = await runs.artifact(b, d); if (t === null) throw new HttpError(404, 'artefact absent'); return send(res, 200, { name: d, text: t }); }
+        if (c === 'browser' && m === 'POST') return send(res, 200, await hub.browsers.open(b));          // visionneuse en direct (port local relayé)
+        if (c === 'browser' && m === 'DELETE') { await hub.browsers.stopBrowser(b); return send(res, 200, { ok: true }); }
         if (m === 'POST') {
           if (c === 'cancel') { await runs.cancel(b); return send(res, 200, { ok: true }); }
           if (c === 'answer') return send(res, 200, { id: runs.answer(b, body.text ?? body.option) });
@@ -252,6 +254,30 @@ export function createServerFor(hub: Hub): Server {
         if (m === 'GET' && c === 'repos') return send(res, 200, await hub.github.repos(b));
       } catch (e) { if (e instanceof HttpError) throw e; throw bad((e as Error).message); }
     }
+    // ---- VM Docker partagée: conteneurs des agents, nettoyeur, accès des machines de dev ----
+    if (a === 'docker') {
+      try {
+        if (m === 'GET' && !b) return send(res, 200, { hosts: hub.docker.hosts().map(n => ({ id: n.id, last: hub.docker.last[n.id] ?? null })), active: hub.docker.activeOwners() });
+        if (b && !hub.nodes().some(n => n.id === b)) throw new HttpError(404, 'machine inconnue');
+        if (m === 'GET' && b && c === 'stacks') return send(res, 200, await hub.docker.stacks(b));
+        if (m === 'POST' && b && c === 'reap') return send(res, 200, await hub.docker.reap(b));
+        if (m === 'POST' && b && c === 'stop') return send(res, 200, await hub.docker.stopOwner(b, String(body.owner ?? '')));
+        if (m === 'GET' && b && c === 'log') return send(res, 200, await hub.docker.reaperLog(b));
+        if (m === 'GET' && b && c === 'client') return send(res, 200, await hub.docker.clientStatus(b));
+        if (m === 'POST' && b && c === 'grant') return send(res, 200, await hub.docker.grant(b));
+        if (m === 'POST' && b && c === 'revoke') return send(res, 200, await hub.docker.revoke(b));
+      } catch (e) { if (e instanceof HttpError) throw e; throw bad((e as Error).message); }
+    }
+    // ---- Plane: tâches d'un projet (clé d'API gardée sur le hub, jamais renvoyée) ----
+    if (a === 'plane') {
+      try {
+        if (m === 'GET' && !b) return send(res, 200, hub.plane.status());
+        if (m === 'POST' && b === 'test') return send(res, 200, await hub.plane.test(body));
+        if (m === 'PUT' && !b) return send(res, 200, await hub.plane.save(body));
+        if (m === 'DELETE' && !b) { hub.plane.disconnect(); return send(res, 200, { ok: true }); }
+        if (m === 'GET' && b === 'items') return send(res, 200, await hub.plane.openItems());
+      } catch (e) { if (e instanceof HttpError) throw e; throw bad((e as Error).message); }
+    }
     // ---- connexions MCP (config faite une fois sur le hub, appliquée sur toutes les machines) ----
     if (a === 'mcp') {
       if (m === 'GET' && !b) return send(res, 200, hub.mcp.overview());
@@ -363,7 +389,12 @@ export function createServerFor(hub: Hub): Server {
       if (m === 'POST' && !b) {
         const id = String(body.pipeline ?? ''); if (!id) throw bad('pipeline requis');
         let yaml: string; try { yaml = readPipeline(cfg.brains, id); } catch (e) { throw bad((e as Error).message); }
-        try { return send(res, 201, { id: await engine.start(yaml, String(body.task ?? ''), { repo: body.repo, skip: body.skip }) }); } catch (e) { throw bad((e as Error).message); }
+        try {
+          const external = Array.isArray(body.plane) && body.plane.length ? await hub.plane.pick(body.plane) : undefined;
+          const prId = await engine.start(yaml, String(body.task ?? ''), { repo: body.repo, skip: body.skip, external });
+          if (external) hub.plane.onLaunch(prId);
+          return send(res, 201, { id: prId });
+        } catch (e) { throw bad((e as Error).message); }
       }
       if (b) {
         if (m === 'GET' && !c) { const s = engine.snapshot(b); if (!s) throw new HttpError(404, 'pipeline inconnu'); return send(res, 200, s); }

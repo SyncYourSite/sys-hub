@@ -82,6 +82,15 @@ if (resume && existsSync(pendingFile)) {
 
 say(`reçu: ${prompt.split('\n').filter(l => !l.startsWith('STUB ')).join(' ').slice(0, 1500)}`);
 
+// démo: un faux manager donne trois petites tâches à son équipe (sinon le workflow s'arrêterait), pour montrer le tableau
+const teamFile = /## Ton équipe[\s\S]*?écris ce découpage dans (\.hub\/[A-Za-z0-9._-]+)/.exec(prompt);
+if (teamFile && !prompt.includes(`STUB write ${teamFile[1]}`)) {
+  const demo = [['page', 'Préparer la page', 'demo-page.txt'], ['style', 'Ajouter le style', 'demo-style.txt'], ['test', 'Écrire le test', 'demo-test.txt']]
+    .map(([id, title, file]) => ({ id, title, details: `Démo (faux Claude) : crée ${file}.\nSTUB sleep 3\nSTUB write ${file} ${title}\nSTUB commit ${title}` }));
+  mkdirSync('.hub', { recursive: true }); const content = JSON.stringify({ tasks: demo }, null, 2);
+  writeFileSync(teamFile[1], content); call('Write', { file_path: teamFile[1], content }, `File created successfully at: ${teamFile[1]}`);
+}
+
 for (const raw of prompt.split('\n')) {
   if (!raw.startsWith('STUB ')) continue;
   const [, cmd, ...rest] = raw.split(' ');
@@ -161,6 +170,13 @@ for (const raw of prompt.split('\n')) {
     case 'cost': cost = Number(arg); break;
     case 'ratelimit': out({ type: 'system', subtype: 'api_retry', error: 'rate_limit', attempt: 1 }); break;
     case 'exit': exitCode = Number(arg); break;
+    case 'env': {                                      // STUB env VAR… : écrit ces variables d'environnement dans $STUB_STATE/env-<run>
+      const run = (process.env.RUN || '').split('/').pop() || 'x';
+      writeFileSync(join(state, `env-${run}`), rest.map((k) => `${k}=${process.env[k] ?? ''}`).join('\n') + '\n'); break;
+    }
+    case 'exitonce': {                                 // STUB exitonce <clé> <code> : le premier appel sort avec ce code, les suivants non
+      const f = join(state, `exitonce-${rest[0]}`); if (!existsSync(f)) { writeFileSync(f, '1'); exitCode = Number(rest[1] ?? 1); } break;
+    }
     case 'stderr': process.stderr.write(arg + '\n'); break;
     case 'partial': process.stdout.write('{"type":"assistant","message":{"content":[{"type":"text","text":"ligne coupée'); await sleep(Number(rest[0] ?? 1) * 1000); process.stdout.write('"}]}}\n'); break;
     default: say(`directive inconnue: ${cmd}`);

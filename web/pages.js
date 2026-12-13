@@ -4,6 +4,7 @@ import { fillStory, appendStory } from './story.js';
 import { feedOf, logLine, matches } from './blocks.js';
 import { openDrawer } from './drawer.js';
 import { githubBox } from './github.js';
+import { planeBox } from './plane.js';
 
 const MAX_LINES = 500;
 
@@ -142,9 +143,10 @@ export function renderMcpPage() {
   };
   const nodes = mcpNodeCards(m);
   fill($('#main'), h('div', { class: 'page' },
-    h('div', { class: 'page-head' }, h('h2', { text: 'Connexions' }), h('span', { class: 'sub', text: 'Ton compte GitHub et les serveurs MCP des agents.' }), h('span', { class: 'grow' }),
+    h('div', { class: 'page-head' }, h('h2', { text: 'Connexions' }), h('span', { class: 'sub', text: 'Ton compte GitHub, tes tâches Plane et les serveurs MCP des agents.' }), h('span', { class: 'grow' }),
       h('button', { id: 'mcp-apply-all', text: 'Appliquer partout', onclick: async () => { if (await confirmDialog({ title: 'Appliquer sur toutes les machines ?', text: 'Chaque machine reçoit la config enregistrée (celle de Brains, pas le texte en cours de saisie).', ok: 'Appliquer' })) act(() => api('/api/mcp/apply', 'POST', {}), 'Config envoyée à toutes les machines.').then(loadMcp); } })),
     githubBox(),
+    planeBox(),
     h('div', { class: 'note' }, h('b', { text: 'Tu configures ici, une seule fois. ' }), 'Le hub envoie la même config à toutes les machines, dès qu\'elle change, à chaque nouvelle machine et si l\'une d\'elles dérive. Chaque machine garde le dernier mot: elle n\'accepte que ce que son fichier mcp.allow autorise, et les secrets restent dans son mcp.env (le YAML ne contient que des références ${NOM}).'),
     !m.valid && m.exists ? h('div', { class: 'banner', text: `La config enregistrée est invalide: ${(m.errors || [])[0] || ''}` }) : null,
     h('h3', { class: 'sec-t', text: 'Serveurs MCP' }),

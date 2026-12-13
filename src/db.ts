@@ -39,6 +39,19 @@ CREATE INDEX IF NOT EXISTS logs_node ON logs(node_id, id);
 CREATE INDEX IF NOT EXISTS logs_run ON logs(run_id, id);
 CREATE TABLE IF NOT EXISTS setup_steps(
   node_id TEXT, step_id TEXT, state TEXT, detail TEXT, output TEXT, data TEXT, updated_at INT, PRIMARY KEY(node_id, step_id));
+CREATE TABLE IF NOT EXISTS team_tasks(
+  pipeline_run_id TEXT, step_id TEXT, round INT, key TEXT, position INT, title TEXT, details TEXT, ref TEXT, state TEXT,
+  agent INT, run_id TEXT, branch TEXT, ext_source TEXT, ext_id TEXT, ext_url TEXT, note TEXT, created_at INT, updated_at INT,
+  PRIMARY KEY(pipeline_run_id, step_id, round, key));
+CREATE INDEX IF NOT EXISTS team_tasks_run ON team_tasks(run_id);
+CREATE TABLE IF NOT EXISTS team_rounds(
+  pipeline_run_id TEXT, step_id TEXT, round INT, mission TEXT, state TEXT, merge_run TEXT, created_at INT,
+  PRIMARY KEY(pipeline_run_id, step_id, round));
+CREATE TABLE IF NOT EXISTS browsers(
+  key TEXT PRIMARY KEY, host TEXT NOT NULL, owner TEXT NOT NULL, container TEXT NOT NULL, token TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS pipeline_ext(
+  pipeline_run_id TEXT, source TEXT, ext_id TEXT, ext_key TEXT, ext_url TEXT, title TEXT,
+  PRIMARY KEY(pipeline_run_id, source, ext_id));
 CREATE TABLE IF NOT EXISTS proposals(
   id TEXT PRIMARY KEY, kind TEXT, state TEXT, project TEXT, repo TEXT, node_id TEXT, run_id TEXT, goal TEXT,
   payload TEXT, errors TEXT, warnings TEXT, created_at INT, decided_at INT);

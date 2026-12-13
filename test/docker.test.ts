@@ -1,0 +1,169 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { makeHub, waitFor, type TestHub } from './helpers.ts';
+import { PKG_ROOT } from '../src/install.ts';
+
+// Tout passe par le faux docker (test/stub/docker): jamais le vrai Docker de la machine.
+const STUB = join(PKG_ROOT, 'test', 'stub');
+const iso = (secAgo: number) => new Date(Date.now() - secAgo * 1000).toISOString();
+let n = 0;
+const ctr = (name: string, labels: Record<string, string>, secAgo = 3600) => ({ Id: `${(++n).toString(16).padStart(4, '0')}${'a'.repeat(60)}`, Name: `/${name}`, Created: iso(secAgo), State: { Status: 'running' }, Config: { Image: 'nginx:alpine', Labels: labels }, NetworkSettings: { Ports: { '80/tcp': [{ HostIp: '0.0.0.0', HostPort: '32768' }] } } });
+const P = 'com.docker.compose.project';
+
+function box(state: object) {
+  const root = mkdtempSync(join(tmpdir(), 'hub-docker-')); const hub = join(root, 'hub'); const st = join(root, 'stub'); const home = join(root, 'home');
+  mkdirSync(hub, { recursive: true }); mkdirSync(st, { recursive: true }); mkdirSync(home, { recursive: true });
+  writeFileSync(join(st, 'docker.json'), JSON.stringify(state));
+  const run = (args: string[], input = '', env: Record<string, string> = {}) => spawnSync('bash', [join(PKG_ROOT, 'node', 'docker-host.sh'), ...args],
+    { input, encoding: 'utf8', env: { ...process.env, PATH: `${STUB}:${process.env.PATH}`, HUB_HOME: hub, HOME: home, STUB_STATE: st, ...env } });
+  const docker = () => JSON.parse(readFileSync(join(st, 'docker.json'), 'utf8'));
+  return { root, hub, home, run, docker, done: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+describe('VM Docker partagée: le nettoyeur supprime ce que plus aucun agent n\'utilise (faux docker)', () => {
+  it('propriétaires actifs gardés; pile d\'un workflow fini supprimée avec réseaux et volumes; orphelin supprimé; « keep » gardé', () => {
+    const b = box({
+      containers: [
+        ctr('hub-p_aaaaaa111111-web-1', { [P]: 'hub-p_aaaaaa111111', 'com.docker.compose.service': 'web' }),
+        ctr('hub-p_aaaaaa111111-db-db-1', { [P]: 'hub-p_aaaaaa111111-db' }),
+        ctr('api', { 'syshub.owner': 'p_bbbbbb222222' }),
+        ctr('perdu', {}),
+        ctr('registry', { 'syshub.keep': 'true' }),
+      ],
+      networks: [{ name: 'hub-p_aaaaaa111111_default', labels: { [P]: 'hub-p_aaaaaa111111' } }, { name: 'a-la-main', labels: { 'syshub.owner': 'p_aaaaaa111111' } }, { name: 'autre', labels: {} }],
+      volumes: [{ name: 'hub-p_aaaaaa111111_data', labels: { [P]: 'hub-p_aaaaaa111111' } }, { name: 'v-b', labels: { 'syshub.owner': 'p_bbbbbb222222' } }],
+    });
+    try {
+      const st = JSON.parse(b.run(['stacks']).stdout);
+      assert.deepEqual(st.containers.map((c: any) => c.owner), ['p_aaaaaa111111', 'p_aaaaaa111111', 'p_bbbbbb222222', null, null]);
+      assert.deepEqual(st.containers[0].ports, ['32768:80/tcp']);
+      assert.ok(st.containers[0].created > 0 && Date.now() / 1000 - st.containers[0].created > 3500);
+      const r = b.run(['active'], JSON.stringify({ owners: ['p_bbbbbb222222', '../evil', 'x'] }));
+      assert.equal(r.status, 0, r.stderr);
+      const out = JSON.parse(r.stdout);
+      assert.equal(out.fresh, true);
+      assert.deepEqual(out.removed.map((g: any) => [g.owner, g.containers.length]).sort(), [['-', 1], ['p_aaaaaa111111', 2]]);
+      assert.match(out.removed.find((g: any) => g.owner === '-').reason, /orphelin/);
+      const d = b.docker();
+      assert.deepEqual(d.containers.map((c: any) => c.Name), ['/api', '/registry']);
+      assert.deepEqual(d.networks.map((x: any) => x.name), ['autre'], 'réseaux de la pile et du propriétaire supprimés');
+      assert.deepEqual(d.volumes.map((x: any) => x.name), ['v-b'], 'volume de la pile supprimé, celui du propriétaire actif gardé');
+      assert.deepEqual(JSON.parse(readFileSync(join(b.hub, 'docker', 'active.json'), 'utf8')).owners, ['p_bbbbbb222222'], 'propriétaires invalides ignorés');
+      const log = readFileSync(join(b.hub, 'docker', 'reaper.log'), 'utf8');
+      assert.match(log, /supprimé owner=p_aaaaaa111111 raison="plus aucun agent actif" conteneurs=hub-p_aaaaaa111111-web-1,hub-p_aaaaaa111111-db-db-1/);
+      // arrêt manuel depuis le hub
+      const s = JSON.parse(b.run(['stop', 'p_bbbbbb222222']).stdout);
+      assert.deepEqual(s.removed[0].containers, ['api']);
+      assert.equal(b.run(['stop', 'p_x; rm -rf /']).status, 1);
+    } finally { b.done(); }
+  });
+
+  it('délai de grâce: un workflow tout juste fini garde ses conteneurs; hub muet: seuls les très vieux partent', () => {
+    const b = box({ containers: [ctr('neuf', { 'syshub.owner': 'p_cccccc333333' }, 30), ctr('vieux', { 'syshub.owner': 'p_dddddd444444' }, 8 * 3600)], networks: [], volumes: [] });
+    try {
+      // p_cccccc333333 vient d'être vu actif, il ne l'est plus: gardé pendant la grâce
+      b.run(['active'], JSON.stringify({ owners: ['p_cccccc333333', 'p_dddddd444444'] }));
+      const r1 = JSON.parse(b.run(['active'], JSON.stringify({ owners: [] })).stdout);
+      assert.deepEqual(r1.removed, [], 'rien avant la fin de la grâce');
+      const r2 = JSON.parse(b.run(['active'], JSON.stringify({ owners: [] }), { HUB_DOCKER_GRACE: '0' }).stdout);
+      assert.equal(r2.removed.length, 2, 'grâce écoulée: supprimés');
+    } finally { b.done(); }
+    const c = box({ containers: [ctr('neuf', { 'syshub.owner': 'p_cccccc333333' }, 60), ctr('vieux', { 'syshub.owner': 'p_dddddd444444' }, 8 * 3600)], networks: [], volumes: [] });
+    try {
+      mkdirSync(join(c.hub, 'docker'), { recursive: true });
+      writeFileSync(join(c.hub, 'docker', 'active.json'), JSON.stringify({ ts: Math.floor(Date.now() / 1000) - 7200, owners: [] }));
+      const r = JSON.parse(c.run(['reap', 'timer']).stdout);
+      assert.equal(r.fresh, false);
+      assert.deepEqual(r.removed.map((g: any) => g.containers[0]), ['vieux'], 'hub muet: seulement au-delà de la durée maximale');
+      assert.match(r.removed[0].reason, /hub sans nouvelles/);
+    } finally { c.done(); }
+  });
+
+  it('accès d\'une machine de dev: clé réduite à « docker system dial-stdio », sans doublon, retirable; clé invalide refusée', () => {
+    const b = box({ containers: [], networks: [], volumes: [] });
+    try {
+      mkdirSync(join(b.home, '.ssh'), { recursive: true });
+      writeFileSync(join(b.home, '.ssh', 'authorized_keys'), 'restrict,command="/home/agent/hub/bin/entry.sh" ssh-ed25519 AAAAHUBKEYHUBKEYHUBKEYHUBKEYHUBKEYHUBKEYHUBKEYHUBKEY hub-docker\n');
+      const key = `ssh-ed25519 ${'A'.repeat(68)} hub-docker-dev`;
+      assert.equal(b.run(['allow'], key + '\n').status, 0);
+      assert.equal(b.run(['allow'], key + '\n').status, 0);
+      const ak = readFileSync(join(b.home, '.ssh', 'authorized_keys'), 'utf8').trim().split('\n');
+      assert.equal(ak.length, 2, 'clé du hub gardée, clé du dev une seule fois');
+      assert.equal(ak[1], `restrict,command="docker system dial-stdio" ${key}`);
+      assert.equal(b.run(['allow'], 'ssh-rsa AAAA x\n').status, 1);
+      assert.equal(b.run(['allow'], `command="sh" ${key}\n`).status, 1, 'pas d\'options glissées dans la clé');
+      b.run(['revoke'], key + '\n');
+      assert.equal(readFileSync(join(b.home, '.ssh', 'authorized_keys'), 'utf8').trim().split('\n').length, 1);
+    } finally { b.done(); }
+  });
+
+  it('machine de dev: bloc ssh géré (en tête, empreinte stricte), env pour run.sh, retrait propre; entrées invalides refusées', () => {
+    const root = mkdtempSync(join(tmpdir(), 'hub-dclient-')); const home = join(root, 'home'); const hub = join(root, 'hub');
+    mkdirSync(join(home, '.ssh'), { recursive: true }); writeFileSync(join(home, '.ssh', 'config'), 'Host *\n  ServerAliveInterval 30\n');
+    const run = (cmd: string, input = '') => spawnSync('bash', [join(PKG_ROOT, 'node', 'docker-client.sh'), cmd], { input, encoding: 'utf8', env: { ...process.env, PATH: `${STUB}:${process.env.PATH}`, HOME: home, HUB_HOME: hub, STUB_STATE: root } });
+    try {
+      const pub = run('key').stdout.trim(); assert.match(pub, /^ssh-ed25519 \S+ hub-docker-/);
+      assert.equal(run('key').stdout.trim(), pub, 'la clé n\'est créée qu\'une fois');
+      const kh = 'syshub-docker.orb.local ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl';
+      assert.equal(run('config', JSON.stringify({ host: 'syshub-docker.orb.local; rm -rf ~', port: 22, user: 'agent', known_hosts: [kh] })).status, 1, 'hôte refusé');
+      assert.equal(run('config', JSON.stringify({ host: 'syshub-docker.orb.local', port: 22, user: 'agent', known_hosts: [] })).status, 1, 'sans empreinte: refusé');
+      assert.equal(run('config', JSON.stringify({ host: 'syshub-docker.orb.local', port: 22, user: 'agent', known_hosts: ['x\nProxyCommand evil'] })).status, 1);
+      const r = run('config', JSON.stringify({ host: 'syshub-docker.orb.local', port: 22, user: 'agent', known_hosts: [kh] }));
+      assert.equal(r.status, 0, r.stderr);
+      const cfg = readFileSync(join(home, '.ssh', 'config'), 'utf8');
+      assert.match(cfg, /^# >>> sys-hub docker[^\n]*\nHost syshub-docker\n  HostName syshub-docker\.orb\.local\n  Port 22\n  User agent\n  IdentityFile \S+id_ed25519_hub_docker\n  IdentitiesOnly yes\n  UserKnownHostsFile \S+known_hosts\n  StrictHostKeyChecking yes\n/);
+      assert.match(cfg, /Host \*\n  ServerAliveInterval 30\n$/, 'la config existante est gardée, après le bloc');
+      run('config', JSON.stringify({ host: 'syshub-docker.orb.local', port: 2200, user: 'agent', known_hosts: [kh] }));
+      assert.equal(readFileSync(join(home, '.ssh', 'config'), 'utf8').match(/Host syshub-docker/g)!.length, 1, 'un seul bloc, remplacé');
+      assert.equal(readFileSync(join(hub, 'docker', 'env'), 'utf8'), 'DOCKER_HOST=ssh://syshub-docker\nHUB_DOCKER_ADDR=syshub-docker.orb.local\n');
+      const s = JSON.parse(run('status').stdout);
+      assert.equal(s.cli, '27.0.0-stub'); assert.equal(s.configured, true); assert.equal(s.reach, 'ok');
+      run('remove');
+      assert.equal(readFileSync(join(home, '.ssh', 'config'), 'utf8'), 'Host *\n  ServerAliveInterval 30\n');
+      assert.ok(!existsSync(join(hub, 'docker', 'env')));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('hub: workflow en cours = conteneurs gardés; workflow fini = supprimés au passage suivant; l\'agent reçoit DOCKER_HOST et son projet compose', async () => {
+    const t: TestHub = makeHub({ nodes: [{ id: 'dev', caps: ['build'] }, { id: 'dock', caps: ['docker'] }] });
+    try {
+      const nodeHub = (id: string) => t.hub.nodes().find(x => x.id === id)!.local!.hub_home;
+      // la machine de dev a reçu l'accès (ici sans SSH: on écrit ce que « config » aurait écrit)
+      mkdirSync(join(nodeHub('dev'), 'docker'), { recursive: true });
+      writeFileSync(join(nodeHub('dev'), 'docker', 'env'), 'DOCKER_HOST=ssh://syshub-docker\nHUB_DOCKER_ADDR=syshub-docker.orb.local\n');
+      const id = await t.hub.engine.start('name: d\nrepo: demo\nsteps:\n  - { id: task, type: input }\n  - { id: b, type: agent, role: build, node_cap: build, prompt: "STUB env DOCKER_HOST COMPOSE_PROJECT_NAME HUB_DOCKER_OWNER\\nSTUB sleep 2" }\nedges:\n  - { from: task, to: b }\n', 'Lance la pile');
+      const run = await waitFor(() => t.hub.db.get<{ id: string; state: string }>(`SELECT id, state FROM runs WHERE pipeline_run_id=? AND state='running'`, id), 20_000, 'agent au travail');
+      // l'agent « lance » sa pile sur la VM (faux docker partagé par les deux machines du bac à sable)
+      const st = join(t.sb.stubState, 'docker.json');
+      writeFileSync(st, JSON.stringify({ containers: [ctr(`hub-${id}-web-1`, { [P]: `hub-${id}` }), ctr('vieux', { 'syshub.owner': 'p_eeeeee555555' })], networks: [], volumes: [] }));
+      assert.deepEqual(t.hub.docker.activeOwners(), [id]);
+      await t.hub.docker.tick();
+      assert.equal(t.hub.docker.last.dock!.ok, true, t.hub.docker.last.dock!.error);
+      assert.deepEqual(JSON.parse(readFileSync(st, 'utf8')).containers.map((c: any) => c.Name), [`/hub-${id}-web-1`], 'pile du workflow en cours gardée, l\'autre (jamais vu actif, vieille) supprimée');
+      const view = await t.hub.docker.stacks('dock');
+      assert.equal(view.stacks[0]!.owner, id); assert.equal(view.stacks[0]!.kind, 'pipeline'); assert.equal(view.stacks[0]!.active, true);
+      assert.match(view.stacks[0]!.label, /^d · Lance la pile/);
+      await waitFor(() => t.hub.db.get<{ state: string }>('SELECT state FROM pipeline_runs WHERE id=?', id)!.state === 'done', 20_000, 'workflow fini');
+      const env = readFileSync(join(t.sb.stubState, `env-${run.id}`), 'utf8');
+      assert.match(env, /^DOCKER_HOST=ssh:\/\/syshub-docker$/m); assert.match(env, new RegExp(`^COMPOSE_PROJECT_NAME=hub-${id}$`, 'm')); assert.match(env, new RegExp(`^HUB_DOCKER_OWNER=${id}$`, 'm'));
+      const role = readFileSync(join(nodeHub('dev'), 'runs', run.id, 'role.md'), 'utf8');
+      assert.match(role, /## Docker \(VM partagée\)[\s\S]*syshub-docker\.orb\.local[\s\S]*--label syshub\.owner=\$HUB_DOCKER_OWNER/);
+      // fini: plus actif; la grâce (5 min) protège encore, puis le nettoyeur supprime
+      assert.deepEqual(t.hub.docker.activeOwners(), []);
+      await t.hub.docker.tick();
+      assert.equal(JSON.parse(readFileSync(st, 'utf8')).containers.length, 1, 'encore là pendant la grâce');
+      const seen = join(nodeHub('dock'), 'docker', 'seen.json'); const s = JSON.parse(readFileSync(seen, 'utf8')); s[id] -= 600; writeFileSync(seen, JSON.stringify(s));
+      await t.hub.docker.tick();
+      assert.equal(JSON.parse(readFileSync(st, 'utf8')).containers.length, 0, 'supprimée après la grâce');
+      const logs = t.hub.db.all<{ text: string }>(`SELECT text FROM logs WHERE kind='docker'`).map(l => l.text).join('\n');
+      assert.match(logs, new RegExp(`VM Docker dock : conteneurs supprimés \\(plus aucun agent actif\\) : hub-${id}-web-1 · ${id}`));
+      await assert.rejects(t.hub.docker.stacks('dev'), /n'est pas une VM Docker/);
+      await assert.rejects(t.hub.docker.stopOwner('dock', 'p_x;ls'), /propriétaire invalide/);
+    } finally { await t.close(); }
+  });
+});
+void execFileSync;

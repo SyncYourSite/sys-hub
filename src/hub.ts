@@ -14,6 +14,9 @@ import { ProposalService } from './proposals.ts';
 import { SetupEngine, SshAdmin, LocalAdmin, SshKeyscan, type Admin, type HostKeys } from './setup.ts';
 import { indexBrains, listRoles, loadNodes, readPipeline, writeJournal } from './brains.ts';
 import { GitHubs } from './github.ts';
+import { Plane } from './plane.ts';
+import { DockerHosts } from './docker.ts';
+import { Browsers } from './browser.ts';
 import type { NodeConf, RunRow, TaskSpec } from './types.ts';
 import { VsCodes } from './vscode.ts';
 import { Obsidian } from './obsidian.ts';
@@ -44,7 +47,7 @@ export function loadConfig(file?: string, env = process.env): HubConfig {
 }
 
 export interface Hub {
-  cfg: HubConfig; db: Db; runs: RunManager; engine: PipelineEngine; previews: PreviewService; bus: EventEmitter; logs: LogStore; transport: Transport; mcp: McpSync; setup: SetupEngine; proposals: ProposalService; logins: ClaudeLogins; vscode: VsCodes; github: GitHubs; obsidian: Obsidian;
+  cfg: HubConfig; db: Db; runs: RunManager; engine: PipelineEngine; previews: PreviewService; bus: EventEmitter; logs: LogStore; transport: Transport; mcp: McpSync; setup: SetupEngine; proposals: ProposalService; logins: ClaudeLogins; vscode: VsCodes; github: GitHubs; obsidian: Obsidian; plane: Plane; docker: DockerHosts; browsers: Browsers;
   nodes: () => NodeConf[]; ctx: () => ValidationCtx; reload: () => void; start: () => void; stop: () => Promise<void>;
 }
 
@@ -110,6 +113,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   fwd(runs, 'run:event'); fwd(runs, 'node:state'); fwd(runs, 'ratelimit');
   runs.on('run:state', (r: RunRow) => bus.emit('push', { type: 'run:state', data: summary(r) }));
   runs.on('run:resolved', () => bus.emit('push', { type: 'inbox', data: null }));
+  for (const ev of ['team:round', 'team:task', 'team:merged']) engine.on(ev, () => bus.emit('push', { type: 'team', data: null }));
   fwd(engine, 'pipeline:state'); fwd(engine, 'edge:fired'); fwd(engine, 'gate:opened'); fwd(previews, 'change', 'preview');
   for (const ev of ['run:finished', 'run:interrupted', 'run:resolved']) runs.on(ev, () => bus.emit('push', { type: 'inbox', data: null }));
   engine.on('gate:opened', () => bus.emit('push', { type: 'inbox', data: null }));
@@ -120,6 +124,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     db, brains: cfg.brains, data: cfg.data, localMode, nodes: () => nodes, reload,
     clone: (id, name, slug) => runs.clone(id, name, slug), health: (id, deep) => runs.health(id, deep), sync: id => runs.sync(id), setPaused: (id, p) => runs.setPaused(id, p),
     mcpPush: id => mcp.push(id), mcpConfigured: () => mcp.cur.exists && mcp.valid,
+    dockerStatus: async id => { const n = nodes.find(x => x.id === id); if (!n) throw new Error('machine inconnue'); const r = await transport.exec(n, 'docker-status'); if (r.code !== 0) throw new Error(r.stderr.trim().split('\n').pop() || 'docker-status'); return JSON.parse(r.stdout.trim().split('\n').pop() || '{}'); },
     admin: opts.admin ?? (localMode ? new LocalAdmin() : new SshAdmin(join(cfg.data, 'known_hosts'))), hostKeys: opts.hostKeys ?? new SshKeyscan(),
     log: (node, level, text) => { logs.add({ source: 'hub', node, level, kind: 'setup', text }); },
     brainsRepo: cfg.brainsRepo, owners: cfg.owners,
@@ -142,6 +147,12 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
       bus.emit('push', { type: 'vscode:launch', data: { node, prId, pipeline: r.pipeline } });
     } });
   const obsidian = new Obsidian({ brains: cfg.brains, data: cfg.data, hubPort: cfg.port, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'obsidian', text }); }, onChange: () => bus.emit('push', { type: 'obsidian' }) });
+  const plane = new Plane({ data: cfg.data, db, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'plane', text }); } });
+  plane.attach(engine);
+  const docker = new DockerHosts({ db, transport, nodes: () => nodes, data: cfg.data,
+    log: (text, level) => { logs.add({ source: 'hub', node: null, level: level ?? 'info', kind: 'docker', text }); }, onChange: () => bus.emit('push', { type: 'docker', data: null }) });
+  const browsers = new Browsers({ db, transport, nodes: () => nodes, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'docker', text }); } });
+  runs.prepare = (r, n, t) => browsers.prepare(r, n, t);
   const github = new GitHubs({ transport, node: id => nodes.find(n => n.id === id),
     log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'github', text }); },
     onChange: id => bus.emit('push', { type: 'github', data: id }) });
@@ -153,12 +164,12 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
       if (snap && !setup.isRunning(id) && snap.steps.some(s => s.id === 'login' && s.state === 'manual')) setup.run(id, {}).catch(e => log(`installation de ${id} après connexion: ${(e as Error).message}`));
     } });
   return {
-    cfg, db, runs, engine, previews, bus, logs, transport, mcp, setup, proposals, logins, vscode, github, obsidian, nodes: () => nodes, ctx,
+    cfg, db, runs, engine, previews, bus, logs, transport, mcp, setup, proposals, logins, vscode, github, obsidian, plane, docker, browsers, nodes: () => nodes, ctx,
     reload,
-    start: () => { indexBrains(db, cfg.brains); mcp.reload(); runs.start(); engine.recover(); previews.recover(); mcp.watch(); if (mcp.cur.exists && mcp.valid) void mcp.pushAll();
+    start: () => { indexBrains(db, cfg.brains); mcp.reload(); runs.start(); engine.recover(); previews.recover(); mcp.watch(); docker.start(); if (mcp.cur.exists && mcp.valid) void mcp.pushAll();
       // VS Code déjà lancé sur une machine (hub redémarré): on relève tout de suite les demandes de son chat Claude
       if (cfg.transport === 'ssh') setTimeout(() => { for (const n of nodes) void vscode.status(n.id).catch(() => {}); }, 1500).unref(); },
-    stop: async () => { logins.stop(); github.stop(); obsidian.stopAll(); vscode.stopAll(); mcp.stop(); previews.stop(); await runs.stop(); await engine.idle(); db.close(); },
+    stop: async () => { docker.stop(); browsers.stopAll(); logins.stop(); github.stop(); obsidian.stopAll(); vscode.stopAll(); mcp.stop(); previews.stop(); await runs.stop(); await engine.idle(); db.close(); },
   };
 }
 
@@ -168,5 +179,6 @@ export function summary(r: RunRow) {
     role: r.role, state: r.state, waitingFor: r.waiting_for, sessionId: r.session_id, exitCode: r.exit_code,
     parentRunId: r.parent_run_id, wtOwner: r.wt_owner ?? undefined, resolvedBy: r.resolved_by, cost: r.cost_usd, note: r.note,
     createdAt: r.created_at, finishedAt: r.finished_at, chat: r.purpose === 'chat' || undefined, preview: r.purpose === 'preview' || undefined,
+    browser: /"browser":true/.test(r.task) || undefined,
   };
 }

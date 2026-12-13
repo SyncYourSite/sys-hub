@@ -21,6 +21,7 @@ const WHITELIST = [
   new RegExp(`^clone ${NAME} ${NAME}/${NAME}$`),
   /^sync$/, /^health( deep)?$/, /^claude-login$/, /^vscode-(install|start|stop|status|pipe|focus|requests)$/, /^github-(install|status|login|cancel|token|logout|repos)$/,
   /^logs( [0-9]{1,3})?$/, /^mcp-apply$/, /^mcp-status$/,
+  /^docker-(active|reap|stacks|status|allow|revoke)$/, /^docker-stop [pr]_[a-z0-9]{6,40}$/, /^docker-log( [0-9]{1,4})?$/, /^docker-client-(key|config|status|remove)$/, /^docker-browser-start [pr]_[a-z0-9]{6,40} r_[a-z0-9]{6,40}$/, /^docker-browser-(pipe|stop) r_[a-z0-9]{6,40}$/, /^docker-browser-image$/,
 ];
 
 export function assertCommand(cmd: string): void {

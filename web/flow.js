@@ -19,9 +19,12 @@ const ICONS = {
   ship: ['M3 11.5L21 3l-8.5 18-2.2-7.3z', 'M10.3 13.7L21 3'],
   gear: ['M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', 'M12 2v3', 'M12 19v3', 'M2 12h3', 'M19 12h3', 'M4.9 4.9l2.1 2.1', 'M17 17l2.1 2.1', 'M4.9 19.1L7 17', 'M17 7l2.1-2.1'],
   repo: ['M6 3h11a1 1 0 0 1 1 1v14H7a2 2 0 0 0-2 2V4a1 1 0 0 1 1-1z', 'M5 20a2 2 0 0 0 2 2h11v-4', 'M9 7h5'],
+  globe: ['M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z', 'M3.5 9h17', 'M3.5 15h17', 'M12 3c2.6 2.6 3.9 5.6 3.9 9s-1.3 6.4-3.9 9c-2.6-2.6-3.9-5.6-3.9-9s1.3-6.4 3.9-9z'],
   box: ['M12 2l9 5v10l-9 5-9-5V7z', 'M3 7l9 5 9-5', 'M12 12v10'],
   server: ['M4 4h16v6H4z', 'M4 14h16v6H4z', 'M8 7h.01', 'M8 17h.01'],
   laptop: ['M5 5h14v10H5z', 'M2 19h20'],
+  merge: ['M8.5 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0', 'M8.5 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0', 'M20.5 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0', 'M6 8.5v7', 'M6 8.5c.4 2.6 3.6 3.5 9.5 3.5'],
+  team: ['M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6', 'M3 20c0-3.3 2.7-5.6 6-5.6s6 2.3 6 5.6', 'M16 5.2a3 3 0 0 1 0 5.6', 'M18 14.6c1.9.6 3 2.6 3 5.4'],
 };
 export function icon(name, cls = '') {
   const el = svg('svg', { class: `ico ${cls}`.trim(), viewBox: '0 0 24 24', 'aria-hidden': 'true' });
@@ -35,6 +38,7 @@ export function iconOf(s) {
   if (s.type === 'agent') return ROLE_ICON[s.role] || 'agent';
   if (s.type === 'script') return SCRIPT_ICON[s.script] || 'term';
   if (s.type === 'gate') return 'person';
+  if (s.type === 'team') return 'team';
   if (s.type === 'command') return s.command === 'ship' ? 'ship' : 'gear';
   return 'agent';
 }
@@ -49,13 +53,15 @@ export function purpose(s) {
   if (s.type === 'script') return SCRIPT[s.script] || `script « ${s.script} »`;
   if (s.type === 'gate') return 'ta relecture';
   if (s.type === 'command') return CMD[s.command] || s.command;
+  if (s.type === 'team') return `une équipe de ${s.agents ?? 3} dev${(s.agents ?? 3) > 1 ? 's' : ''}`;
   return s.type;
 }
 export function explain(s) {
   const where = s.node ? ` sur la machine « ${s.node} »` : s.node_cap ? ` sur une machine « ${s.node_cap} »` : '';
   if (s.type === 'input') return 'Ta tâche, écrite au lancement : c\'est la mission de départ.';
-  if (s.type === 'agent') return `Une session Claude Code (rôle « ${s.role} »)${where} reçoit sa mission et travaille dans sa propre copie du projet.${s.verdict ? ' Elle doit finir par un verdict, réussi ou échec, qui décide de la suite.' : ''}`;
+  if (s.type === 'agent') return `Une session Claude Code (rôle « ${s.role} »)${where} reçoit sa mission et travaille dans sa propre copie du projet.${s.browser ? ' Elle a un navigateur de test (Chromium sur la VM Docker) : tu le regardes en direct.' : ''}${s.verdict ? ' Elle doit finir par un verdict, réussi ou échec, qui décide de la suite.' : ''}`;
   if (s.type === 'script') return `Un script automatique, sans IA${where}. Il réussit ou il échoue.`;
+  if (s.type === 'team') return `Le manager découpe la demande en tâches ; jusqu'à ${s.agents ?? 3} sessions Claude Code (rôle « ${s.role} »)${where} les font en même temps, une par tâche, chacune dans sa propre branche. Quand tout est fait, le hub fusionne leurs branches${s.merge === false ? ' (fusion désactivée ici)' : ''}.`;
   if (s.type === 'gate') return 'C\'est toi : tu testes le résultat dans l\'application de test, puis tu valides (livraison) ou tu demandes une correction.';
   if (s.type === 'command') return s.command === 'ship' ? 'Le hub pousse la branche du projet sur GitHub : le travail est livré.' : `Commande du hub : ${s.command}.`;
   return '';
@@ -83,8 +89,14 @@ export function order(P) {
 }
 
 /** Raison de blocage du moteur → phrase compréhensible, l'étape concernée et si « relancer l'étape » a du sens. */
-export function explainStuck(reason) {
+export function explainStuck(reason, stuckStep = null) {
   const r = String(reason || ''); let m;
+  if ((m = /^(\S+) n'a pas écrit (\S+) \(la liste des tâches de l'équipe (\S+)\)/.exec(r))) return { step: m[1], retry: true, text: `« ${m[1]} » devait écrire la liste des tâches de l'équipe « ${m[3]} » dans ${m[2]}, et ne l'a pas fait. Relance-le : il reprend sa session avec cette consigne.` };
+  if ((m = /^liste des tâches illisible \((\S+)\) : (.*)/.exec(r))) return { step: stuckStep, retry: true, text: `La liste des tâches (${m[1]}) est illisible : ${m[2]}. Relance le manager pour qu'il la corrige.` };
+  if ((m = /^tâche (\S+) \(« (.*) »\) : run (\S+)(?: \((.*)\))?$/.exec(r))) return { step: stuckStep, retry: true, text: `Le dev de la tâche « ${m[2]} » ${m[3] === 'lost' ? 'ne répond plus' : m[3] === 'cancelled' ? 'a été annulé' : 's\'est arrêté en erreur'}${m[4] ? ` (${m[4]})` : ''}. Les autres devs continuent ; « Relancer » ne refait que les tâches en échec, puis le hub fusionne.` };
+  if ((m = /^tâche (\S+) : push impossible \((.*)\)/.exec(r))) return { step: stuckStep, retry: true, text: `La branche de la tâche « ${m[1]} » n'a pas pu être poussée : ${m[2]}` };
+  if ((m = /^fusion des branches de l'équipe (\S+) : (.*)/.exec(r))) return { step: m[1], retry: true, text: `La fusion des branches de l'équipe « ${m[1]} » ne s'est pas terminée (${m[2]}).` };
+  if ((m = /^push impossible après la fusion \((\S+)\) : (.*)/.exec(r))) return { step: m[1], retry: true, text: `Les branches sont fusionnées, mais la branche du workflow n'a pas pu être poussée : ${m[2]}` };
   if ((m = /^verdict absent \((.+?)\) à l'étape (\S+)/.exec(r))) return { step: m[2], retry: true, text: `L'étape « ${m[2]} » devait finir en écrivant son verdict (réussi ou échec) dans ${m[1]}. Elle ne l'a pas fait : le workflow ne sait pas s'il doit continuer ou faire corriger, alors il s'arrête.` };
   if ((m = /^verdict illisible à l'étape (\S+): (.*)/.exec(r))) return { step: m[1], retry: true, text: `L'étape « ${m[1]} » a écrit un verdict illisible (${m[2]}). Il faut « pass » ou « fail ».` };
   if ((m = /^run (failed|lost) à l'étape (\S+?)(?:: (.*))?$/.exec(r))) return { step: m[2], retry: true, text: m[1] === 'lost' ? `La session de « ${m[2]} » ne répond plus (machine redémarrée ou processus arrêté).` : `La session de « ${m[2]} » s'est terminée en erreur${m[3] ? ` : ${m[3]}` : ''}.` };
@@ -132,7 +144,7 @@ export function renderFlow(el, snap, opts = {}) {
   const events = snap.edgeEvents || []; const now = Date.now();
   const sig = JSON.stringify([steps.map((s) => [s.id, s.state, s.gate && s.gate.state]), events.length, snap.state, snap.stuckReason, snap.iterations, Math.floor(now / 5000), opts.sig || '', opts.sel || '']);
   if (el.dataset.sig === sig) return; el.dataset.sig = sig;
-  const stuckStep = snap.state === 'stuck' ? explainStuck(snap.stuckReason).step : null;
+  const stuckStep = snap.state === 'stuck' ? explainStuck(snap.stuckReason, snap.stuckStep).step : null;
   // placement: une colonne par profondeur, les étapes parallèles l'une sous l'autre; les boucles passent au-dessus
   const cols = {}; for (const s of steps) (cols[depth[s.id] ?? 0] ||= []).push(s);
   const rows = Math.max(1, ...Object.values(cols).map((c) => c.length));

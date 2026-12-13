@@ -23,6 +23,12 @@ export interface RunManagerOptions {
   taskHook?: (node: NodeConf, task: TaskSpec) => TaskSpec;
 }
 
+/** Préparation pas encore prête (ex. image du navigateur en construction): la session reste en attente et réessaie. */
+export class StartLater extends Error { retryMs: number; constructor(msg: string, retryMs = 5000) { super(msg); this.retryMs = retryMs; } }
+/** Préparation impossible: la session échoue avec ce message (démarrage refusé). */
+export class StartRefused extends Error {}
+const PREPARE_MAX_MS = 20 * 60_000;
+
 const ACTIVE: RunState[] = ['starting', 'running'];
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const uniq = <T>(a: T[]) => [...new Set(a)];
@@ -34,6 +40,9 @@ export class RunManager extends EventEmitter {
   private ticking = false; private scheduling = false; private again = false;
   private inflight = new Set<string>(); private rateLimitedUntil = 0; private startFailures = new Map<string, number>();
   private current: Promise<void> = Promise.resolve(); private taskHook?: RunManagerOptions['taskHook'];
+  private deferred = new Map<string, { until: number; since: number }>();
+  /** Préparation asynchrone juste avant l'envoi à la machine (ex. démarrer le navigateur de test sur la VM Docker). */
+  prepare?: (run: RunRow, node: NodeConf, task: TaskSpec) => TaskSpec | Promise<TaskSpec>;
   log: (msg: string) => void;
 
   constructor(o: RunManagerOptions) {
@@ -83,6 +92,8 @@ export class RunManager extends EventEmitter {
     const id = `r_${randomBytes(6).toString('hex')}`;
     let owner = id;
     if (spec.task.wt_of) owner = this.get(spec.task.wt_of)?.wt_owner ?? spec.task.wt_of;
+    // propriétaire des conteneurs Docker de la session: son workflow (sinon la session elle-même), gardé par les reprises
+    spec = { ...spec, task: { ...spec.task, owner: spec.task.owner ?? spec.pipelineRunId ?? id } };
     this.db.run(
       `INSERT INTO runs(id,pipeline_run_id,step_id,node_id,cap,repo,branch,role,state,parent_run_id,wt_owner,task,on_denied,created_at,purpose)
        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -128,6 +139,7 @@ export class RunManager extends EventEmitter {
   private async scheduleOnce() {
     if (Date.now() < this.rateLimitedUntil) return;
     for (const run of this.db.all<RunRow>(`SELECT * FROM runs WHERE state='pending' ORDER BY created_at, id`)) {
+      if ((this.deferred.get(run.id)?.until ?? 0) > Date.now()) continue;
       const node = this.pickNode(run);
       if (node) await this.startOn(run.id, node);
     }
@@ -142,10 +154,27 @@ export class RunManager extends EventEmitter {
     const row = this.get(id)!;
     try {
       let payload = row.task;
-      if (this.taskHook) {
-        const t0 = JSON.parse(row.task) as TaskSpec; const t1 = this.taskHook(node, t0);
-        if (t1 !== t0) { payload = JSON.stringify(t1); this.db.run('UPDATE runs SET task=? WHERE id=?', payload, id); }
+      const t0 = JSON.parse(row.task) as TaskSpec; let t1 = this.taskHook ? this.taskHook(node, t0) : t0;
+      if (this.prepare) {
+        // synchrone quand il n'y a rien à préparer: pas d'attente de plus avant l'envoi (même déroulé qu'avant)
+        try { const p = this.prepare(row, node, t1); t1 = p instanceof Promise ? await p : p; this.deferred.delete(id); }
+        catch (e) {
+          const d = this.deferred.get(id);
+          if (e instanceof StartLater && (!d || Date.now() - d.since < PREPARE_MAX_MS)) {
+            this.deferred.set(id, { until: Date.now() + e.retryMs, since: d?.since ?? Date.now() });
+            this.setState(id, 'pending', { note: e.message });
+            return;
+          }
+          if (e instanceof StartLater || e instanceof StartRefused) {
+            this.deferred.delete(id);
+            this.setState(id, 'failed', { note: `démarrage refusé: ${e instanceof StartLater ? `délai dépassé (${e.message})` : e.message}`, finished_at: Date.now() });
+            this.emit('run:finished', this.get(id));
+            return;
+          }
+          throw e;
+        }
       }
+      if (t1 !== t0) { payload = JSON.stringify(t1); this.db.run('UPDATE runs SET task=? WHERE id=?', payload, id); }
       const r = await this.transport.exec(node, `start ${id}`, payload);
       let j: any = {}; try { j = JSON.parse(r.stdout.trim().split('\n').pop() || '{}'); } catch { /* sortie illisible */ }
       if (r.code !== 0 || j.error) {
@@ -451,7 +480,8 @@ export class RunManager extends EventEmitter {
     try {
       const r = await this.transport.exec(n, deep ? 'health deep' : 'health');
       const j = JSON.parse(r.stdout.trim().split('\n').pop() || '{}');
-      const bad = r.code !== 0 || j.claude_version === 'absent' || Object.values(j.repos ?? {}).includes('ko') || j.claude_login === 'ko';
+      const dockerVm = n.caps.length > 0 && n.caps.every(c => c === 'docker');      // VM Docker: pas d'agent, pas de claude attendu
+      const bad = r.code !== 0 || (!dockerVm && (j.claude_version === 'absent' || Object.values(j.repos ?? {}).includes('ko') || j.claude_login === 'ko'));
       this.db.run(
         `UPDATE nodes SET state=?, claude_version=?, claude_login=CASE WHEN ?='unknown' THEN claude_login ELSE ? END,
          last_health=?, last_seen=?, last_deep_check=CASE WHEN ? THEN ? ELSE last_deep_check END WHERE id=?`,

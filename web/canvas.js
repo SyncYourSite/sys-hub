@@ -4,7 +4,9 @@ import { questionUI, approvalUI, gateUI, retryUI } from './blocks.js';
 import { renderConsole, composer, agentLabel } from './console.js';
 import { icon, iconOf, purpose, explain, startsWhen, order, explainStuck, isStub, stubNodes, renderFlow, projects } from './flow.js';
 import { roleExtras } from './agents.js';
+import { bot } from './bot.js';
 import { vscodeHref } from './infra.js';
+import { openBrowserView } from './docker.js';
 import { crumbs, projOf } from './projects.js';
 import { loggedOut, claudeBanner } from './claude.js';
 
@@ -120,7 +122,7 @@ function updateBanner() {
   const b = S.cv.banner; const sn = S.snap;
   const sig = sn ? JSON.stringify([sn.state, sn.stuckReason]) : ''; if (b.dataset.sig === sig) return; b.dataset.sig = sig;
   if (sn && sn.state === 'stuck') {
-    const x = explainStuck(sn.stuckReason); const st = x.step && sn.steps.find((q) => q.id === x.step);
+    const x = explainStuck(sn.stuckReason, sn.stuckStep); const st = x.step && sn.steps.find((q) => q.id === x.step);
     const demo = st && st.type === 'agent' && isStub(st.node) ? ' Ici c\'est normal : cette machine utilise le faux Claude de démo, qui ne fait rien de réel.' : '';
     b.className = 'banner';
     fill(b, h('div', {}, h('b', { text: 'Workflow arrêté. ' }), x.text + demo),
@@ -146,13 +148,13 @@ function updateBoard(P) {
   const cv = S.cv;
   renderFlow(cv.flow, S.snap, { onPick: focusStep });
   const { steps, depth } = order(P);
-  const shown = steps.filter((s) => ['agent', 'script', 'gate'].includes(s.type));
+  const shown = steps.filter((s) => ['agent', 'script', 'gate', 'team'].includes(s.type));
   shown.forEach((s, i) => {
     let w = cv.wins[s.id]; if (!w) w = cv.wins[s.id] = makeWindow(s, true);
     if (cv.grid.children[i] !== w.el) cv.grid.insertBefore(w.el, cv.grid.children[i] || null);
     w.num = steps.indexOf(s) + 1; w.when = startsWhen(P, s.id, depth);
     const attn = s.state === 'waiting_human' || s.state === 'waiting_gate';
-    w.el.className = `win live board${s.type === 'gate' ? ' gate' : ''}${ACTIVE_W.includes(s.state) ? ' on' : ''}${attn ? ' attn' : ''}`;
+    w.el.className = `win live board${s.type === 'gate' ? ' gate' : ''}${s.type === 'team' ? ' team' : ''}${ACTIVE_W.includes(s.state) ? ' on' : ''}${attn ? ' attn' : ''}`;
     updateWindow(w, s, true);
   });
   for (const id of Object.keys(cv.wins)) if (!shown.some((s) => s.id === id)) { cv.wins[id].el.remove(); delete cv.wins[id]; }
@@ -204,11 +206,12 @@ function makeWindow(s, board = false) {
   const title = h('div', { class: 'title' }, lights(), name, exp);
   const l1 = h('div', { class: 'l1' }), l2 = h('div', { class: 'l2' });
   const vs = h('a', { class: 'vsc hidden', title: 'Ouvre l\'espace de travail de cette session dans VS Code (Remote-SSH) : le code, et hub-console pour la session Claude Code' }, icon('code', 'xs'), 'VS Code');
-  const meta = h('div', { class: 'meta' }, l1, l2, vs);
+  const bw = h('button', { class: 'vsc bwr hidden', title: 'Le navigateur de test de cet agent, en direct (tu peux prendre la main)', onclick: () => { const st = S.snap && S.snap.steps.find((q) => q.id === s.id); if (st && st.runId) openBrowserView(st.runId, s.id); } }, icon('globe', 'xs'), 'Navigateur');
+  const meta = h('div', { class: 'meta' }, l1, l2, bw, vs);
   const feed = h('div', { class: `feed cc${board ? ' full' : ' compact'}` }); const chips = h('div', { class: 'chips hidden' }); const act1 = h('div', { class: 'act hide' });
   const why = h('div', { class: 'why hidden' });
   el.append(title, meta, why, feed, chips, act1);
-  const w = { el, title, name, l1, l2, why, feed, chips, exp, act: act1, vs, sig: '', dragging: false, board };
+  const w = { el, title, name, l1, l2, why, feed, chips, exp, act: act1, vs, bw, sig: '', dragging: false, board };
   if (board && s.type === 'agent') { w.cmp = composer(`win:${S.runId}:${s.id}`); w.cmp.el.classList.add('wcmp'); el.append(w.cmp.el); }
   el.addEventListener('click', (ev) => { if (!S.snap || ev.target.closest('button, input, textarea, select, a, .title')) return; const st = S.snap.steps.find((q) => q.id === s.id); if (st && st.runId && (st.type === 'agent' || st.type === 'script')) target(s.id); });
   feed.addEventListener('dblclick', () => openConsole(s.id));
@@ -232,7 +235,7 @@ export function openConsole(stepId, agent) {
   S.hooks.openDrawer({ type: 'run', id: st.runId, step: stepId, focus: agent || null });
 }
 function updateWindow(w, s, live) {
-  const label = ({ input: 'point de départ : ta tâche', agent: `agent ${s.role || ''}`, script: `script ${s.script || ''}`, gate: 'ta relecture', command: s.command || 'commande' })[s.type] || s.type;
+  const label = ({ input: 'point de départ : ta tâche', team: `équipe ${s.role || ''}`, agent: `agent ${s.role || ''}`, script: `script ${s.script || ''}`, gate: 'ta relecture', command: s.command || 'commande' })[s.type] || s.type;
   const nm = w.board ? `${w.num}. ${s.id} — ${purpose(s)}` : s.id;
   if (w.name.dataset.nm !== nm) { w.name.dataset.nm = nm; fill(w.name, icon(iconOf(s), 'sm'), h('span', { text: nm })); w.name.title = `${s.id} : ${purpose(s)}`; }
   if (w.board) {
@@ -244,12 +247,14 @@ function updateWindow(w, s, live) {
   const run1 = s.runId && S.state.runs.find((x) => x.id === s.runId);
   const href = live && run1 && s.type !== 'gate' ? vscodeHref(run1.nodeId, run1.wtOwner || run1.id) : null;
   w.vs.classList.toggle('hidden', !href); if (href) w.vs.href = href;
+  w.bw.classList.toggle('hidden', !(live && s.type === 'agent' && s.browser && s.runId && run1 && run1.state !== 'pending'));
   const det = live
-    ? [s.node, s.type === 'agent' ? (s.modelUsed ? `${s.modelUsed}${s.model === 'auto' ? ' (choisi par l\'analyse)' : ''}` : s.model === 'auto' ? 'modèle choisi par l\'analyse' : s.model) : '', fmtCost(s.cost), s.runs && s.runs.length > 1 ? `${s.runs.length} passages` : '', s.state === 'skip' ? 'sautée à ta demande' : '']
-    : (s.type === 'agent' || s.type === 'script' ? [s.node_cap, s.push ? 'push' : '', s.detach ? 'détaché' : ''] : []);
+    ? s.type === 'team' ? teamDetail(s) : [s.node, s.type === 'agent' ? (s.modelUsed ? `${s.modelUsed}${s.model === 'auto' ? ' (choisi par l\'analyse)' : ''}` : s.model === 'auto' ? 'modèle choisi par l\'analyse' : s.model) : '', fmtCost(s.cost), s.runs && s.runs.length > 1 ? `${s.runs.length} passages` : '', s.state === 'skip' ? 'sautée à ta demande' : '']
+    : (s.type === 'team' ? [s.node_cap, `${s.agents ?? 3} devs`] : s.type === 'agent' || s.type === 'script' ? [s.node_cap, s.push ? 'push' : '', s.detach ? 'détaché' : ''] : []);
   w.l2.textContent = det.filter(Boolean).join(', '); w.l2.title = w.l2.textContent;
-  w.exp.classList.toggle('hidden', !live || !s.runId);
+  w.exp.classList.toggle('hidden', !live || !s.runId || s.type === 'team');
   if (!live) { w.feed.classList.add('hidden'); w.chips.classList.add('hidden'); w.act.classList.add('hide'); return; }
+  if (s.type === 'team') { updateTeam(w, s); return; }
   w.feed.classList.toggle('hidden', w.board && s.type === 'gate');      // relecture: pas de console, la carte d'action prend la place
   if (s.chain && s.chain.length) {
     const tree = renderConsole(w.feed, s.chain, w.board ? { onAgent: (id) => openConsole(s.id, id) } : { compact: true });
@@ -268,6 +273,44 @@ function updateWindow(w, s, live) {
   else if (s.waitingFor === 'approval' && s.approvals.length) node = approvalUI(s.runId, s.approvals, key('a'));
   else if (['failed', 'lost', 'cancelled'].includes(s.state) && s.runId) node = retryUI(s.runId);
   if (node) { fill(w.act, node); w.act.classList.remove('hide'); } else w.act.classList.add('hide');
+}
+
+// ---------- une équipe: une carte par tâche, un robot par dev ----------
+const TASK_FR = { todo: 'à faire', queued: 'attend une machine libre', running: 'en cours', waiting_human: 't\'attend', done: 'faite', failed: 'en échec', cancelled: 'annulée' };
+const TASK_CHIP = { todo: 'idle', queued: 'pending', running: 'running', waiting_human: 'waiting_human', done: 'done', failed: 'failed', cancelled: 'cancelled' };
+const TASK_BOT = { todo: 'off', queued: 'idle', running: 'work', waiting_human: 'wait', done: 'idle', failed: 'fail', cancelled: 'off' };
+const MERGE_FR = { running: 'fusion en cours', merging: 'fusion en cours', done: 'branches fusionnées', conflict: 'fusion en conflit' };
+function teamDetail(s) {
+  const v = s.team; if (!v || !v.round) return [s.node_cap, `jusqu'à ${s.agents ?? 3} devs`];
+  const busy = v.tasks.filter((t) => t.state === 'running' || t.state === 'waiting_human').length;
+  const cost = v.tasks.reduce((a, t) => a + (t.cost || 0), 0);
+  return [`${v.tasks.filter((t) => t.state === 'done').length}/${v.tasks.length} tâches faites`, busy ? `${busy} dev${busy > 1 ? 's' : ''} au travail` : '', v.round > 1 ? `manche ${v.round}` : '', cost ? fmtCost(cost) : ''];
+}
+function updateTeam(w, s) {
+  w.chips.classList.add('hidden'); w.feed.classList.remove('hidden'); w.feed.__cc = null;
+  const v = s.team || { round: 0, tasks: [], agents: s.agents ?? 3, state: 'idle', mergeRun: null };
+  const sig = JSON.stringify([v, w.when, w.board]); if (w.sig === sig) return; w.sig = sig;
+  w.act.classList.add('hide');
+  if (!v.round) { fill(w.feed, h('div', { class: 'hint', text: `Le manager n'a pas encore donné les tâches.${w.board && w.when ? ` ${w.when}` : ''}` })); return; }
+  const card = (t) => {
+    const st = t.state; const who = t.agent ? `dev ${t.agent}` : `attend qu'un des ${v.agents} devs se libère`;
+    const ask = st === 'waiting_human' && t.runId
+      ? (t.waitingFor === 'question' && t.question ? questionUI(t.runId, t.question, `${t.runId}:q`) : h('button', { class: 'primary sm', text: 'Voir ce qu\'il demande', onclick: () => S.hooks.openDrawer({ type: 'run', id: t.runId, step: s.id }) }))
+      : null;
+    return h('div', { class: `tcard ${st}`, 'data-task': t.key },
+      h('div', { class: 'tc-top' }, bot(TASK_BOT[st] || 'idle', s.role, 'sm'),
+        h('div', { class: 'tc-main' },
+          h('div', { class: 'tc-t' }, h('b', { text: t.title }), t.ext && t.ext.url ? h('a', { class: 'tc-ref', href: t.ext.url, target: '_blank', rel: 'noopener noreferrer', title: 'Ouvrir la tâche dans Plane', text: `${t.ext.key || t.ref || 'Plane'} ↗` }) : t.ref ? h('span', { class: 'tc-ref', text: t.ref }) : null),
+          h('div', { class: 'tc-m' }, h('span', { class: `state ${TASK_CHIP[st] || st}`, text: TASK_FR[st] || st }), h('span', { text: [who, t.node, fmtCost(t.cost)].filter(Boolean).join(' · ') }))),
+        t.runId && s.browser && ['running', 'waiting_human', 'done', 'failed'].includes(st) ? h('button', { class: 'ghost sm tc-open', title: `Navigateur de test de ce dev, en direct`, onclick: () => openBrowserView(t.runId, `${s.id} · ${t.title}`) }, icon('globe', 'xs'), 'Navigateur') : null,
+        t.runId ? h('button', { class: 'ghost sm tc-open', text: 'Console', title: `Console de ce dev (${t.branch})`, onclick: () => S.hooks.openDrawer({ type: 'run', id: t.runId, step: s.id }) }) : null),
+      st === 'failed' && t.note ? h('div', { class: 'tc-note', text: t.note }) : null, ask);
+  };
+  const m = v.mergeRun; const ms = v.state === 'merging' ? 'merging' : v.state;
+  const merge = m || v.state !== 'running'
+    ? h('div', { class: `tmerge ${ms}` }, icon('merge', 'xs'), h('b', { text: MERGE_FR[ms] || ms }), h('span', { class: 'muted', text: ms === 'done' ? `dans ${(S.snap && S.snap.branch) || 'la branche du workflow'}` : m && m.result ? m.result.replace(/^fusion : /, '') : '' }))
+    : h('div', { class: 'tmerge muted' }, icon('merge', 'xs'), h('span', { text: `Quand toutes les tâches sont faites, le hub fusionne les ${v.tasks.length} branches dans celle du workflow.` }));
+  fill(w.feed, h('div', { class: 'tboard' }, v.tasks.map(card), s.merge === false ? null : merge));
 }
 
 const PREVIEW_FR = { running: ['ok', 'prête'], starting: ['wait', 'démarre…'], pending: ['wait', 'démarre…'], failed: ['bad', 'n\'a pas démarré'], lost: ['bad', 'ne répond plus'], done: ['muted', 'arrêtée'], cancelled: ['muted', 'arrêtée'] };

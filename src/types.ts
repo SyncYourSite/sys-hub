@@ -21,6 +21,12 @@ export interface TaskSpec {
   prompt?: string;
   allowedTools?: string[]; mcp?: string[];
   resume?: string; wt_of?: string; detach?: boolean;
+  /** Arguments d'un script (ex: branches à fusionner), validés sur la machine. */
+  args?: string[];
+  /** Propriétaire des conteneurs Docker de la session (VM partagée): l'id du workflow, sinon celui de la session. */
+  owner?: string;
+  /** Navigateur de test demandé par l'étape; le hub le démarre sur la VM Docker et donne son conteneur (browser_container). */
+  browser?: boolean; browser_container?: string;
   /** Modèle Claude de la session (alias « sonnet », « opus », « haiku »… ou nom complet). Absent: celui du compte. */
   model?: string;
   /** Reprise du même passage (autorisation, réponse, discussion, relance d'une étape bloquée): le verdict déjà écrit est gardé. */

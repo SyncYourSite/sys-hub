@@ -92,6 +92,31 @@ forced command carries the orders, and a single journal records everything.
 
 <p align="center"><img src="docs/screenshots/activity.png" alt="The live activity feed" width="49%"> <img src="docs/screenshots/light-theme.png" alt="Light theme" width="49%"></p>
 
+### Teams of agents
+
+- A `team` step: a **manager** agent splits the request into tasks (`.hub/tasks.json`), and up to N **dev** agents work on them at the same time, each on its own branch.
+  When every task is done, the hub merges the branches into the workflow's branch. On a conflict, the workflow follows its `fail` arrow (for example back to the manager).
+- One card per task, with a robot per dev: who works on what, who waits for a free machine, who asks you a question.
+- **Plane** (optional): connect a [Plane](https://plane.so/open-source) project in *Connections*. When you launch a workflow, pick open work items: the manager receives them, the task cards link to them, and the hub moves them to *In progress* and *Done* and comments as the work advances.
+
+<p align="center"><img src="docs/screenshots/team.png" alt="A team: the manager's tasks, one dev per task" width="100%"></p>
+
+### A shared Docker VM, cleaned up for you
+
+- Add a machine with the single capability `docker`. The wizard installs Docker, compose and a cleanup timer.
+  Agents on the dev machines run `docker compose` there (`DOCKER_HOST=ssh://…`), each machine with its own key, limited to `docker system dial-stdio`.
+- Every container belongs to its workflow (`COMPOSE_PROJECT_NAME=hub-<workflow>`, or a `syshub.owner` label). Every minute the hub sends the list of workflows still running.
+  A container that no agent uses anymore is stopped and removed after a grace period, with its networks and volumes. If the hub goes silent, only very old containers are removed.
+- *Infrastructure* shows the containers per workflow and the cleanup log, and lets you give or remove each machine's access.
+
+### A test browser you can watch live
+
+- An agent step with `browser: true` gets its own Chromium, in a container on the Docker VM, driven through Playwright MCP.
+- You watch the same browser live in the hub. Click *Take control* to click and type in it yourself.
+- The browser belongs to the workflow, so the same cleanup removes it.
+
+<p align="center"><img src="docs/screenshots/test-browser.png" alt="The agent's test browser, live in the hub" width="100%"></p>
+
 ## How it works
 
 ```mermaid
@@ -133,6 +158,9 @@ flowchart TB
 | Hardened local API | JSON only, Origin check, optional token compared in constant time, 1 MB body limit, strict CSP (`default-src 'self'`, no inline script or style). Agent output is always rendered as text. |
 | Secrets are masked | Detected secrets (API keys, tokens, private keys) are masked before anything is stored or displayed. |
 | Local by default | The hub refuses to listen outside `127.0.0.1` without `HUB_TOKEN`. VS Code and Obsidian are relayed with a per-session token. |
+| Narrow Docker access | A dev machine's key on the Docker VM can only run `docker system dial-stdio`, and the machine checks the VM fingerprint confirmed in the hub. The hub's key there only runs the whitelisted cleanup and browser commands. |
+| The live browser stays local | Its viewer listens only inside its container. The hub relays it to `127.0.0.1`, and each request carries a per-browser token. |
+| The Plane key stays on the hub | Stored with mode 600, never logged and never sent to the UI. Text coming from Plane is given to agents as quoted data, not as instructions. |
 
 ## Quick start (demo, no account needed)
 
@@ -191,10 +219,10 @@ CLI: `npm run hubctl -- serve | demo | validate <pipeline.yml> | setup <machine>
 |---|---|
 | [`src/`](src) | The hub: HTTP API and SSE, workflow engine, runs, SSH transport, setup wizard, MCP sync, VS Code / Obsidian / GitHub integrations |
 | [`web/`](web) | The UI: plain ES modules and CSS, with no framework and no bundler |
-| [`node/`](node) | Scripts installed on each machine (`entry.sh` whitelist, `run.sh`, `clone.sh`, `health.sh`…) and the MCP servers |
+| [`node/`](node) | Scripts installed on each machine (`entry.sh` whitelist, `run.sh`, `clone.sh`, `health.sh`…), the MCP servers, the Docker VM cleanup (`docker-host.sh`) and the test browser image (`browser/`) |
 | [`examples/`](examples) | A sample hub config and a sample Brains (roles, workflows, machines, MCP) |
-| [`lab/`](lab) | A local lab: a fake GitHub and a Docker machine (Docker Compose), plus a second machine in an OrbStack VM |
-| [`test/`](test) | About 225 tests: engine, API, node scripts, setup, and the UI in a real Chrome (Playwright), with a stub `claude` |
+| [`lab/`](lab) | A local lab: a fake GitHub and a Docker machine (Docker Compose), plus OrbStack VMs for a second machine and for the shared Docker VM |
+| [`test/`](test) | About 245 tests: engine, API, node scripts, setup, and the UI in a real Chrome (Playwright), with a stub `claude` |
 
 ## Development
 
@@ -211,6 +239,10 @@ Claude Code, plus a fake GitHub. Each machine needs its own `claude login`, done
 
 **Works today**, in the local lab with real Claude Code: multi-machine workflows, questions, permissions and review
 gates, crash recovery, setup wizard, MCP sync, workspaces, VS Code in the browser, Brains with Obsidian, and GitHub per machine.
+
+**New, less tested:** teams of agents, Plane, the shared Docker VM and the live test browser. They are covered by the test
+suite (stub `claude`, fake Plane API, fake `docker`). The Docker VM and the test browser were also checked on a real VM
+(real Docker, Chromium and Playwright MCP), but not yet driven by real Claude sessions.
 
 **Not done yet:**
 

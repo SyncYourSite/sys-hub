@@ -89,7 +89,7 @@ async function demo() {
   mkdirSync(dir, { recursive: true });
   const sb = buildSandbox({
     root: dir, repos: ['demo'], pollMs: 400,
-    nodes: [{ id: 'dev-hub', caps: ['build', 'architect'], max_parallel: 2 }, { id: 'qa-hub', caps: ['qa'], max_parallel: 3 }],
+    nodes: [{ id: 'dev-hub', caps: ['build', 'architect'], max_parallel: 2 }, { id: 'qa-hub', caps: ['qa'], max_parallel: 3 }, { id: 'docker-vm', caps: ['docker'], max_parallel: 1 }],
   });
   writeFileSync(join(sb.brains, 'projects', 'demo', 'pipelines', 'demo-live.yml'), DEMO_PIPELINE);
   const hub = createHub({ ...sb.cfg, port: Number(flag('port', '8787')), healthMs: 20_000 }, { logger: m => console.error(`[hub] ${m}`) });

@@ -92,6 +92,31 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 
 <p align="center"><img src="docs/screenshots/activity.png" alt="Le fil d'activité en direct" width="49%"> <img src="docs/screenshots/light-theme.png" alt="Thème clair" width="49%"></p>
 
+### Des équipes d'agents
+
+- Une étape `team` : un agent **manager** découpe la demande en tâches (`.hub/tasks.json`), et jusqu'à N agents **dev** les font en même temps, chacun dans sa branche.
+  Quand toutes les tâches sont faites, le hub fusionne les branches dans celle du workflow. En cas de conflit, le workflow suit sa flèche `fail` (par exemple, retour au manager).
+- Une carte par tâche, avec un robot par dev : qui fait quoi, qui attend une machine libre, qui te pose une question.
+- **Plane** (facultatif) : connecte un projet [Plane](https://plane.so/open-source) dans *Connexions*. Au lancement d'un workflow, choisis des tâches ouvertes : le manager les reçoit, les cartes y renvoient, et le hub les passe *En cours* puis *Terminé*, avec un commentaire à chaque étape.
+
+<p align="center"><img src="docs/screenshots/team.png" alt="Une équipe : les tâches du manager, un dev par tâche" width="100%"></p>
+
+### Une VM Docker partagée, nettoyée pour toi
+
+- Ajoute une machine avec la seule capacité `docker`. L'assistant installe Docker, compose et un minuteur de nettoyage.
+  Les agents des machines de dev y lancent `docker compose` (`DOCKER_HOST=ssh://…`), chaque machine avec sa propre clé, limitée à `docker system dial-stdio`.
+- Chaque conteneur appartient à son workflow (`COMPOSE_PROJECT_NAME=hub-<workflow>`, ou une étiquette `syshub.owner`). Chaque minute, le hub envoie la liste des workflows encore en cours.
+  Un conteneur dont plus aucun agent ne se sert est arrêté puis supprimé après un délai de grâce, avec ses réseaux et ses volumes. Si le hub ne donne plus de nouvelles, seuls les conteneurs très anciens sont supprimés.
+- La page *Infrastructure* montre les conteneurs par workflow et le journal du nettoyage, et permet de donner ou de retirer l'accès de chaque machine.
+
+### Un navigateur de test, à regarder en direct
+
+- Une étape agent avec `browser: true` reçoit son propre Chromium, dans un conteneur de la VM Docker, piloté par Playwright MCP.
+- Tu regardes le même navigateur en direct dans le hub. *Prendre la main* te laisse cliquer et taper dedans.
+- Le navigateur appartient au workflow : le même nettoyage le supprime.
+
+<p align="center"><img src="docs/screenshots/test-browser.png" alt="Le navigateur de test de l'agent, en direct dans le hub" width="100%"></p>
+
 ## Comment ça marche
 
 ```mermaid
@@ -133,6 +158,9 @@ flowchart TB
 | API locale durcie | JSON seulement, contrôle d'Origin, jeton optionnel comparé en temps constant, corps limité à 1 Mo, CSP stricte (`default-src 'self'`, sans script ni style inline). Ce que disent les agents est toujours affiché comme du texte. |
 | Secrets masqués | Les secrets détectés (clés d'API, jetons, clés privées) sont masqués avant d'être stockés ou affichés. |
 | Local par défaut | Le hub refuse d'écouter ailleurs que sur `127.0.0.1` sans `HUB_TOKEN`. VS Code et Obsidian sont relayés avec un jeton par session. |
+| Accès Docker limité | Sur la VM Docker, la clé d'une machine de dev ne peut lancer que `docker system dial-stdio`, et la machine vérifie l'empreinte de la VM confirmée dans le hub. La clé du hub n'y lance que les commandes de nettoyage et du navigateur de la liste blanche. |
+| Le navigateur en direct reste local | Sa visionneuse n'écoute qu'à l'intérieur de son conteneur. Le hub la relaie sur `127.0.0.1`, et chaque requête porte un jeton propre à ce navigateur. |
+| La clé Plane reste sur le hub | Stockée en mode 600, jamais journalisée ni envoyée à l'interface. Le texte venu de Plane est donné aux agents comme une donnée citée, pas comme une consigne. |
 
 ## Démarrage rapide (démo, sans compte)
 
@@ -191,10 +219,10 @@ CLI : `npm run hubctl -- serve | demo | validate <pipeline.yml> | setup <machine
 |---|---|
 | [`src/`](src) | Le hub : API HTTP et SSE, moteur de workflows, lancements, transport SSH, assistant d'installation, synchronisation MCP, intégrations VS Code / Obsidian / GitHub |
 | [`web/`](web) | L'interface : modules ES et CSS simples, sans framework ni bundler |
-| [`node/`](node) | Les scripts installés sur chaque machine (liste blanche `entry.sh`, `run.sh`, `clone.sh`, `health.sh`…) et les serveurs MCP |
+| [`node/`](node) | Les scripts installés sur chaque machine (liste blanche `entry.sh`, `run.sh`, `clone.sh`, `health.sh`…), les serveurs MCP, le nettoyage de la VM Docker (`docker-host.sh`) et l'image du navigateur de test (`browser/`) |
 | [`examples/`](examples) | Un exemple de configuration du hub et un exemple de Brains (rôles, workflows, machines, MCP) |
-| [`lab/`](lab) | Un labo local : un faux GitHub et une machine Docker (Docker Compose), plus une seconde machine dans une VM OrbStack |
-| [`test/`](test) | Environ 225 tests : moteur, API, scripts des machines, installation, et l'interface dans un vrai Chrome (Playwright), avec un faux `claude` |
+| [`lab/`](lab) | Un labo local : un faux GitHub et une machine Docker (Docker Compose), plus des VM OrbStack pour une seconde machine et pour la VM Docker partagée |
+| [`test/`](test) | Environ 245 tests : moteur, API, scripts des machines, installation, et l'interface dans un vrai Chrome (Playwright), avec un faux `claude` |
 
 ## Développement
 
@@ -212,6 +240,10 @@ avec le vrai Claude Code, plus un faux GitHub. Chaque machine a besoin de son pr
 **Ce qui marche aujourd'hui**, dans le labo local avec le vrai Claude Code : workflows sur plusieurs machines,
 questions, autorisations et portes de relecture, reprise après crash, assistant d'installation, synchronisation MCP,
 espaces de travail, VS Code dans le navigateur, Brains avec Obsidian, et GitHub par machine.
+
+**Nouveau, moins éprouvé :** les équipes d'agents, Plane, la VM Docker partagée et le navigateur de test en direct. La suite
+de tests les couvre (faux `claude`, fausse API Plane, faux `docker`). La VM Docker et le navigateur ont aussi été vérifiés
+sur une vraie VM (vrai Docker, Chromium et Playwright MCP), mais pas encore pilotés par de vraies sessions Claude.
 
 **Pas encore terminé :**
 

@@ -51,6 +51,15 @@ start() {
   else
     start_fail "kind invalide"
   fi
+  # arguments d'un script (ex: branches à fusionner pour une équipe), un par ligne, validés ici
+  if [[ "$(jq -r '(.args // []) | length' "$RUN/task.json")" -gt 0 ]]; then
+    [[ "$kind" == script ]] || start_fail "args reserves aux scripts"
+    [[ "$(jq -r '.args | length' "$RUN/task.json")" -le 50 ]] || start_fail "trop d'arguments"
+    jq -r '.args[] | tostring' "$RUN/task.json" >"$RUN/args"
+    while IFS= read -r a; do
+      [[ "$a" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ && "$a" != *..* ]] || start_fail "argument invalide"
+    done <"$RUN/args"
+  fi
   if [[ -n "$wt_of" ]]; then                              # reprise (réponse, boucle): même worktree
     [[ "$wt_of" =~ ^[A-Za-z0-9_-]{8,64}$ && -f "$HUB/runs/$wt_of/wt" ]] || start_fail "wt_of invalide"
     WT=$(cat "$HUB/runs/$wt_of/wt"); [[ -d "$WT" ]] || start_fail "worktree absent"
@@ -119,12 +128,49 @@ start() {
     fi
     [[ -n "$plugin" ]] && allowed="${allowed:+$allowed,}Skill"
   fi
+  # Docker partagé (VM dédiée, accès donné depuis le hub): les conteneurs de l'agent tournent là-bas, au nom de son
+  # workflow; le hub les fait supprimer quand plus aucun agent de ce workflow ne travaille.
+  if [[ "$kind" == agent && -f "$HUB/docker/env" ]] && grep -qx 'DOCKER_HOST=ssh://syshub-docker' "$HUB/docker/env"; then
+    owner=$(jq -r '.owner // empty' "$RUN/task.json"); [[ "$owner" =~ ^[pr]_[a-z0-9]{6,40}$ ]] || owner="$id"
+    daddr=$(sed -n 's/^HUB_DOCKER_ADDR=\([A-Za-z0-9.-]\{1,253\}\)$/\1/p' "$HUB/docker/env" | head -1)
+    export DOCKER_HOST=ssh://syshub-docker HUB_DOCKER_OWNER="$owner" COMPOSE_PROJECT_NAME="hub-$owner" HUB_DOCKER_ADDR="$daddr"
+    cat >>"$rolefile" <<DOCK
+
+## Docker (VM partagée)
+\`docker\` et \`docker compose\` marchent ici, mais les conteneurs tournent sur une VM dédiée (${daddr:-la VM Docker}), pas sur cette machine.
+- \`docker compose up -d\` : le nom du projet est déjà réglé (\$COMPOSE_PROJECT_NAME). Pour une 2e pile : \`-p "\$COMPOSE_PROJECT_NAME-<nom>"\`.
+- \`docker run\` : ajoute toujours \`--label syshub.owner=\$HUB_DOCKER_OWNER\` (sinon le conteneur est supprimé comme orphelin).
+- Le disque est celui de la VM : pas de dossier monté depuis cette machine (\`-v ./x:/y\`). Construis une image (\`build:\` dans compose envoie le dossier) ou utilise \`docker cp\`.
+- Les ports publiés sont sur la VM : \`http://\$HUB_DOCKER_ADDR:<port>\`. Laisse Docker choisir le port côté VM (\`ports: ["80"]\`, puis \`docker compose port\`) pour ne pas gêner les autres agents.
+- Quand plus aucun agent de ton workflow ne travaille, le hub arrête et supprime tes conteneurs : n'y garde rien d'important.
+DOCK
+  fi
+  # Navigateur de test (conteneur sur la VM Docker, démarré par le hub): Playwright MCP lancé DANS ce conteneur par
+  # « docker exec », relié à son Chromium; l'humain voit le même navigateur en direct dans le hub.
+  bctr=$(jq -r '.browser_container // empty' "$RUN/task.json")
+  if [[ "$kind" == agent && -n "$bctr" ]]; then
+    [[ "$bctr" =~ ^syshub-browser-r_[a-z0-9]{6,40}$ ]] || start_fail "navigateur invalide"
+    [[ "${DOCKER_HOST:-}" == ssh://syshub-docker ]] || start_fail "navigateur de test: cette machine n'a pas accès à la VM Docker (Infrastructure → VM Docker → Donner l'accès)"
+    srv=$(jq -nc --arg c "$bctr" '{command:"docker", args:["exec","-i",$c,"hub-browser-mcp","--cdp-endpoint","http://127.0.0.1:9222"], env:{DOCKER_HOST:"ssh://syshub-docker"}}')
+    if [[ -n "$mcp_cfg" ]]; then jq -c --argjson s "$srv" '.mcpServers.hubbrowser = $s' "$mcp_cfg" >"$mcp_cfg.tmp" && mv "$mcp_cfg.tmp" "$mcp_cfg"
+    else jq -nc --argjson s "$srv" '{mcpServers:{hubbrowser:$s}}' >"$RUN/mcp.json"; mcp_cfg="$RUN/mcp.json"; fi
+    chmod 600 "$mcp_cfg"; allowed="${allowed:+$allowed,}mcp__hubbrowser__*"
+    cat >>"$rolefile" <<BROW
+
+## Navigateur de test (en direct)
+Tu as un vrai navigateur (Chromium) pour tester ce que tu construis : outils \`mcp__hubbrowser__*\` (browser_navigate, browser_snapshot, browser_click, browser_type, browser_take_screenshot…). L'humain voit ce navigateur en direct dans le hub et peut prendre la main : décris ce que tu vérifies.
+- Il tourne dans un conteneur de la VM Docker ($bctr), pas sur cette machine : \`localhost\` y désigne le conteneur du navigateur.
+- Pour ouvrir l'app que tu lances avec \`docker compose\` : relie le navigateur au réseau de ta pile, \`docker network connect "\${COMPOSE_PROJECT_NAME}_default" $bctr\`, puis \`http://<service>:<port>\` ; ou un port publié : \`http://host.docker.internal:<port>\`.
+- Une app lancée seulement sur cette machine (npm run dev) n'est pas joignable depuis le navigateur : lance-la dans Docker.
+BROW
+  fi
   export WT RUN allowed resume rolefile kind script HUB mcp_cfg plugin adddirs model
   set -m                                                  # job control: groupe de processus propre, SIGINT non ignoré
   nohup bash -c '
     trap : INT                                            # le wrapper survit au SIGINT et écrit exit_code
     cd "$WT"
     if [[ "$kind" == script ]]; then
+      [[ -f "$RUN/args" ]] && export HUB_ARGS="$RUN/args"
       "$HUB/scripts/$script.sh" >"$RUN/stream.jsonl" 2>"$RUN/stderr.log"
     else
       args=(-p "$(cat "$RUN/prompt.txt")" --output-format stream-json --verbose

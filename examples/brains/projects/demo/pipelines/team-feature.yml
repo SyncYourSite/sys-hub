@@ -1,0 +1,23 @@
+# Équipe : un manager découpe la demande en tâches, plusieurs agents dev les réalisent en parallèle (une branche
+# chacun), le hub fusionne leurs branches, puis test, relecture humaine et livraison. Si la fusion ou les tests
+# échouent, un agent « integrate » (rôle manager) règle le problème dans la branche du workflow.
+name: team-feature
+repo: demo
+steps:
+  - { id: task,      type: input,  ui: { x: 40,   y: 170 } }
+  - { id: manager,   type: agent,  role: manager, node_cap: build, tools: ["Read", "Write", "Bash(git *)"], ui: { x: 380, y: 170 } }
+  - { id: devs,      type: team,   role: build,   node_cap: build, agents: 3, tools: ["Edit", "Write", "Bash(git *)", "Bash(npm *)"], ui: { x: 720, y: 170 } }
+  - { id: integrate, type: agent,  role: manager, node_cap: build, push: true, tools: ["Edit", "Write", "Bash(git *)"], ui: { x: 1060, y: 330 } }
+  - { id: test,      type: agent,  role: qa,      node_cap: qa, detach: true, verdict: .hub/verdict.json, tools: ["Read", "Bash(npm test)"], ui: { x: 1060, y: 60 } }
+  - { id: review,    type: gate,   ui: { x: 1400, y: 170 } }
+  - { id: ship,      type: command, command: ship, ui: { x: 1740, y: 170 } }
+edges:
+  - { id: e_plan,     from: task,      to: manager,   label: "Découpe la demande en tâches pour l'équipe.", handoff: { task: true } }
+  - { id: e_team,     from: manager,   to: devs,      label: "Réalise ta tâche, avec des commits petits et lisibles." }
+  - { id: e_merged,   from: devs,      to: test,      when: pass, label: "Teste l'ensemble puis écris .hub/verdict.json. Ce que l'équipe a fait : {{from.devs.summary}}" }
+  - { id: e_conflict, from: devs,      to: integrate, when: fail, label: "La fusion des branches a échoué : {{from.devs.summary}}\nFusionne à la main les branches en conflit dans ta branche, vérifie, commit." }
+  - { id: e_retest,   from: integrate, to: test,      label: "Teste l'ensemble après l'intégration puis écris .hub/verdict.json.", handoff: { summary: true } }
+  - { id: e_fix,      from: test,      to: integrate, when: fail, label: "Les tests échouent : {{from.test.file.verdict.json}}", max: 2, then: stuck }
+  - { id: e_review,   from: test,      to: review,    when: pass, label: "Relecture humaine avant livraison." }
+  - { id: e_ship,     from: review,    to: ship,      when: ok }
+  - { id: e_rework,   from: review,    to: integrate, when: fix, label: "Correction demandée : {{human.comment}}", max: 2, then: stuck }

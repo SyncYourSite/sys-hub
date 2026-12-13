@@ -6,11 +6,11 @@ import { icon, iconOf, purpose, explain, renderFlow, projects } from './flow.js'
 import { allProjects } from './projects.js';
 
 const W = () => (S.wf ||= { id: null, def: null, draft: null, desc: '', dirty: false, sel: null, mode: 'form', check: null, meta: null, rev: 0 });
-const TYPE_FR = { input: 'Ta tâche (point de départ)', agent: 'Agent Claude Code', script: 'Script automatique (sans IA)', gate: 'Ta relecture', command: 'Commande du hub' };
+const TYPE_FR = { input: 'Ta tâche (point de départ)', agent: 'Agent Claude Code', script: 'Script automatique (sans IA)', gate: 'Ta relecture', command: 'Commande du hub', team: 'Équipe de devs (en parallèle)' };
 const WHEN_FR = { always: 'quand elle a fini', pass: 'si réussi', fail: 'si échec', ok: 'si tu valides', fix: 'si tu demandes une correction' };
-const WHENS_FOR = (t) => (t === 'input' ? ['always'] : t === 'gate' ? ['ok', 'fix'] : t === 'agent' || t === 'script' ? ['always', 'pass', 'fail'] : ['always']);
+const WHENS_FOR = (t) => (t === 'input' ? ['always'] : t === 'gate' ? ['ok', 'fix'] : t === 'agent' || t === 'script' || t === 'team' ? ['always', 'pass', 'fail'] : ['always']);
 const MODELS = [['', 'celui du compte'], ['auto', 'Auto · choisi par l\'analyse selon la taille de la tâche'], ['sonnet', 'Sonnet · équilibré'], ['opus', 'Opus · le plus capable'], ['haiku', 'Haiku · rapide et économique']];
-const TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash(node --test*)', 'Bash(npm test*)', 'Bash(git status*)', 'Bash(git diff*)', 'Bash(git log*)', 'Bash(git add*)', 'Bash(git commit*)', 'WebFetch', 'WebSearch', 'Agent'];
+const TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash(node --test*)', 'Bash(npm test*)', 'Bash(git status*)', 'Bash(git diff*)', 'Bash(git log*)', 'Bash(git add*)', 'Bash(git commit*)', 'Bash(docker *)', 'Bash(docker compose *)', 'WebFetch', 'WebSearch', 'Agent'];
 const ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
 const clone = (o) => JSON.parse(JSON.stringify(o));
 const tOf = (s) => s.type || 'agent';
@@ -63,13 +63,22 @@ function defaults(type) {
   if (type === 'script') return { type, script: has(m.scripts, 'scan') || 'scan', node_cap: has(m.caps, 'qa') || m.caps[0] || 'qa' };
   if (type === 'gate') return { type, ...(m.caps.length ? { preview: { node_cap: has(m.caps, 'qa') } } : {}) };
   if (type === 'command') return { type, command: 'ship' };
+  if (type === 'team') return { type, role: has(m.roles, 'build') || 'build', node_cap: has(m.caps, 'build') || 'build', agents: 3, model: 'sonnet', tools: ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash(git add*)', 'Bash(git commit*)'] };
   return { type };
 }
 function addStep(type) {
   const w = W(); const P = w.draft; const ids = new Set(P.steps.map((s) => s.id));
-  const base = type === 'agent' ? (defaults('agent').role || 'agent') : type === 'script' ? defaults('script').script : type === 'gate' ? 'review' : type === 'command' ? 'ship' : 'task';
+  const base = type === 'agent' ? (defaults('agent').role || 'agent') : type === 'script' ? defaults('script').script : type === 'gate' ? 'review' : type === 'command' ? 'ship' : type === 'team' ? 'devs' : 'task';
   const s = { id: uniq(base, ids), ...defaults(type) };
-  const from = P.steps.find((x) => x.id === (w.sel && w.sel.kind === 'step' ? w.sel.id : null)) || [...P.steps].reverse().find((x) => tOf(x) !== 'command');
+  let from = P.steps.find((x) => x.id === (w.sel && w.sel.kind === 'step' ? w.sel.id : null)) || [...P.steps].reverse().find((x) => tOf(x) !== 'command');
+  // une équipe reçoit ses tâches d'un agent: s'il n'y en a pas juste avant, on ajoute le manager qui les donne
+  if (type === 'team' && from && tOf(from) !== 'agent') {
+    const mgr = { id: uniq('manager', new Set(P.steps.map((x) => x.id))), ...defaults('agent'), role: W().meta.roles.includes('manager') ? 'manager' : defaults('agent').role, tools: ['Read', 'Glob', 'Grep', 'Write'] };
+    P.steps.push(mgr);
+    const ft = tOf(from); const when = ft === 'gate' ? 'ok' : from.verdict || ft === 'script' ? 'pass' : undefined;
+    P.edges.push({ id: uniq(`e_${mgr.id}`, new Set(P.edges.map((e) => e.id))), from: from.id, to: mgr.id, label: 'Découpe la demande en tâches pour l\'équipe.', ...(ft === 'input' ? { handoff: { task: true } } : {}), ...(when ? { when } : {}) });
+    from = mgr;
+  }
   P.steps.push(s);
   if (from && type !== 'input') {
     const ft = tOf(from); const when = ft === 'gate' ? 'ok' : from.verdict || ft === 'script' ? 'pass' : undefined;
@@ -123,10 +132,23 @@ function stepInspector(s) {
       field('Modèle Claude', sel('wfi-model', s.model || '', [...MODELS, ...(s.model && !MODELS.some(([v]) => v === s.model) ? [[s.model, s.model]] : [])], (v) => { setOrDel(s, 'model', v); changed(); }), '« Auto » : l\'agent d\'analyse choisit Haiku, Sonnet ou Opus selon la taille de la demande. Sonnet suffit pour la plupart des étapes.'),
       check('wfi-plan', 'Analyse la tâche et choisit les modèles', s.plan, (v) => { setOrDel(s, 'plan', v || undefined); changed(true); }, 'L\'agent écrit .hub/plan.json (taille, plan, modèle par étape) ; les étapes en modèle « auto » suivent son choix.'),
       toolsField(s),
+      check('wfi-browser', 'Navigateur de test, visible en direct', s.browser, (v) => { setOrDel(s, 'browser', v || undefined); changed(true); }, m.caps.includes('docker') ? 'Un Chromium sur la VM Docker, piloté par l\'agent (Playwright) ; tu le regardes en direct et tu peux prendre la main.' : 'Demande une VM Docker : ajoute une machine avec la seule capacité « docker » (page Machines).'),
       check('wfi-push', 'Pousse sa branche', s.push, (v) => { setOrDel(s, 'push', v); changed(); }, 'Les étapes suivantes (autres machines) récupèrent son travail par Git.'),
       check('wfi-detach', 'Travaille dans sa propre copie', s.detach, (v) => { setOrDel(s, 'detach', v); changed(); }, 'Copie séparée de la branche poussée en amont (ex. une étape de test).'),
       check('wfi-verdict', 'Rend un verdict (réussi / échec)', s.verdict, (v) => { setOrDel(s, 'verdict', v ? '.hub/verdict.json' : undefined); changed(true); }, 'L\'agent écrit .hub/verdict.json ; les flèches « si réussi / si échec » en dépendent.'),
       field('Consigne fixe de l\'étape', h('textarea', { id: 'wfi-prompt', rows: 4, value: s.prompt || '', placeholder: 'Facultatif : ajoutée à la mission de chaque flèche qui arrive ici.', oninput: (e) => { setOrDel(s, 'prompt', e.target.value); changed(); } })));
+  } else if (t === 'team') {
+    rows.push(
+      field('Rôle des devs', sel('wfi-role', s.role, withCur(m.roles, s.role).map((r) => [r, r]), (v) => { s.role = v; changed(); }), 'Chaque dev reçoit les consignes de ce rôle, plus sa tâche.'),
+      field('Nombre de devs en même temps', h('input', { id: 'wfi-agents', type: 'number', min: 1, max: 10, value: s.agents ?? 3, oninput: (e) => { const n = parseInt(e.target.value, 10); if (Number.isInteger(n) && n >= 1 && n <= 10) { s.agents = n; changed(true); } } }),
+        'Les tâches en plus attendent qu\'un dev se libère. Chaque dev prend une session sur une machine « ' + (s.node_cap || 'build') + ' ».'),
+      field('Machine', sel('wfi-cap', s.node_cap, withCur(m.caps, s.node_cap).map((c) => [c, `une machine « ${c} »`]), (v) => { s.node_cap = v; changed(); }), 'Les devs se répartissent sur les machines de ce type qui ont de la place.'),
+      field('Modèle Claude', sel('wfi-model', s.model || '', [...MODELS, ...(s.model && !MODELS.some(([v]) => v === s.model) ? [[s.model, s.model]] : [])], (v) => { setOrDel(s, 'model', v); changed(); })),
+      toolsField(s),
+      check('wfi-browser', 'Un navigateur de test par dev', s.browser, (v) => { setOrDel(s, 'browser', v || undefined); changed(true); }, m.caps.includes('docker') ? 'Chaque dev a son Chromium sur la VM Docker ; tu les regardes en direct depuis leurs cartes.' : 'Demande une VM Docker : ajoute une machine avec la seule capacité « docker » (page Machines).'),
+      check('wfi-merge', 'Fusionne les branches à la fin', s.merge !== false, (v) => { setOrDel(s, 'merge', v ? undefined : false); changed(true); }, 'Le hub fusionne la branche de chaque dev dans celle du workflow, puis la pousse. Un conflit donne « échec ».'),
+      field('Fichier des tâches', h('input', { id: 'wfi-tasks', value: s.tasks || '', placeholder: '.hub/tasks.json', spellcheck: 'false', oninput: (e) => { setOrDel(s, 'tasks', e.target.value.trim()); changed(); } }), 'Écrit par l\'agent placé avant (le manager), au format {"tasks":[{"id","title","details"}]}.'),
+      field('Consigne commune à tous les devs', h('textarea', { id: 'wfi-prompt', rows: 3, value: s.prompt || '', placeholder: 'Facultatif : ajoutée à la mission de chaque dev.', oninput: (e) => { setOrDel(s, 'prompt', e.target.value); changed(); } })));
   } else if (t === 'script') {
     rows.push(
       field('Script', sel('wfi-script', s.script, withCur(m.scripts, s.script).map((x) => [x, x]), (v) => { s.script = v; changed(); }), 'Scripts autorisés par le hub (hub.yml : scripts).'),
@@ -189,7 +211,7 @@ function soft() {
     const t = tOf(s); const on = w.sel && w.sel.kind === 'step' && w.sel.id === s.id;
     return h('div', { class: `wf-row${on ? ' on' : ''}`, 'data-step': s.id },
       h('button', { class: 'wf-pick', onclick: () => { w.sel = { kind: 'step', id: s.id }; redraw(); } }, h('span', { class: 'disc' }, icon(iconOf({ ...s, type: t }), 'sm')), h('b', { text: s.id }), h('span', { class: 'muted', text: purpose({ ...s, type: t }) }),
-        t === 'agent' ? h('span', { class: 'wf-tag', text: [s.node_cap, s.model].filter(Boolean).join(' · ') }) : t === 'script' ? h('span', { class: 'wf-tag', text: s.node_cap || '' }) : null),
+        t === 'agent' ? h('span', { class: 'wf-tag', text: [s.node_cap, s.model].filter(Boolean).join(' · ') }) : t === 'team' ? h('span', { class: 'wf-tag', text: [`${s.agents ?? 3} devs`, s.node_cap].filter(Boolean).join(' · ') }) : t === 'script' ? h('span', { class: 'wf-tag', text: s.node_cap || '' }) : null),
       h('button', { class: 'ghost wf-mv', title: 'Monter', 'aria-label': `Monter ${s.id}`, text: '↑', disabled: i === 0, onclick: () => moveStep(s.id, -1) }),
       h('button', { class: 'ghost wf-mv', title: 'Descendre', 'aria-label': `Descendre ${s.id}`, text: '↓', disabled: i === P.steps.length - 1, onclick: () => moveStep(s.id, 1) }));
   }));
@@ -244,6 +266,7 @@ function formBody() {
         h('div', { class: 'wf-add' }, h('span', { class: 'muted sm', text: 'Ajouter :' }),
           h('button', { id: 'wfe-add-agent', onclick: () => addStep('agent') }, icon('agent', 'xs'), 'Agent'),
           h('button', { id: 'wfe-add-script', disabled: !m.scripts.length, onclick: () => addStep('script') }, icon('term', 'xs'), 'Script'),
+          h('button', { id: 'wfe-add-team', title: 'Plusieurs agents dev en parallèle ; un agent (le manager) placé avant leur donne les tâches', onclick: () => addStep('team') }, icon('team', 'xs'), 'Équipe'),
           h('button', { id: 'wfe-add-gate', onclick: () => addStep('gate') }, icon('person', 'xs'), 'Relecture'),
           h('button', { id: 'wfe-add-command', onclick: () => addStep('command') }, icon('ship', 'xs'), 'Livraison'),
           P.steps.some((x) => tOf(x) === 'input') ? null : h('button', { id: 'wfe-add-input', onclick: () => addStep('input') }, icon('task', 'xs'), 'Tâche')),

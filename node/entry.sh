@@ -14,7 +14,7 @@ audit() {
   printf '%s %s\n' "$(date -u +%FT%TZ)" "${c:0:200}" >>"$f" 2>/dev/null || return 0
   if [[ $(wc -c <"$f" 2>/dev/null || echo 0) -gt 1048576 ]]; then tail -n 2000 "$f" >"$f.tmp" && mv "$f.tmp" "$f"; fi
 }
-case "${cmd:-}" in status|tail|stderr|logs|health|preview-http|vscode-pipe|vscode-status|vscode-requests|github-status) ;; *) audit ;; esac
+case "${cmd:-}" in status|tail|stderr|logs|health|preview-http|vscode-pipe|vscode-status|vscode-requests|github-status|docker-active|docker-stacks|docker-status|docker-client-status|docker-browser-pipe) ;; *) audit ;; esac
 id_ok() { [[ "${1:-}" =~ ^[A-Za-z0-9_-]{8,64}$ ]]; }
 case "${cmd:-}" in
   start|status|cancel|push|cleanup)
@@ -55,6 +55,30 @@ case "${cmd:-}" in
     # compte GitHub de la machine (jeton gardé ici, jamais envoyé au hub); « token » lit le jeton sur stdin
     [[ -z "${a1:-}" ]] || bad
     exec "$HUB/bin/github.sh" "${cmd#github-}" ;;
+  docker-active|docker-reap|docker-stacks|docker-status|docker-allow|docker-revoke)
+    # VM Docker partagée: propriétaires actifs (stdin), nettoyage, liste des conteneurs, accès des machines de dev (stdin: clé)
+    [[ -z "${a1:-}" ]] || bad
+    exec "$HUB/bin/docker-host.sh" "${cmd#docker-}" ;;
+  docker-browser-start)
+    # navigateur de test d'un agent: propriétaire (workflow) et clé (session)
+    [[ "${a1:-}" =~ ^[pr]_[a-z0-9]{6,40}$ && "${a2:-}" =~ ^r_[a-z0-9]{6,40}$ ]] || bad
+    exec "$HUB/bin/docker-host.sh" browser-start "$a1" "$a2" ;;
+  docker-browser-pipe|docker-browser-stop)
+    [[ "${a1:-}" =~ ^r_[a-z0-9]{6,40}$ && -z "${a2:-}" ]] || bad
+    exec "$HUB/bin/docker-host.sh" "${cmd#docker-}" "$a1" ;;
+  docker-browser-image)
+    [[ -z "${a1:-}" ]] || bad
+    exec "$HUB/bin/docker-host.sh" browser-image ;;
+  docker-stop)
+    [[ "${a1:-}" =~ ^[pr]_[a-z0-9]{6,40}$ && -z "${a2:-}" ]] || bad
+    exec "$HUB/bin/docker-host.sh" stop "$a1" ;;
+  docker-log)
+    [[ -z "${a1:-}" || "$a1" =~ ^[0-9]{1,4}$ ]] || bad
+    exec "$HUB/bin/docker-host.sh" log "${a1:-200}" ;;
+  docker-client-key|docker-client-config|docker-client-status|docker-client-remove)
+    # accès de CETTE machine (de dev) à la VM Docker: clé dédiée, bloc ssh géré, empreinte de la VM (stdin pour config)
+    [[ -z "${a1:-}" ]] || bad
+    exec "$HUB/bin/docker-client.sh" "${cmd#docker-client-}" ;;
   health) [[ -z "${a1:-}" || "$a1" == deep ]] || bad
           exec "$HUB/bin/health.sh" "${a1:-}" ;;
   *) echo "commande refusée" >&2; exit 64 ;;

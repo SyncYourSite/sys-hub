@@ -1,0 +1,86 @@
+#!/usr/bin/env node
+// Faux docker pour les tests et la démo: un état JSON ($STUB_STATE/docker.json), jamais le vrai Docker de la machine.
+// Couvre ce dont se servent node/docker-host.sh et node/docker-client.sh: ps, inspect, rm, network/volume ls|rm, version,
+// et le navigateur de test: build, image inspect|ls|rm, run -d, start, exec (pipe.mjs relié au port « _view_port » du conteneur).
+import { readFileSync, writeFileSync, existsSync, appendFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+const dir = process.env.STUB_STATE || '/tmp'; const file = join(dir, 'docker.json');
+const st = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { containers: [], networks: [], volumes: [] };
+st.images ||= [];
+const save = () => writeFileSync(file, JSON.stringify(st, null, 1));
+let a = process.argv.slice(2);
+appendFileSync(join(dir, 'docker.calls'), a.join(' ') + '\n');
+if (a[0] === '--host' || a[0] === '-H') a = a.slice(2);
+const out = (s) => process.stdout.write(s.endsWith('\n') || !s ? s : s + '\n');
+const filt = (args) => { const f = []; for (let i = 0; i < args.length; i++) if (args[i] === '--filter') f.push(args[++i]); return f; };
+const match = (labels, f) => f.every((x) => { const m = /^label=([^=]+)(?:=(.*))?$/.exec(x); if (!m) return true; return m[2] === undefined ? m[1] in labels : labels[m[1]] === m[2]; });
+const find = (id) => st.containers.find((c) => c.Id.startsWith(id) || c.Name === `/${id}`);
+if (a[0] === '--version') { out('Docker version 27.0.0-stub, build stub'); process.exit(0); }
+switch (a[0]) {
+  case 'version': out('27.0.0-stub'); break;
+  case 'compose': if (a[1] === 'version') out('2.29.0-stub'); else { process.stderr.write('compose: non simulé\n'); process.exit(1); } break;
+  case 'ps': {
+    const all = a.some((x) => /^-[a-zA-Z]*a/.test(x) || x === '--all'); const f = filt(a);
+    out(st.containers.filter((c) => (all || c.State.Status === 'running') && match(c.Config.Labels || {}, f)).map((c) => (a.includes('--no-trunc') ? c.Id : c.Id.slice(0, 12))).join('\n'));
+    break;
+  }
+  case 'inspect': {
+    const fi = a.indexOf('--format'); const fmt = fi >= 0 ? a[fi + 1] : null;
+    const ids = a.slice(1).filter((x, i, arr) => x !== '--format' && arr[i - 1] !== '--format');
+    const cs = ids.map(find).filter(Boolean);
+    if (!cs.length) { process.stderr.write(`Error: No such object: ${ids.join(' ')}\n`); process.exit(1); }
+    if (fmt === '{{.State.Status}}') { out(cs.map((c) => c.State.Status).join('\n')); break; }
+    if (!fmt) { out(JSON.stringify(cs)); break; }
+    if (fmt === '{{.Name}}') { out(cs.map((c) => c.Name).join('\n')); break; }
+    const m = /^\{\{index \.Config\.Labels "([^"]+)"\}\}$/.exec(fmt);
+    if (m) { out(cs.map((c) => (c.Config.Labels || {})[m[1]] ?? '').join('\n')); break; }
+    process.stderr.write(`format non simulé: ${fmt}\n`); process.exit(1);
+  }
+  case 'rm': { const ids = a.slice(1).filter((x) => !x.startsWith('-')); for (const id of ids) { const c = find(id); if (c) st.containers = st.containers.filter((x) => x !== c); } save(); out(ids.join('\n')); break; }
+  case 'network': case 'volume': {
+    const key = a[0] === 'network' ? 'networks' : 'volumes';
+    if (a[1] === 'ls') out(st[key].filter((x) => match(x.labels || {}, filt(a))).map((x) => x.name).join('\n'));
+    else if (a[1] === 'rm') { const names = a.slice(2).filter((x) => !x.startsWith('-')); st[key] = st[key].filter((x) => !names.includes(x.name)); save(); }
+    break;
+  }
+  case 'image': {
+    if (a[1] === 'inspect') { if (!st.images.includes(a[2])) { process.stderr.write(`Error: No such image: ${a[2]}\n`); process.exit(1); } out(JSON.stringify([{ RepoTags: [a[2]] }])); }
+    else if (a[1] === 'ls') out(st.images.join('\n'));
+    else if (a[1] === 'rm') { st.images = st.images.filter((x) => x !== a[2]); save(); }
+    break;
+  }
+  case 'build': {
+    if (st.buildFail) { process.stderr.write('E: Unable to locate package chromium\n'); process.exit(1); }
+    const tag = a[a.indexOf('-t') + 1]; if (!st.images.includes(tag)) st.images.push(tag); save(); out(`Successfully tagged ${tag}`); break;
+  }
+  case 'run': {
+    let i = 1; const labels = {}; const env = []; let name = '';
+    for (; i < a.length && a[i].startsWith('-'); i++) {
+      const [k, v] = a[i].includes('=') ? [a[i].slice(0, a[i].indexOf('=')), a[i].slice(a[i].indexOf('=') + 1)] : [a[i], undefined];
+      const val = () => v ?? a[++i];
+      if (k === '--name') name = val(); else if (k === '--label' || k === '-l') { const x = val(); labels[x.split('=')[0]] = x.split('=').slice(1).join('='); }
+      else if (k === '-e' || k === '--env') env.push(val());
+      else if (['--shm-size', '--memory', '--pids-limit', '--cap-drop', '--security-opt', '--add-host', '--restart', '--network', '-p'].includes(k)) { if (v === undefined) i++; }
+    }
+    const image = a[i]; if (!st.images.includes(image) && !st.pullable) { process.stderr.write(`Unable to find image '${image}'\n`); process.exit(125); }
+    if (st.containers.some((c) => c.Name === `/${name}`)) { process.stderr.write(`Conflict. The container name "/${name}" is already in use\n`); process.exit(125); }
+    const id = Array.from({ length: 64 }, () => '0123456789abcdef'[Math.floor(Math.random() * 16)]).join('');
+    st.containers.push({ Id: id, Name: `/${name}`, Created: new Date().toISOString(), State: { Status: 'running' }, Config: { Image: image, Labels: labels, Env: env }, NetworkSettings: { Ports: {} }, ...(st.viewPort ? { _view_port: st.viewPort } : {}) });
+    save(); out(id); break;
+  }
+  case 'start': { const c = find(a[1]); if (!c) { process.stderr.write('No such container\n'); process.exit(1); } c.State.Status = 'running'; save(); out(a[1]); break; }
+  case 'exec': {
+    let i = 1; while (i < a.length && a[i].startsWith('-')) i++;
+    const c = find(a[i] || ''); if (!c || c.State.Status !== 'running') { process.stderr.write(`Error: No such container: ${a[i]}\n`); process.exit(1); }
+    const cmd = a.slice(i + 1);
+    if (cmd[0] === 'node' && cmd[1] === '/opt/hub/pipe.mjs') {
+      if (!c._view_port) { process.stderr.write('visionneuse absente\n'); process.exit(1); }
+      const p = spawn(process.execPath, [fileURLToPath(new URL('../../node/browser/pipe.mjs', import.meta.url))], { env: { ...process.env, VIEW_PORT: String(c._view_port) }, stdio: 'inherit' });
+      p.on('exit', (code) => process.exit(code ?? 0)); break;
+    }
+    process.stderr.write(`exec non simulé: ${cmd.join(' ')}\n`); process.exit(1);
+  }
+  default: process.stderr.write(`docker ${a[0]}: non simulé\n`); process.exit(1);
+}

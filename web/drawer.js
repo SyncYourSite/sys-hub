@@ -6,6 +6,9 @@ import { renderConsole, agentList, composer } from './console.js';
 import { projects } from './flow.js';
 import { loginPanel, loggedOut, loginButton } from './claude.js';
 import { connectedRepos } from './github.js';
+import { planePicker } from './plane.js';
+import { openBrowserView } from './docker.js';
+import { icon } from './flow.js';
 
 export function openDrawer(d) { S.drawer = d; renderDrawer(); }
 export function closeDrawer() { document.body.classList.remove('has-drawer'); S.drawer = null; S.selectedEdge = null; renderDrawer(); if (S.cv) drawEdges(); }
@@ -56,11 +59,13 @@ function launchPanel(el) {
   const projs = projects();
   const repo = h('select', { id: 'launch-repo' }, projs.map((p) => h('option', { value: p.name, selected: p.name === S.repo, text: `${p.name} (${p.nodes.map((x) => x.node).join(', ')})` })));
   const out = loggedOut();
+  const pp = planePicker();
   fill(el, head(`Lancer ${S.pipelineId}`),
     out.length ? h('div', { class: 'banner login', id: 'launch-login' }, h('div', { text: `Claude n'est pas connecté sur ${out.join(' et ')} : les étapes envoyées là-bas échoueront.` }), h('div', { class: 'row' }, out.map((id) => loginButton(id)))) : null,
     h('div', { class: 'field' }, h('label', { text: 'Projet GitHub' }), projs.length ? repo : h('div', { class: 'hint', text: 'Aucun projet cloné sur les machines.' }), h('button', { class: 'ghost', text: '+ Ajouter un projet GitHub', onclick: () => openDrawer({ type: 'addrepo' }) })),
     h('div', { class: 'field' }, h('label', { text: 'Tâche' }), task),
-    h('button', { class: 'primary', id: 'launch-go', text: 'Lancer', onclick: async () => { const r = await act(() => api('/api/pipeline-runs', 'POST', { pipeline: S.pipelineId, task: task.value, repo: projs.length ? repo.value : undefined }), 'Workflow lancé.'); if (r) { delete S.drafts['launch-task']; S.runId = r.id; S.snap = null; closeDrawer(); S.hooks.refresh(); } } }));
+    pp.el,
+    h('button', { class: 'primary', id: 'launch-go', text: 'Lancer', onclick: async () => { const r = await act(() => api('/api/pipeline-runs', 'POST', { pipeline: S.pipelineId, task: task.value, repo: projs.length ? repo.value : undefined, plane: pp.ids() }), 'Workflow lancé.'); if (r) { delete S.drafts['launch-task']; S.runId = r.id; S.snap = null; closeDrawer(); S.hooks.refresh(); } } }));
 }
 // ajouter un projet GitHub: chaque machine le clone avec SES accès Git (le hub ne voit jamais de clé ni de jeton)
 async function addRepoPanel(el) {
@@ -126,7 +131,7 @@ async function runPanel(el, d) {
     r = await api(`/api/runs/${chain[chain.length - 1].id}`).catch(() => r);
     title.textContent = `${d.step || r.role || r.id}${r.nodeId ? ` · ${r.nodeId}` : ''}`;
     const wt = el.querySelector('h2 .wt'); if (wt) { wt.textContent = `Console · ${title.textContent}`; wt.title = wt.textContent; }
-    fill(meta, stateChip(r.state), h('span', { class: 'muted', text: [`${r.repo}@${r.branch}`, chain.length > 1 ? `${chain.length} tours` : '', fmtCost(r.cost)].filter(Boolean).join(' · ') }), r.note ? h('span', { class: 'hint', text: r.note }) : null);
+    fill(meta, r.browser && r.state !== 'pending' ? h('button', { class: 'ghost sm bwr', id: 'run-browser', title: 'Le navigateur de test de cet agent, en direct', onclick: () => openBrowserView(r.id, title.textContent) }, icon('globe', 'xs'), 'Navigateur') : null, stateChip(r.state), h('span', { class: 'muted', text: [`${r.repo}@${r.branch}`, chain.length > 1 ? `${chain.length} tours` : '', fmtCost(r.cost)].filter(Boolean).join(' · ') }), r.note ? h('span', { class: 'hint', text: r.note }) : null);
     draw();
     const sig = JSON.stringify([r.id, r.state, r.waitingFor, (r.approvals || []).length]);
     if (sig !== actSig) {

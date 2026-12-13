@@ -836,3 +836,68 @@ details > summary { cursor: pointer; font-size: 12px; color: var(--muted); }
 .br-search h3 { margin: 0 0 8px; font-size: 15px; }
 .br-jr { align-self: flex-start; height: 28px; font-size: 12.5px; margin-top: 4px; }
 .vs-mode { display: flex; margin-bottom: 8px; } .vs-mode button { flex: 1; }
+
+/* ---- équipe: une carte par tâche, un robot par dev, la fusion en bas ---- */
+.win .feed.cc .tboard { font-family: var(--sans); }
+.tboard { display: flex; flex-direction: column; gap: 6px; font-family: inherit; line-height: 1.4; }
+.board .win.team .feed.cc.full { font-family: inherit; padding: 10px; cursor: default; flex: 0 1 auto; min-height: 0; }
+.tcard { border: 1px solid var(--line); border-radius: 9px; padding: 7px 9px; background: var(--panel); }
+.tcard.running { border-color: color-mix(in srgb, var(--ink) 28%, var(--line)); }
+.tcard.waiting_human { border-color: var(--wait); box-shadow: 0 0 0 1px color-mix(in srgb, var(--wait) 35%, transparent); }
+.tcard.failed { border-color: color-mix(in srgb, var(--bad) 60%, var(--line)); }
+.tcard.todo { background: transparent; }
+.tc-top { display: flex; align-items: center; gap: 9px; }
+.tc-main { flex: 1; min-width: 0; }
+.tc-t { display: flex; gap: 6px; align-items: baseline; font-size: 12.5px; min-width: 0; }
+.tc-t b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.tc-ref { font-family: var(--mono); font-size: 10.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 5px; padding: 0 4px; flex: none; }
+.tc-m { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 11px; color: var(--muted); margin-top: 1px; }
+.tc-m .state { font-size: 11px; }
+.tc-open { flex: none; font-size: 11.5px; }
+.tc-note { font-size: 11.5px; color: var(--bad); margin-top: 5px; white-space: pre-wrap; word-break: break-word; }
+.tcard > .q, .tcard > div:last-child:not(.tc-top):not(.tc-note) { margin-top: 7px; }
+.tmerge { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 12px; padding: 6px 9px; border: 1px dashed var(--line); border-radius: 9px; }
+.tmerge .ico { width: 13px; height: 13px; color: var(--muted); }
+.tmerge.done b { color: var(--ok); } .tmerge.conflict b { color: var(--bad); } .tmerge.merging b { color: var(--ink); }
+
+/* ---- Plane: réglages (Connexions) et choix des tâches au lancement ---- */
+.plane-form { display: flex; flex-direction: column; gap: 10px; }
+.plane-form .field { display: flex; flex-direction: column; gap: 4px; margin: 0; }
+.plane-form .field > span:first-child { font-size: 12.5px; font-weight: 600; }
+.plane-form input, .plane-form select { max-width: 520px; }
+.plane-items { display: flex; flex-direction: column; gap: 4px; max-height: 260px; overflow: auto; border: 1px solid var(--line); border-radius: 9px; padding: 6px; }
+.plane-item { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 6px; cursor: pointer; font-size: 12.5px; }
+.plane-item:hover { background: var(--hover); }
+.plane-item input { margin: 0; flex: none; }
+.plane-item .pi-n { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+a.tc-ref { text-decoration: none; } a.tc-ref:hover { color: var(--ink); border-color: var(--line2); }
+
+/* ---- VM Docker (Infrastructure) ---- */
+.dk { display: flex; flex-direction: column; gap: 12px; margin-bottom: 18px; }
+.dk-host { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+.dk-host .mc-h { display: flex; align-items: center; gap: 10px; }
+.dk-host .hint { margin: 0; }
+.dk-log { max-height: 220px; overflow: auto; background: var(--feed); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 11.5px; white-space: pre-wrap; margin: 0; }
+.dk-stacks { display: flex; flex-direction: column; gap: 8px; }
+.dk-stack { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+.dk-stack.on { border-color: color-mix(in srgb, var(--ok) 45%, var(--line)); }
+.dk-sh { display: flex; align-items: center; gap: 8px; font-size: 13px; flex-wrap: wrap; }
+.dk-sh button.link { background: none; border: 0; padding: 0; color: var(--ink); font-weight: 600; cursor: pointer; text-align: left; }
+.dk-sh button.link:hover { text-decoration: underline; }
+.dk-cs { display: flex; flex-direction: column; gap: 3px; }
+.dk-c { display: flex; align-items: center; gap: 8px; font-size: 12px; flex-wrap: wrap; }
+.dk-c .cc-dot { font-size: 9px; } .dk-c .cc-dot.running { color: var(--ok); } .dk-c .cc-dot.done { color: var(--muted); }
+.dk-access { margin: 0; }
+
+/* ---- navigateur de test en direct ---- */
+.bview { position: fixed; inset: 0; z-index: 60; background: rgba(8, 9, 12, .55); display: flex; align-items: center; justify-content: center; padding: 3vh 3vw; }
+.bv-box { width: min(1400px, 100%); height: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 30px 80px rgba(0, 0, 0, .45); display: flex; flex-direction: column; overflow: hidden; }
+.bv-h { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.bv-h .muted { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bv-box iframe { flex: 1; width: 100%; border: 0; background: #16171a; }
+.bv-box .hint { margin: 0; padding: 8px 14px; border-top: 1px solid var(--line); }
+button.vsc.bwr { background: none; cursor: pointer; font: inherit; font-size: 11.5px; }
+.meta .vsc.bwr + .vsc { margin-left: 6px; }
+.cc-meta .bwr, .tcard .tc-open { display: inline-flex; align-items: center; gap: 4px; }
+.cc-meta .bwr { border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; font-size: 11.5px; }
+.cc-meta .bwr:hover { border-color: var(--volt); color: var(--volt); }

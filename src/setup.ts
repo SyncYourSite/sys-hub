@@ -135,6 +135,24 @@ export class SshKeyscan implements HostKeys {
 }
 
 // ───────── validation des entrées ─────────
+/** Une VM Docker (capacité « docker » seule) n'accueille pas d'agent: pas de claude, de Brains ni de dépôts, mais Docker et son nettoyeur. */
+export const dockerOnly = (n: NodeConf) => n.caps.length > 0 && n.caps.every(c => c === 'docker');
+const REAPER_UNITS = (home: string, agent: string) => `[Unit]
+Description=sys-hub : nettoyage des conteneurs dont plus aucun agent ne se sert
+[Service]
+Type=oneshot
+User=${agent}
+ExecStart=${home}/hub/bin/docker-host.sh reap timer
+`;
+const REAPER_TIMER = `[Unit]
+Description=sys-hub : nettoyage des conteneurs, chaque minute
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+[Install]
+WantedBy=timers.target
+`;
+
 const RE = {
   id: /^[a-z0-9][a-z0-9_-]{0,31}$/, host: /^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$/, user: /^[a-z_][a-z0-9_-]{0,31}$/,
   cap: /^[a-z0-9][a-z0-9_-]{0,31}$/, owner: /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/, fp: /^SHA256:[A-Za-z0-9+/=]{20,}$/,
@@ -161,6 +179,8 @@ export interface SetupDeps {
   clone: (id: string, name: string, slug: string) => Promise<{ state?: string; error?: string }>;
   health: (id: string, deep?: boolean) => Promise<any>; sync: (id: string) => Promise<any>; setPaused: (id: string, p: boolean) => void;
   mcpPush: (id: string) => Promise<{ servers: Record<string, string>; env_missing: string[] }>; mcpConfigured: () => boolean;
+  /** VM Docker: état de docker par la clé restreinte (« docker-status »). */
+  dockerStatus: (id: string) => Promise<any>;
   admin: Admin; hostKeys: HostKeys; log: (node: string, level: 'info' | 'warn' | 'error', text: string) => void;
   brainsRepo?: string; owners?: string[];
 }
@@ -306,6 +326,33 @@ export class SetupEngine extends EventEmitter {
   private adminRun(n: NodeConf, script: string, o: { stdin?: Buffer | string; timeoutMs?: number } = {}) {
     return this.d.admin.run(n, script, { ...o, agent: this.agentOf(n) });
   }
+  /** VM Docker: docker + compose utilisables par l'utilisateur sans droits (groupe docker), jq, et le minuteur du nettoyeur. */
+  private async dockerTools(node: NodeConf, o: SetupOptions): Promise<StepResult> {
+    const agent = this.agentOf(node);
+    const probe = `as_agent 'for t in jq; do if command -v $t >/dev/null 2>&1; then echo "$t=$($t --version 2>/dev/null | head -1)"; else echo "$t=absent"; fi; done; echo "docker=$(docker version --format "{{.Server.Version}}" 2>/dev/null || echo absent)"; echo "compose=$(docker compose version --short 2>/dev/null || echo absent)"'; if [ -d /run/systemd/system ]; then echo systemd=yes; else echo systemd=no; fi; if systemctl is-enabled syshub-docker-reap.timer >/dev/null 2>&1; then echo timer=yes; else echo timer=no; fi`;
+    let r = await this.adminRun(node, probe); let t = this.kv(r.stdout);
+    if (o.installPackages && [t.jq, t.docker, t.compose].includes('absent')) {
+      const inst = await this.adminRun(node, `command -v apt-get >/dev/null 2>&1 || { echo "ERR: apt-get absent (installe Docker Engine, son plugin compose et jq avec le gestionnaire de ta machine)"; exit 4; }
+sudo -n apt-get update -qq && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq jq docker.io docker-compose-v2 >/dev/null && sudo -n usermod -aG docker "$AGENT" && sudo -n systemctl enable --now docker >/dev/null 2>&1; echo done=$?`, { timeoutMs: 600_000 });
+      if (inst.code !== 0) return { state: 'manual', detail: `Installation de Docker impossible : ${(inst.stdout + inst.stderr).trim().split('\n').pop()}`, output: inst.stdout + inst.stderr, data: { instructions: `Sur la VM : installe Docker Engine et son plugin compose (ex. sudo apt-get install docker.io docker-compose-v2 jq), puis sudo usermod -aG docker ${agent}.` } };
+      r = await this.adminRun(node, probe); t = this.kv(r.stdout);
+    }
+    this.setFacts(node.id, { tools: t });
+    const missing = ['jq', 'docker', 'compose'].filter(x => t[x] === 'absent');
+    if (missing.length) return { state: 'manual', detail: `Manquent sur la VM (ou ${agent} n'est pas dans le groupe docker) : ${missing.join(', ')}`, output: r.stdout, data: { needs: 'packages', tools: t, instructions: `Sur la VM : sudo apt-get install docker.io docker-compose-v2 jq && sudo usermod -aG docker ${agent}` } };
+    // nettoyeur de secours: tourne chaque minute même si le hub est arrêté (il ne supprime alors que les conteneurs très anciens)
+    if (t.timer !== 'yes') {
+      if (t.systemd !== 'yes') return { state: 'ok', detail: `Docker ${t.docker} · compose ${t.compose} · pas de systemd : le nettoyage ne passe que par le hub`, data: t };
+      const home = (this.facts(node.id).agent_home as string | undefined) ?? `/home/${agent}`;
+      const units = JSON.stringify({ svc: REAPER_UNITS(home, agent), timer: REAPER_TIMER });
+      const inst = await this.adminRun(node, `read -r j; printf '%s' "$j" | jq -r .svc | sudo -n tee /etc/systemd/system/syshub-docker-reap.service >/dev/null && printf '%s' "$j" | jq -r .timer | sudo -n tee /etc/systemd/system/syshub-docker-reap.timer >/dev/null && sudo -n systemctl daemon-reload && sudo -n systemctl enable --now syshub-docker-reap.timer >/dev/null 2>&1; echo timer=$?`, { stdin: units + '\n' });
+      if (inst.code !== 0 || !/timer=0/.test(inst.stdout)) return { state: 'manual', detail: `Minuteur du nettoyeur non installé : ${(inst.stdout + inst.stderr).trim().split('\n').pop()}`, output: inst.stdout + inst.stderr };
+    }
+    // image du navigateur de test (Chromium + Playwright MCP): construite maintenant pour que le 1er agent n'attende pas
+    const img = await this.adminRun(node, `as_agent '~/hub/bin/docker-host.sh browser-image'`, { timeoutMs: 1_200_000 });
+    const browser = img.code === 0 ? `image du navigateur de test prête (${img.stdout.trim().split('\n').pop()})` : `image du navigateur de test pas construite (${(img.stderr || img.stdout).trim().split('\n').pop()}) : elle le sera au 1er usage`;
+    return { state: 'ok', detail: `Docker ${t.docker} · compose ${t.compose} · nettoyeur chaque minute (systemd) · ${browser}`, data: t };
+  }
   private kv(out: string) { const m: Record<string, string> = {}; for (const l of out.split('\n')) { const x = /^([a-z_]+)=(.*)$/.exec(l.trim()); if (x) m[x[1]!] = x[2]!; } return m; }
 
   private async step(stepId: string, node: NodeConf, o: SetupOptions): Promise<StepResult> {
@@ -375,7 +422,7 @@ echo home="$(as_agent 'echo $HOME')"
         const tmp = mkdtempSync(join(tmpdir(), 'syshub-scripts-'));
         try {
           installNodeScripts(tmp);
-          const files = ['bin', 'scripts', ...(existsSync(join(tmp, 'mcp')) ? ['mcp'] : [])];
+          const files = ['bin', 'scripts', ...['mcp', 'browser'].filter(d => existsSync(join(tmp, d)))];
           const hash = createHash('sha256');
           for (const f of ['bin/entry.sh', 'bin/run.sh', 'bin/mcp-apply.sh']) if (existsSync(join(tmp, f))) hash.update(readFileSync(join(tmp, f)));
           writeFileSync(join(tmp, 'VERSION'), hash.digest('hex').slice(0, 12) + '\n');
@@ -386,6 +433,7 @@ echo home="$(as_agent 'echo $HOME')"
         } finally { rmSync(tmp, { recursive: true, force: true }); }
       }
       case 'tools': {
+        if (dockerOnly(node)) return this.dockerTools(node, o);
         const probe = `as_agent 'export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"; for t in git jq curl node claude; do if command -v $t >/dev/null 2>&1; then echo "$t=$($t --version 2>/dev/null | head -1)"; else echo "$t=absent"; fi; done'`;
         let r = await this.adminRun(node, probe); let t = this.kv(r.stdout);
         if (o.installPackages && ['git', 'jq', 'curl'].some(x => t[x] === 'absent')) {
@@ -406,6 +454,7 @@ echo home="$(as_agent 'echo $HOME')"
         return { state: 'ok', detail: `git ${t.git?.replace(/^git version /, '')} · jq ${t.jq} · claude ${t.claude}${warn}`, data: t };
       }
       case 'login': {
+        if (dockerOnly(node)) return { state: 'skipped', detail: 'VM Docker : pas de session Claude ici' };
         const h = await this.d.health(id, true).catch(e => ({ claude_login: 'ko', error: (e as Error).message }));
         if (h.claude_login === 'ok') return { state: 'ok', detail: 'claude répond sur la machine (compte de la machine, jamais vu par le hub)' };
         return {
@@ -414,6 +463,7 @@ echo home="$(as_agent 'echo $HOME')"
         };
       }
       case 'brains': {
+        if (dockerOnly(node)) return { state: 'skipped', detail: 'VM Docker : sans objet' };
         if (node.local) return { state: 'ok', detail: `Brains partagés: ${node.local.brains_home}` };
         const check = await this.adminRun(node, `as_agent '[ -d ~/brains/.git ] && git -C ~/brains rev-parse --short HEAD || echo none'`);
         const head = check.stdout.trim().split('\n').pop();
@@ -442,6 +492,7 @@ ${gitHost ? `echo gitfp="$(ssh-keygen -F ${gitHost} 2>/dev/null | grep -v "^#" |
         return { state: 'failed', detail: `clone impossible: ${(r.stdout + r.stderr).trim().split('\n').pop()}`, output: r.stdout + r.stderr };
       }
       case 'repos': {
+        if (dockerOnly(node)) return { state: 'skipped', detail: 'VM Docker : sans objet' };
         const repos = [...new Set(o.repos ?? [])]; if (!repos.length) return { state: 'ok', detail: 'aucun dépôt demandé (tu peux en cloner plus tard depuis la machine)' };
         const done: string[] = [];
         for (const slug of repos) {
@@ -454,19 +505,25 @@ ${gitHost ? `echo gitfp="$(ssh-keygen -F ${gitHost} 2>/dev/null | grep -v "^#" |
         return { state: 'ok', detail: `${done.join(' · ')}` };
       }
       case 'verify': {
+        if (dockerOnly(node)) {
+          const r = await this.d.dockerStatus(id).catch(e => ({ error: (e as Error).message }) as any);
+          if (r.error || r.docker === 'absent') return { state: 'failed', detail: `docker ne répond pas par la clé restreinte : ${r.error ?? 'absent'}` };
+          return { state: 'ok', detail: `Docker ${r.docker} · compose ${r.compose} · ${r.running} conteneur(s) en marche`, data: r };
+        }
         const h = await this.d.health(id);
         const s = await this.d.sync(id).catch(e => ({ error: (e as Error).message }));
         if ((s as any).error) return { state: 'failed', detail: `synchronisation: ${(s as any).error}`, data: { health: h } };
         return { state: 'ok', detail: `santé ok · Brains ${h.brains_commit ?? '?'} · claude ${h.claude_version ?? '?'} · synchronisés`, data: { health: h, sync: s } };
       }
       case 'mcp': {
+        if (dockerOnly(node)) return { state: 'skipped', detail: 'VM Docker : pas d\'agent, pas de MCP' };
         if (!this.d.mcpConfigured()) return { state: 'skipped', detail: 'aucune config MCP sur le hub (infra/mcp.yml)' };
         const st = await this.d.mcpPush(id); const bad = Object.entries(st.servers).filter(([, v]) => v !== 'ok');
         return { state: 'ok', detail: `${Object.keys(st.servers).length - bad.length} serveur(s) appliqué(s)${bad.length ? ` · ${bad.map(([k, v]) => `${k}: ${v}`).join(' · ')}` : ''}${st.env_missing.length ? ` · à renseigner dans ~/hub/mcp.env: ${st.env_missing.join(', ')}` : ''}`, data: st as unknown as Record<string, unknown> };
       }
       case 'enable': {
         this.d.setPaused(id, false); await this.d.health(id).catch(() => {});
-        return { state: 'ok', detail: 'la machine peut recevoir des runs' };
+        return { state: 'ok', detail: dockerOnly(node) ? 'VM Docker active : le hub lui envoie chaque minute les workflows en cours' : 'la machine peut recevoir des runs' };
       }
     }
     throw new Error(`étape inconnue: ${stepId}`);

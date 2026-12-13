@@ -4,18 +4,27 @@ import { parse as parseYaml, parseDocument, isMap, isSeq } from 'yaml';
 import type { Db } from './db.ts';
 import type { RunManager } from './runs.ts';
 import type { NodeConf, RunRow, TaskSpec } from './types.ts';
+import { extBlock, type ExtItem } from './plane.ts';
 
 // ───────────────────────────── schéma ─────────────────────────────
-export type StepType = 'input' | 'agent' | 'script' | 'gate' | 'command';
+export type StepType = 'input' | 'agent' | 'script' | 'gate' | 'command' | 'team';
 export interface Step {
   id: string; type: StepType; repo?: string; node_cap?: string; role?: string; script?: string;
   tools?: string[]; prompt?: string; push?: boolean; detach?: boolean; branch_from?: string;
   verdict?: string; command?: string; join?: 'any' | 'all'; on_denied?: 'pause' | 'ignore';
   mcp?: string[] | 'none'; resume_on_loop?: boolean; model?: string;
+  /** Navigateur de test (Chromium sur la VM Docker, piloté par Playwright MCP, visible en direct dans le hub). */
+  browser?: boolean;
   /** Agent d'analyse: il écrit .hub/plan.json (taille de la tâche, modèle par étape); les étapes « model: auto » suivent son choix. */
   plan?: boolean; ui?: { x: number; y: number }; ui_live?: { x: number; y: number };
   /** Porte humaine: application de test démarrée sur une machine (script de la liste blanche) et relayée vers le navigateur. */
   preview?: { node_cap: string; script?: string; repo?: string; open?: string };
+  /** Équipe: nombre d'agents dev en parallèle (1 à 10, 3 par défaut). Chacun reçoit une tâche du fichier écrit par le manager. */
+  agents?: number;
+  /** Équipe: fichier des tâches écrit par l'étape (manager) qui mène ici (défaut .hub/tasks.json). */
+  tasks?: string;
+  /** Équipe: fusionner les branches des devs dans la branche du workflow à la fin (défaut true). */
+  merge?: boolean;
 }
 export interface Edge {
   id: string; from: string; to: string; when?: string; label?: string; max?: number; then?: string;
@@ -29,7 +38,8 @@ const ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
 const FILE_RE = /^[a-z0-9][a-z0-9._-]*$/;
 export const MODEL_RE = /^[a-z0-9][a-z0-9.\[\]-]{0,63}$/;
 const WHENS = ['always', 'pass', 'fail', 'ok', 'fix'];
-const TYPES: StepType[] = ['input', 'agent', 'script', 'gate', 'command'];
+const TYPES: StepType[] = ['input', 'agent', 'script', 'gate', 'command', 'team'];
+export const TEAM_MAX_TASKS = 20;
 const COMMANDS = ['ship'];
 const TPL = /\{\{\s*([^}]+?)\s*\}\}/g;
 
@@ -57,28 +67,37 @@ export function validatePipeline(raw: unknown, ctx: ValidationCtx = {}): Validat
     if (!TYPES.includes(type)) { err(`${s.id}: type "${s.type}" inconnu`); continue; }
     const st: Step = { ...s, id: s.id, type };
     if (s.tools !== undefined && (!Array.isArray(s.tools) || s.tools.some((t: unknown) => typeof t !== 'string'))) err(`${s.id}.tools: liste de textes attendue`);
+    if (s.browser !== undefined && typeof s.browser !== 'boolean') err(`${s.id}.browser: true ou false`);
+    else if (s.browser && type !== 'agent' && type !== 'team') err(`${s.id}.browser: réservé aux étapes agent et équipe`);
+    else if (s.browser && ctx.nodes && !ctx.nodes.some(n => n.caps.includes('docker'))) err(`${s.id}.browser: aucune VM Docker (machine avec la capacité « docker »)`);
     if (s.mcp !== undefined) {
       const list = s.mcp === 'none' ? [] : s.mcp;
       if (!Array.isArray(list) || list.some((n: unknown) => typeof n !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(n))) err(`${s.id}.mcp: "none" ou liste de noms de serveurs MCP`);
-      else if (type !== 'agent' && list.length) err(`${s.id}.mcp: réservé aux étapes agent`);
+      else if (type !== 'agent' && type !== 'team' && list.length) err(`${s.id}.mcp: réservé aux étapes agent et équipe`);
       else if (ctx.mcp) for (const n of list as string[]) if (!ctx.mcp.has(n)) err(`${s.id}: serveur MCP "${n}" absent de infra/mcp.yml`);
     }
-    if (type === 'agent' || type === 'script') {
+    if (type === 'agent' || type === 'script' || type === 'team') {
       if (!st.node_cap) err(`${s.id}: node_cap requis`);
       else if (ctx.nodes && !ctx.nodes.some(n => n.caps.includes(st.node_cap!))) err(`${s.id}: aucun nœud n'a la capacité "${st.node_cap}"`);
       if (!(st.repo ?? r.repo)) err(`${s.id}: repo requis (sur l'étape ou le pipeline)`);
     }
-    if (type === 'agent') {
+    if (type === 'agent' || type === 'team') {
       if (!st.role || !/^[a-z0-9_-]+$/.test(st.role)) err(`${s.id}: role requis`);
       else if (ctx.roles && !ctx.roles.has(st.role)) err(`${s.id}: rôle "${st.role}" introuvable dans Brains`);
       for (const t of st.tools ?? []) if (/^Bash(\(\*\))?$/.test(t)) warnings.push(`${s.id}: outil "${t}" très large (à isoler dans un conteneur jetable)`);
     }
+    if (type === 'team') {
+      if (s.agents !== undefined && (!Number.isInteger(s.agents) || s.agents < 1 || s.agents > 10)) err(`${s.id}.agents: nombre d'agents dev entre 1 et 10`);
+      if (s.merge !== undefined && typeof s.merge !== 'boolean') err(`${s.id}.merge: true ou false`);
+      if (s.tasks !== undefined && !/^\.hub\/[a-z0-9][a-z0-9._-]*$/.test(String(s.tasks))) err(`${s.id}.tasks: attendu .hub/<fichier>`);
+      for (const k of ['verdict', 'detach', 'plan', 'push', 'script', 'preview'] as const) if (s[k] !== undefined) err(`${s.id}.${k}: pas pour une équipe (chaque dev pousse sa branche, le hub fusionne)`);
+    } else if (s.agents !== undefined || s.merge !== undefined || s.tasks !== undefined) err(`${s.id}: agents, tasks et merge sont réservés aux étapes équipe (type: team)`);
     if (type === 'script') {
       if (!st.script || !/^[a-z0-9_-]+$/.test(st.script)) err(`${s.id}: script requis`);
       else if (ctx.scripts && !ctx.scripts.has(st.script)) err(`${s.id}: script "${st.script}" absent de la liste blanche`);
     }
     if (type === 'command' && !COMMANDS.includes(String(st.command))) err(`${s.id}: command doit être parmi ${COMMANDS.join(', ')}`);
-    if (st.model !== undefined && (type !== 'agent' || typeof st.model !== 'string' || !MODEL_RE.test(st.model))) err(`${s.id}.model: réservé aux agents, alias (sonnet, opus, haiku) ou nom de modèle`);
+    if (st.model !== undefined && ((type !== 'agent' && type !== 'team') || typeof st.model !== 'string' || !MODEL_RE.test(st.model))) err(`${s.id}.model: réservé aux agents, alias (sonnet, opus, haiku) ou nom de modèle`);
     if (st.plan !== undefined && (type !== 'agent' || typeof st.plan !== 'boolean')) err(`${s.id}.plan: réservé aux agents (true ou false)`);
     if (st.model === 'auto' && !r.steps.some((x: any) => x && x.plan === true && (x.type ?? 'agent') === 'agent')) err(`${s.id}.model: « auto » demande une étape d'analyse (plan: true) qui choisit le modèle`);
     if (st.verdict !== undefined && !/^\.hub\/[a-z0-9][a-z0-9._-]*$/.test(st.verdict)) err(`${s.id}.verdict: attendu .hub/<fichier>`);
@@ -120,7 +139,7 @@ export function validatePipeline(raw: unknown, ctx: ValidationCtx = {}): Validat
       if (src.type === 'gate' && !['ok', 'fix', 'always'].includes(w)) err(`${id}: depuis une porte, when doit être ok ou fix`);
       if (src.type !== 'gate' && (w === 'ok' || w === 'fix')) err(`${id}: ok/fix réservés aux portes`);
       if (src.type === 'input' && w !== 'always') err(`${id}: depuis une entrée, when doit être always`);
-      if ((w === 'pass' || w === 'fail') && !['agent', 'script'].includes(src.type)) err(`${id}: pass/fail réservés aux agents et scripts`);
+      if ((w === 'pass' || w === 'fail') && !['agent', 'script', 'team'].includes(src.type)) err(`${id}: pass/fail réservés aux agents, scripts et équipes`);
       if ((w === 'pass' || w === 'fail') && src.type === 'agent' && !src.verdict) warnings.push(`${id}: ${ed.from} sans verdict, pass/fail suivra le code de sortie`);
     }
     if (byId.get(ed.to)?.type === 'input') err(`${id}: une entrée ne peut pas être une destination`);
@@ -152,9 +171,13 @@ export function validatePipeline(raw: unknown, ctx: ValidationCtx = {}): Validat
     color.set(n, 2); return false;
   };
   for (const s of steps) if (!color.get(s.id)) visit(s.id, []);
+  for (const s of steps.filter(x => x.type === 'team')) {
+    const ins = edges.filter(e => e.to === s.id);
+    if (ins.some(e => byId.get(e.from)?.type !== 'agent')) err(`${s.id}: une équipe reçoit sa liste de tâches d'une étape agent (le manager), pas de « ${ins.find(e => byId.get(e.from)?.type !== 'agent')!.from} »`);
+  }
   for (const s of steps.filter(x => x.detach)) {
     const repo = s.repo ?? r.repo;
-    if (!steps.some(p => p.push && (p.repo ?? r.repo) === repo)) err(`${s.id}: detach exige une étape en amont avec push: true sur le repo "${repo}"`);
+    if (!steps.some(p => (p.push || p.type === 'team') && (p.repo ?? r.repo) === repo)) err(`${s.id}: detach exige une étape en amont avec push: true (ou une équipe) sur le repo "${repo}"`);
   }
   if (errors.length) return { errors, warnings };
   return { pipeline: { name: r.name, repo: r.repo, steps, edges }, errors, warnings };
@@ -195,6 +218,36 @@ interface PRow {
   created_at: number; finished_at: number | null;
 }
 const FILE_CAP = 50_000;
+
+export interface TeamTask {
+  pipeline_run_id: string; step_id: string; round: number; key: string; position: number; title: string; details: string | null; ref: string | null;
+  state: 'todo' | 'running' | 'done' | 'failed' | 'cancelled'; agent: number | null; run_id: string | null; branch: string;
+  ext_source: string | null; ext_id: string | null; ext_url: string | null; note: string | null; created_at: number; updated_at: number;
+}
+interface TeamRound { pipeline_run_id: string; step_id: string; round: number; mission: string | null; state: 'running' | 'merging' | 'done' | 'conflict'; merge_run: string | null; created_at: number }
+interface ParsedTask { key: string; title: string; details: string; ref?: string }
+const TASK_STATE: Record<string, string> = { todo: 'à faire', running: 'en cours', done: 'faite', failed: 'en échec', cancelled: 'annulée' };
+
+/** Le découpage écrit par le manager: {"tasks":[{"id","title","details","ref"}]} (1 à 20 tâches). */
+export function parseTeamTasks(txt: string): ParsedTask[] {
+  let j: any; try { j = JSON.parse(txt); } catch { throw new Error('JSON invalide'); }
+  const list = Array.isArray(j) ? j : j?.tasks ?? j?.taches;
+  if (!Array.isArray(list) || !list.length) throw new Error('attendu {"tasks":[…]} avec au moins une tâche');
+  if (list.length > TEAM_MAX_TASKS) throw new Error(`${list.length} tâches : ${TEAM_MAX_TASKS} au plus`);
+  const seen = new Set<string>();
+  return list.map((t: any, i: number) => {
+    if (!t || typeof t !== 'object') throw new Error(`tâche ${i + 1} : objet attendu`);
+    const title = String(t.title ?? t.titre ?? '').trim().slice(0, 200);
+    if (!title) throw new Error(`tâche ${i + 1} : title manquant`);
+    let key = String(t.id ?? '').trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24);
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(key) || seen.has(key)) key = `t${i + 1}`;
+    while (seen.has(key)) key = `${key}-${i + 1}`;
+    seen.add(key);
+    const ref = t.ref ?? t.external_id; const details = t.details ?? t.description ?? '';
+    return { key, title, details: String(details).slice(0, 8000), ...(ref !== undefined && ref !== null && String(ref).trim() ? { ref: String(ref).trim().slice(0, 120) } : {}) };
+  });
+}
+
 const ACTIVE_RUN = ['pending', 'starting', 'running'];
 const TERMINAL = ['done', 'failed', 'lost', 'cancelled'];
 
@@ -234,9 +287,12 @@ export class PipelineEngine extends EventEmitter {
   }
 
   // ---- démarrage ----
-  async start(yamlText: string, task: string, opts: { repo?: string; skip?: string[] } = {}): Promise<string> {
+  async start(yamlText: string, task: string, opts: { repo?: string; skip?: string[]; external?: ExtItem[] } = {}): Promise<string> {
     const v = parsePipelineText(yamlText, this.ctx());
     if (!v.pipeline) throw new Error(`pipeline invalide: ${v.errors.join(' ; ')}`);
+    const ext = opts.external ?? [];
+    // tâches d'un outil externe (Plane…) choisies au lancement: elles rejoignent la demande, citées comme des données
+    if (ext.length) task = `${task.trim() || 'Réalise les tâches ci-dessous.'}\n\n${extBlock(ext)}`;
     if (!task.trim()) throw new Error('tâche vide');
     if (opts.repo !== undefined && opts.repo !== '' && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(String(opts.repo))) throw new Error('projet: nom invalide');
     const p = v.pipeline; if (opts.repo) p.repo = String(opts.repo);
@@ -245,6 +301,7 @@ export class PipelineEngine extends EventEmitter {
     const repo = p.repo ?? '';
     this.db.run(`INSERT INTO pipeline_runs(id,pipeline,spec,task,repo,branch,state,created_at,skip) VALUES(?,?,?,?,?,?,?,?,?)`,
       id, p.name, JSON.stringify(p), task.trim().slice(0, 20_000), repo, `hub/${id.slice(2, 10)}`, 'running', Date.now(), JSON.stringify(skip));
+    for (const e of ext) this.db.run('INSERT OR IGNORE INTO pipeline_ext(pipeline_run_id,source,ext_id,ext_key,ext_url,title) VALUES(?,?,?,?,?,?)', id, e.source, e.id, e.key, e.url, e.title);
     await this.enqueue(async () => {
       for (const s of p.steps.filter(x => x.type === 'input')) await this.fire(id, s.id, 'always', null);
       this.refresh(id);
@@ -269,6 +326,9 @@ export class PipelineEngine extends EventEmitter {
       for (const r of this.db.all<RunRow>(`SELECT * FROM runs WHERE pipeline_run_id=? AND handled=0 AND state IN ('done','failed','lost','cancelled') ORDER BY created_at`, pr.id)) {
         this.enqueue(() => this.onFinished(r));
       }
+      for (const m of this.db.all<TeamRound>(`SELECT * FROM team_rounds WHERE pipeline_run_id=? AND state='running'`, pr.id)) {
+        this.enqueue(async () => { const st = this.spec(this.row(pr.id)!).steps.find(s => s.id === m.step_id); if (st) await this.dispatchTeam(pr.id, st, m.round); });
+      }
       this.enqueue(async () => this.refresh(pr.id));
     }
   }
@@ -277,6 +337,7 @@ export class PipelineEngine extends EventEmitter {
     if (r.purpose === 'chat' || r.purpose === 'preview') return;   // discussion depuis la console, aperçu de relecture: hors du déroulé
     const pr = this.row(r.pipeline_run_id!); if (!pr || ['cancelled', 'done'].includes(pr.state)) return;
     const step = this.spec(pr).steps.find(s => s.id === r.step_id); if (!step) return;
+    if (step.type === 'team') { await this.onTeamRun(pr.id, step, r); return; }
     if (r.state === 'waiting_human') { this.refresh(pr.id); return; }
     if (r.state === 'cancelled') { this.stuck(pr.id, `run annulé (${step.id})`, step.id); return; }
     if (r.state === 'failed' || r.state === 'lost') { this.stuck(pr.id, `run ${r.state} à l'étape ${step.id}${r.note ? `: ${r.note}` : ''}`, step.id); return; }
@@ -348,6 +409,7 @@ export class PipelineEngine extends EventEmitter {
         if (v === 'task') return pr.task;
         if (v === 'human.comment') return human ?? this.humanComment(prId);
         const mm = v.match(/^from\.([a-z0-9_-]+)\.(?:summary|file\.([a-z0-9][a-z0-9._-]*))$/)!;
+        if (!mm[2] && this.spec(pr).steps.find(x => x.id === mm[1])?.type === 'team') return this.teamReport(prId, mm[1]!);
         const run = this.lastRunOf(prId, mm[1]!);
         if (!run) return '(étape pas encore exécutée)';
         if (mm[2]) { const t = await this.runs.artifact(run.id, mm[2]); return t === null ? `(fichier ${mm[2]} absent)` : t.slice(0, FILE_CAP); }
@@ -399,6 +461,7 @@ export class PipelineEngine extends EventEmitter {
       for (const r of pushed) { try { await this.runs.push(r.id); } catch (e) { this.stuck(prId, `ship: push impossible: ${(e as Error).message}`, step.id); return; } }
       return;
     }
+    if (step.type === 'team') { await this.enterTeam(prId, step, via, fromRun, human); return; }
     // agent | script
     const repo = step.repo ?? p.repo ?? pr.repo;
     let nodeId: string; let wtOf: string | undefined; let resume: string | undefined;
@@ -410,7 +473,8 @@ export class PipelineEngine extends EventEmitter {
     let prompt = await this.render(prId, mission || 'Exécute ton rôle sur la tâche ci-dessous.', human);
     const h = via.handoff ?? {};
     if (h.task || step.type === 'agent' && !mission) prompt += `\n\n## Tâche\n${pr.task}`;
-    if (h.summary && fromRun) { const fr = this.runs.get(fromRun); prompt += `\n\n## Résumé de l'étape précédente (${via.from})\n${fr?.result_text ?? '(aucun)'}`; }
+    if (h.summary && fromRun) { const fr = this.runs.get(fromRun); const src = p.steps.find(x => x.id === via.from); prompt += `\n\n## Résumé de l'étape précédente (${via.from})\n${src?.type === 'team' ? this.teamReport(prId, src.id) : fr?.result_text ?? '(aucun)'}`; }
+    if (step.type === 'agent') prompt += this.teamBrief(p, step);
     for (const f of h.files ?? []) {
       const src = fromRun ? await this.runs.artifact(fromRun, f) : null;
       prompt += `\n\n## Fichier ${f} (étape ${via.from})\n${src === null ? '(absent)' : src.slice(0, FILE_CAP)}`;
@@ -418,11 +482,217 @@ export class PipelineEngine extends EventEmitter {
     const model = step.model === 'auto' ? await this.autoModel(prId, step) : step.model;
     const task: TaskSpec = step.type === 'script'
       ? { kind: 'script', script: step.script, repo, branch: pr.branch, base: 'main', wt_of: wtOf, detach: !!step.detach, prompt: '' }
-      : { kind: 'agent', role: step.role, repo, branch: pr.branch, base: 'main', prompt, allowedTools: step.tools ?? [], resume, wt_of: wtOf, detach: !!step.detach, ...(model ? { model } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}) };
+      : { kind: 'agent', role: step.role, repo, branch: pr.branch, base: 'main', prompt, allowedTools: step.tools ?? [], resume, wt_of: wtOf, detach: !!step.detach, ...(model ? { model } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}), ...(step.browser ? { browser: true } : {}) };
     const runId = this.runs.launch({ task, nodeId, pipelineRunId: prId, stepId: step.id, onDenied: step.on_denied ?? 'pause' });
     this.addVisit(prId, step.id, runId);
     if (!wtOf && !step.detach) { const cur = this.row(prId)!; const w = JSON.parse(cur.worktrees); w[`${repo}@${nodeId}`] = runId; this.save(prId, { worktrees: w }); }
     this.db.run('INSERT INTO edge_events(pipeline_run_id,edge_id,ts,from_run,to_run,prompt) VALUES(?,?,?,?,?,?)', prId, via.id, Date.now(), fromRun, runId, prompt.slice(0, 100_000));
+  }
+
+  // ───────────── équipe: un manager découpe, plusieurs agents dev en parallèle, le hub fusionne ─────────────
+  private teamMeta(prId: string, stepId: string, round?: number) {
+    return round === undefined
+      ? this.db.get<TeamRound>('SELECT * FROM team_rounds WHERE pipeline_run_id=? AND step_id=? ORDER BY round DESC LIMIT 1', prId, stepId)
+      : this.db.get<TeamRound>('SELECT * FROM team_rounds WHERE pipeline_run_id=? AND step_id=? AND round=?', prId, stepId, round);
+  }
+  teamTasks(prId: string, stepId: string, round: number) {
+    return this.db.all<TeamTask>('SELECT * FROM team_tasks WHERE pipeline_run_id=? AND step_id=? AND round=? ORDER BY position', prId, stepId, round);
+  }
+  private setTask(t: TeamTask, cols: Partial<TeamTask>) {
+    const keys = Object.keys(cols) as (keyof TeamTask)[];
+    this.db.run(`UPDATE team_tasks SET ${keys.map(k => `${k}=?`).join(',')}, updated_at=? WHERE pipeline_run_id=? AND step_id=? AND round=? AND key=?`,
+      ...keys.map(k => cols[k] as any), Date.now(), t.pipeline_run_id, t.step_id, t.round, t.key);
+    const cur = this.db.get<TeamTask>('SELECT * FROM team_tasks WHERE pipeline_run_id=? AND step_id=? AND round=? AND key=?', t.pipeline_run_id, t.step_id, t.round, t.key)!;
+    this.emit('team:task', cur);
+    return cur;
+  }
+  /** La tâche d'un run de dev (une réponse, une autorisation ou une relance crée un run enfant: on remonte la chaîne). */
+  taskOfRun(r: RunRow): TeamTask | undefined {
+    let cur: RunRow | undefined = r;
+    for (let k = 0; cur && k < 100; k++) {
+      const t = this.db.get<TeamTask>('SELECT * FROM team_tasks WHERE run_id=?', cur.id); if (t) return t;
+      cur = cur.parent_run_id ? this.runs.get(cur.parent_run_id) : undefined;
+    }
+    return undefined;
+  }
+  private latestRun(id: string | null): RunRow | undefined {
+    let r = id ? this.runs.get(id) : undefined;
+    for (let k = 0; r && r.resolved_by && k < 100; k++) { const n = this.runs.get(r.resolved_by); if (!n) break; r = n; }
+    return r;
+  }
+  /** Les devs partent de la branche du workflow si une étape l'a déjà poussée (le manager a pu y préparer le terrain), sinon de main. */
+  private teamBase(prId: string, p: Pipeline): string {
+    const pr = this.row(prId)!;
+    return p.steps.some(s => s.push && this.lastRunOf(prId, s.id)?.state === 'done') ? pr.branch : 'main';
+  }
+
+  /** Ce que le manager doit savoir quand la suite est une équipe: combien de devs, et le format du fichier des tâches. */
+  private teamBrief(p: Pipeline, step: Step): string {
+    const team = p.edges.filter(e => e.from === step.id).map(e => p.steps.find(s => s.id === e.to)).find(s => s?.type === 'team');
+    if (!team) return '';
+    const n = team.agents ?? 3; const file = team.tasks ?? '.hub/tasks.json';
+    return `\n\n## Ton équipe\nL'étape suivante (« ${team.id} ») confie chaque tâche à un agent dev (rôle « ${team.role} »), jusqu'à ${n} en même temps, chacun dans sa propre branche ; le hub fusionne ensuite leurs branches.\n` +
+      `Découpe le travail et écris ce découpage dans ${file} (jamais commité), au format :\n` +
+      `{"tasks":[{"id":"t1","title":"titre court","details":"ce qu'il faut faire, fichiers concernés, critère de fin"}]}\n` +
+      `Règles : 1 à ${TEAM_MAX_TASKS} tâches, idéalement ${n} ou moins ; des tâches indépendantes qui touchent des fichiers différents (sinon conflits de fusion) ; ` +
+      `chaque « details » se suffit à lui-même (un dev ne voit que sa tâche et le titre des autres). Si une tâche vient d'un outil externe (Plane…), recopie son identifiant dans "ref".`;
+  }
+
+  private async enterTeam(prId: string, step: Step, via: Edge, fromRun: string | null, human?: string) {
+    const pr = this.row(prId)!;
+    const file = (step.tasks ?? '.hub/tasks.json').replace(/^\.hub\//, '');
+    const txt = fromRun ? await this.runs.artifact(fromRun, file) : null;
+    if (txt === null) { this.stuck(prId, `${via.from} n'a pas écrit .hub/${file} (la liste des tâches de l'équipe ${step.id})`, via.from); return; }
+    let tasks: ParsedTask[];
+    try { tasks = parseTeamTasks(txt); } catch (e) { this.stuck(prId, `liste des tâches illisible (.hub/${file}) : ${(e as Error).message}`, via.from); return; }
+    const round = (this.teamMeta(prId, step.id)?.round ?? 0) + 1; const now = Date.now();
+    const mission = [via.label, step.prompt].filter((x): x is string => !!x).join('\n\n');
+    const rendered = mission ? await this.render(prId, mission, human) : '';
+    const suffix = round > 1 ? `-r${round}` : '';
+    this.db.tx(() => {
+      this.db.run('INSERT INTO team_rounds(pipeline_run_id,step_id,round,mission,state,created_at) VALUES(?,?,?,?,?,?)', prId, step.id, round, rendered, 'running', now);
+      tasks.forEach((t, i) => this.db.run(`INSERT INTO team_tasks(pipeline_run_id,step_id,round,key,position,title,details,ref,state,branch,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, prId, step.id, round, t.key, i, t.title, t.details, t.ref ?? null, 'todo', `${pr.branch}${suffix}-${t.key}`, now, now));
+      // une tâche qui cite une tâche externe choisie au lancement (« ref »: WEB-12 ou son identifiant) y est reliée
+      const ext = this.db.all<{ source: string; ext_id: string; ext_key: string; ext_url: string }>('SELECT * FROM pipeline_ext WHERE pipeline_run_id=?', prId);
+      for (const t of tasks) {
+        const e = t.ref && ext.find(x => x.ext_key.toLowerCase() === t.ref!.toLowerCase() || x.ext_id === t.ref); if (!e) continue;
+        this.db.run('UPDATE team_tasks SET ext_source=?, ext_id=?, ext_url=? WHERE pipeline_run_id=? AND step_id=? AND round=? AND key=?', e.source, e.ext_id, e.ext_url, prId, step.id, round, t.key);
+      }
+    });
+    this.addVisit(prId, step.id, `team:${round}`);
+    this.db.run('INSERT INTO edge_events(pipeline_run_id,edge_id,ts,from_run,to_run,prompt) VALUES(?,?,?,?,?,?)', prId, via.id, now, fromRun, null,
+      `${tasks.length} tâche(s) pour l'équipe ${step.id} :\n${tasks.map(t => `- ${t.key} : ${t.title}`).join('\n')}${rendered ? `\n\nMission commune :\n${rendered}` : ''}`);
+    this.log(`${step.id}: ${tasks.length} tâche(s) reçues de ${via.from}, jusqu'à ${step.agents ?? 3} dev(s) en parallèle`);
+    this.emit('team:round', { prId, stepId: step.id, round, tasks: this.teamTasks(prId, step.id, round) });
+    await this.dispatchTeam(prId, step, round);
+  }
+
+  private teamPrompt(pr: PRow, step: Step, t: TeamTask, all: TeamTask[], mission: string, slot: number): string {
+    const others = all.filter(x => x.key !== t.key);
+    return [mission || null,
+      `## Ta tâche (${t.key}, tu es le dev ${slot} d'une équipe de ${Math.min(step.agents ?? 3, all.length)})\n**${t.title}**${t.details ? `\n\n${t.details}` : ''}${t.ref ? `\n\nRéférence externe : ${t.ref}` : ''}`,
+      `## Contexte\nDemande d'origine :\n${pr.task.slice(0, 4000)}` + (others.length ? `\n\nLes autres devs travaillent en même temps sur :\n${others.map(x => `- ${x.key} : ${x.title}`).join('\n')}` : ''),
+      `Ne fais que ta tâche. Tu es dans ta propre branche (${t.branch}) : commit ton travail, le hub pousse ta branche puis fusionne celles de l'équipe. Termine par un court résumé de ce que tu as changé.`,
+    ].filter(Boolean).join('\n\n');
+  }
+
+  /** Lance les tâches en attente tant qu'il reste des places, et termine la manche quand tout est fait. */
+  private async dispatchTeam(prId: string, step: Step, round: number) {
+    const pr = this.row(prId); if (!pr || ['cancelled', 'done'].includes(pr.state)) return;
+    const meta = this.teamMeta(prId, step.id, round); if (!meta || meta.state !== 'running') return;
+    const p = this.spec(pr); const repo = step.repo ?? p.repo ?? pr.repo; const max = step.agents ?? 3;
+    let tasks = this.teamTasks(prId, step.id, round);
+    const used = new Set(tasks.filter(t => t.state === 'running').map(t => t.agent));
+    const base = this.teamBase(prId, p);
+    for (const t of tasks.filter(x => x.state === 'todo')) {
+      if (used.size >= max) break;
+      let slot = 1; while (used.has(slot)) slot++; used.add(slot);
+      const model = step.model === 'auto' ? await this.autoModel(prId, step) : step.model;
+      const task: TaskSpec = { kind: 'agent', role: step.role, repo, branch: t.branch, base, prompt: this.teamPrompt(pr, step, t, tasks, meta.mission ?? '', slot),
+        allowedTools: step.tools ?? [], detach: false, ...(model ? { model } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}), ...(step.browser ? { browser: true } : {}) };
+      const { nodeId } = this.chooseNode(prId, { ...step, detach: true }, repo);     // une branche par dev: jamais le worktree d'un autre
+      const runId = this.runs.launch({ task, nodeId, pipelineRunId: prId, stepId: step.id, onDenied: step.on_denied ?? 'pause' });
+      this.setTask(t, { state: 'running', agent: slot, run_id: runId, note: null });
+      this.addVisit(prId, step.id, runId);
+    }
+    tasks = this.teamTasks(prId, step.id, round);
+    if (!tasks.every(t => t.state === 'done')) return;
+    if (step.merge === false) {
+      this.db.run(`UPDATE team_rounds SET state='done' WHERE pipeline_run_id=? AND step_id=? AND round=?`, prId, step.id, round);
+      await this.fire(prId, step.id, 'pass', tasks.at(-1)?.run_id ?? null);
+      return;
+    }
+    // fusion: dans le worktree de la branche du workflow s'il existe sur la machine choisie (celui du manager), sinon un neuf
+    const { nodeId, wtOf } = this.chooseNode(prId, { ...step, detach: false }, repo);
+    const task: TaskSpec = { kind: 'script', script: 'merge', repo, branch: pr.branch, base: 'main', wt_of: wtOf, detach: false, prompt: '', args: tasks.map(t => t.branch) };
+    const runId = this.runs.launch({ task, nodeId, pipelineRunId: prId, stepId: step.id, purpose: 'merge', onDenied: 'ignore' });
+    this.db.run(`UPDATE team_rounds SET state='merging', merge_run=? WHERE pipeline_run_id=? AND step_id=? AND round=?`, runId, prId, step.id, round);
+    if (!wtOf) { const w = JSON.parse(this.row(prId)!.worktrees); w[`${repo}@${nodeId}`] = runId; this.save(prId, { worktrees: w }); }
+    this.addVisit(prId, step.id, runId);
+    this.log(`${step.id}: les ${tasks.length} tâche(s) sont faites, fusion des branches dans ${pr.branch}`);
+  }
+
+  private async onTeamRun(prId: string, step: Step, r: RunRow) {
+    if (r.purpose === 'merge') {
+      const meta = this.db.get<TeamRound>('SELECT * FROM team_rounds WHERE pipeline_run_id=? AND step_id=? AND merge_run=?', prId, step.id, r.id);
+      if (!meta || meta.state !== 'merging') return;
+      if (r.state !== 'done') { this.stuck(prId, `fusion des branches de l'équipe ${step.id} : run ${r.state}${r.note ? ` (${r.note})` : ''}`, step.id); return; }
+      let outcome = 'fail';
+      try { const j = JSON.parse((await this.runs.artifact(r.id, 'verdict.json')) ?? '{}'); if (j.verdict === 'pass') outcome = 'pass'; } catch { /* verdict illisible: échec */ }
+      if (outcome === 'pass') {
+        try { await this.runs.push(r.id); } catch (e) { this.stuck(prId, `push impossible après la fusion (${step.id}) : ${(e as Error).message}`, step.id); return; }
+      }
+      this.db.run(`UPDATE team_rounds SET state=? WHERE pipeline_run_id=? AND step_id=? AND round=?`, outcome === 'pass' ? 'done' : 'conflict', prId, step.id, meta.round);
+      this.emit('team:merged', { prId, stepId: step.id, round: meta.round, outcome });
+      await this.fire(prId, step.id, outcome, r.id);
+      return;
+    }
+    const t = this.taskOfRun(r); if (!t) return;
+    if (r.state === 'waiting_human') { this.refresh(prId); return; }
+    if (r.state !== 'done') {
+      this.setTask(t, { state: r.state === 'cancelled' ? 'cancelled' : 'failed', note: r.note ?? null });
+      this.stuck(prId, `tâche ${t.key} (« ${t.title} ») : run ${r.state}${r.note ? ` (${r.note})` : ''}`, step.id);
+      await this.dispatchTeam(prId, step, t.round);           // les autres tâches continuent
+      return;
+    }
+    try { await this.runs.push(r.id); }
+    catch (e) { this.setTask(t, { state: 'failed', note: `push: ${(e as Error).message}` }); this.stuck(prId, `tâche ${t.key} : push impossible (${(e as Error).message})`, step.id); return; }
+    this.setTask(t, { state: 'done', note: null });
+    await this.dispatchTeam(prId, step, t.round);
+  }
+
+  /** Relance d'une équipe bloquée: chaque tâche en échec repart dans son worktree (même branche), un push raté est refait,
+   *  une fusion en échec est rejouée. Les tâches déjà faites ne bougent pas. */
+  private retryTeam(prId: string, step: Step): string {
+    const meta = this.teamMeta(prId, step.id); if (!meta) throw new Error(`l'équipe « ${step.id} » n'a pas encore reçu de tâches`);
+    const failed = this.teamTasks(prId, step.id, meta.round).filter(t => t.state === 'failed' || t.state === 'cancelled');
+    if (!failed.length && meta.state !== 'merging' && meta.state !== 'conflict') throw new Error('rien à relancer dans cette équipe');
+    this.db.run('UPDATE pipeline_runs SET stuck_reason=NULL, stuck_step=NULL WHERE id=?', prId);
+    if (meta.state !== 'running') this.db.run(`UPDATE team_rounds SET state='running', merge_run=NULL WHERE pipeline_run_id=? AND step_id=? AND round=?`, prId, step.id, meta.round);
+    let first = '';
+    for (const t of failed) {
+      const last = this.latestRun(t.run_id);
+      if (last && ['failed', 'lost', 'cancelled'].includes(last.state)) { const nid = this.runs.retry(last.id); first ||= nid; this.setTask(t, { state: 'running', note: null }); }
+      else if (last?.state === 'done') { this.setTask(t, { state: 'running', note: null }); void this.enqueue(() => this.onTeamRun(prId, step, last)); }   // push raté: refait
+      else this.setTask(t, { state: 'todo', run_id: null, agent: null, note: null });
+    }
+    void this.enqueue(async () => { await this.dispatchTeam(prId, step, meta.round); this.refresh(prId); });
+    return first || `team:${meta.round}`;
+  }
+
+  /** Compte rendu de l'équipe, pour la suite du workflow ({{from.<équipe>.summary}}, handoff.summary). */
+  teamReport(prId: string, stepId: string): string {
+    const meta = this.teamMeta(prId, stepId); if (!meta) return '(équipe pas encore lancée)';
+    const tasks = this.teamTasks(prId, stepId, meta.round);
+    const lines = tasks.map(t => {
+      const r = this.latestRun(t.run_id);
+      return `- ${t.key} « ${t.title} » : ${TASK_STATE[t.state] ?? t.state}${t.agent ? ` (dev ${t.agent}${r?.node_id ? ` sur ${r.node_id}` : ''}, branche ${t.branch})` : ''}${r?.result_text ? `\n  ${r.result_text.slice(0, 1500).replace(/\n/g, '\n  ')}` : ''}`;
+    });
+    const m = meta.merge_run ? this.runs.get(meta.merge_run) : undefined;
+    return `Équipe ${stepId}, manche ${meta.round} : ${tasks.length} tâche(s).\n${lines.join('\n')}${m?.result_text ? `\n\nFusion : ${m.result_text}` : ''}`;
+  }
+
+  /** Vue de l'équipe pour l'interface: la manche en cours, ses tâches, qui fait quoi. */
+  teamView(prId: string, step: Step) {
+    const meta = this.teamMeta(prId, step.id); if (!meta) return { round: 0, agents: step.agents ?? 3, state: 'idle', tasks: [], mergeRun: null };
+    const tasks = this.teamTasks(prId, step.id, meta.round).map(t => {
+      const r = this.latestRun(t.run_id);
+      return { key: t.key, title: t.title, details: (t.details ?? '').slice(0, 800), ref: t.ref, state: r?.state === 'waiting_human' ? 'waiting_human' : t.state === 'running' && r?.state === 'pending' ? 'queued' : t.state,
+        agent: t.agent, runId: r?.id ?? null, branch: t.branch, node: r?.node_id ?? null, cost: r?.cost_usd ?? null, note: t.note,
+        waitingFor: r?.state === 'waiting_human' ? r.waiting_for ?? null : null, question: r?.question ? JSON.parse(r.question) : null, ext: t.ext_id ? { source: t.ext_source, id: t.ext_id, url: t.ext_url, key: this.db.get<{ ext_key: string }>('SELECT ext_key FROM pipeline_ext WHERE pipeline_run_id=? AND source=? AND ext_id=?', prId, t.ext_source, t.ext_id)?.ext_key ?? null } : null };
+    });
+    const m = meta.merge_run ? this.runs.get(meta.merge_run) : undefined;
+    return { round: meta.round, agents: step.agents ?? 3, state: meta.state, tasks, mergeRun: m ? { id: m.id, state: m.state, result: m.result_text } : null };
+  }
+  private teamState(prId: string, step: Step): string {
+    const v = this.teamView(prId, step);
+    if (!v.round) return 'idle';
+    if (v.state === 'done') return 'done';
+    if (v.state === 'conflict') return 'failed';
+    if (v.tasks.some(t => t.state === 'waiting_human')) return 'waiting_human';
+    if (v.state === 'merging' || v.tasks.some(t => t.state === 'running' || t.state === 'todo')) return 'running';
+    return v.tasks.some(t => t.state === 'failed' || t.state === 'cancelled') ? 'failed' : 'running';
   }
 
   /** Modèle d'une étape « auto »: celui que l'agent d'analyse a écrit dans .hub/plan.json pour cette étape (ou pour toute la
@@ -455,6 +725,7 @@ export class PipelineEngine extends EventEmitter {
   retryStep(prId: string, stepId: string, note = ''): string {
     const pr = this.row(prId); if (!pr) throw new Error('lancement inconnu');
     if (!pr.stuck_reason) throw new Error('ce workflow n\'est pas bloqué');
+    const tstep = this.spec(pr).steps.find(s => s.id === stepId); if (tstep?.type === 'team') return this.retryTeam(prId, tstep);
     const r = this.lastRunOf(prId, stepId); if (!r) throw new Error(`l'étape « ${stepId} » n'a pas encore tourné`);
     if (['failed', 'lost', 'cancelled'].includes(r.state)) return this.runs.retry(r.id);
     if (r.state !== 'done') throw new Error(`l'étape « ${stepId} » n'est pas terminée`);
@@ -555,7 +826,7 @@ export class PipelineEngine extends EventEmitter {
     const pr = this.row(prId); if (!pr) return null;
     const p = this.spec(pr); const sr = JSON.parse(pr.step_runs) as Record<string, string[]>;
     const steps = p.steps.map(s => {
-      const ids = (sr[s.id] ?? []).filter(x => x !== 'cmd' && x !== 'skip' && !x.startsWith('g_'));
+      const ids = (sr[s.id] ?? []).filter(x => x !== 'cmd' && x !== 'skip' && !x.startsWith('g_') && !x.startsWith('team:'));
       const last = this.lastRunOf(prId, s.id);
       let state = 'idle'; let gate: any;
       if (s.type === 'input') state = 'done';
@@ -563,15 +834,17 @@ export class PipelineEngine extends EventEmitter {
         gate = this.db.get('SELECT * FROM gates WHERE pipeline_run_id=? AND step_id=? ORDER BY created_at DESC LIMIT 1', prId, s.id);
         state = !gate ? 'idle' : gate.state === 'pending' ? 'waiting_gate' : 'done';
       } else if (s.type === 'command') state = (sr[s.id] ?? []).length ? 'done' : 'idle';
+      else if (s.type === 'team') state = this.teamState(prId, s);
       else if (last) state = last.state;
       if ((sr[s.id] ?? []).at(-1) === 'skip') state = 'skip';
       // toute la session de l'étape (passages, reprises, discussions), pour la console
-      const chain = s.type === 'agent' || s.type === 'script'
+      const chain = s.type === 'agent' || s.type === 'script' || s.type === 'team'
         ? this.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? AND step_id=? ORDER BY created_at', prId, s.id).map(chainEntry)
         : [];
       return { ...s, state, runId: last?.id ?? null, runs: ids, chain, node: last?.node_id ?? null, gate,
         waitingFor: last?.waiting_for ?? null, question: last?.question ? JSON.parse(last.question) : null,
-        approvals: last ? this.runs.pendingApprovals(last.id) : [], cost: last?.cost_usd ?? null, modelUsed: last ? modelOf(last) : null };
+        approvals: last ? this.runs.pendingApprovals(last.id) : [], cost: last?.cost_usd ?? null, modelUsed: last ? modelOf(last) : null,
+        ...(s.type === 'team' ? { team: this.teamView(prId, s) } : {}) };
     });
     return {
       id: pr.id, pipeline: pr.pipeline, task: pr.task, repo: pr.repo, branch: pr.branch, state: pr.state,

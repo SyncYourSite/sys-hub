@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# Hôte Docker partagé: une VM dédiée où les agents des machines de dev lancent leurs conteneurs (docker compose…) par SSH.
+# Ce script tourne SUR la VM, appelé par le hub (commande forcée entry.sh) ou par le minuteur systemd (nettoyage seul).
+#   active        stdin {"owners":[…]}: propriétaires que le hub sait actifs, puis nettoyage
+#   reap [timer]  arrête et supprime les conteneurs dont aucun agent ne se sert plus
+#   stacks        conteneurs (JSON), avec leur propriétaire
+#   stop <owner>  arrête et supprime tout ce qui appartient à ce propriétaire (bouton de l'interface)
+#   allow|revoke  stdin: clé publique ssh-ed25519 d'une machine de dev (accès réduit à « docker system dial-stdio »)
+#   log           fin du journal du nettoyeur
+#   status        versions de docker et compose (JSON)
+#   browser-image                  construit l'image du navigateur de test (une fois par version des fichiers)
+#   browser-start <owner> <clé>    navigateur de test d'un agent (conteneur « syshub-browser-<clé> »), idempotent
+#   browser-pipe <clé>             relie une connexion du hub à la page de visionnage du conteneur (stdin/stdout)
+#   browser-stop <clé>             supprime ce navigateur
+# Propriétaire d'un conteneur: l'étiquette syshub.owner, sinon le projet compose « hub-<propriétaire>[-…] » (le hub règle
+# COMPOSE_PROJECT_NAME pour chaque agent). Un conteneur sans propriétaire est un orphelin: la VM ne sert qu'aux agents, il
+# est supprimé aussi (étiquette syshub.keep=true pour garder un service à toi).
+# Règle: supprimé quand son propriétaire n'est plus actif depuis GRACE secondes. Si le hub ne donne plus de nouvelles
+# (STALE), on ne devine pas: seuls les conteneurs plus vieux que TTL sont supprimés.
+set -uo pipefail
+HUB="${HUB_HOME:-$HOME/hub}"; D="$HUB/docker"; mkdir -p "$D"
+GRACE="${HUB_DOCKER_GRACE:-300}"; STALE="${HUB_DOCKER_STALE:-900}"; TTL="${HUB_DOCKER_TTL:-21600}"
+LOG="$D/reaper.log"; ACTIVE="$D/active.json"; SEEN="$D/seen.json"
+OWNER_RE='^[pr]_[a-z0-9]{6,40}$'
+cmd="${1:-}"; arg="${2:-}"; arg2="${3:-}"
+KEY_RE='^r_[a-z0-9]{6,40}$'; BSRC="$HUB/browser"; BDIR="$D/browsers"
+now=$(date +%s)
+die() { echo "$*" >&2; exit 1; }
+command -v docker >/dev/null 2>&1 || die "docker absent sur cette machine"
+command -v jq >/dev/null 2>&1 || die "jq absent sur cette machine"
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG"; if [[ $(wc -c <"$LOG") -gt 1048576 ]]; then tail -n 3000 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"; fi; }
+
+# un seul nettoyage à la fois (hub et minuteur peuvent se croiser)
+lock() {
+  local l="$D/lock" i
+  for i in $(seq 1 30); do
+    if mkdir "$l" 2>/dev/null; then trap 'rmdir "$D/lock" 2>/dev/null' EXIT; return 0; fi
+    # verrou abandonné (plus de 10 min): repris
+    if [[ -d "$l" && $(( now - $(stat -c %Y "$l" 2>/dev/null || stat -f %m "$l" 2>/dev/null || echo "$now") )) -gt 600 ]]; then rmdir "$l" 2>/dev/null; continue; fi
+    sleep 1
+  done
+  die "nettoyage déjà en cours"
+}
+
+# tous les conteneurs, avec propriétaire, projet compose, état, ports, date de création (époque)
+containers() {
+  local ids; ids=$(docker ps -aq --no-trunc 2>/dev/null) || die "docker ne répond pas"
+  [[ -z "$ids" ]] && { echo '[]'; return; }
+  # shellcheck disable=SC2086
+  docker inspect $ids 2>/dev/null | jq -c '[ .[] | (.Config.Labels // {}) as $l | {
+      id: .Id[0:12], name: (.Name | ltrimstr("/")), image: .Config.Image, state: .State.Status,
+      created: ((.Created // "") | sub("\\.[0-9]+"; "") | (try fromdateiso8601 catch 0)),
+      project: ($l["com.docker.compose.project"] // null), service: ($l["com.docker.compose.service"] // null),
+      owner: ($l["syshub.owner"] // ([($l["com.docker.compose.project"] // "") | capture("^hub-(?<o>[pr]_[a-z0-9]+)") | .o] | first)),
+      keep: ($l["syshub.keep"] == "true"), browser: ($l["syshub.browser"] // null),
+      ports: [ (.NetworkSettings.Ports // {}) | to_entries[] | select(.value != null) | .key as $k | .value[] | select(.HostIp != "::") | "\(.HostPort):\($k)" ] } ]'
+}
+
+fresh() { [[ -f "$ACTIVE" ]] && (( now - $(jq -r '.ts // 0' "$ACTIVE" 2>/dev/null || echo 0) < STALE )); }
+
+remove_group() {  # $1 = propriétaire (ou « - » pour un orphelin), $2 = raison, stdin: ids
+  local owner="$1" why="$2" ids names projects p
+  ids=$(cat); [[ -z "$ids" ]] && return 0
+  names=$(docker inspect --format '{{.Name}}' $ids 2>/dev/null | sed 's#^/##' | paste -sd, -)
+  projects=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' $ids 2>/dev/null | grep -v '^$' | sort -u)
+  # shellcheck disable=SC2086
+  docker rm -f -v $ids >/dev/null 2>&1
+  # réseaux et volumes de la pile, quand plus aucun conteneur ne l'utilise
+  while IFS= read -r p; do
+    [[ -z "$p" ]] && continue
+    [[ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$p")" ]] && continue
+    docker network ls -q --filter "label=com.docker.compose.project=$p" | while read -r x; do docker network rm "$x" >/dev/null 2>&1; done
+    docker volume ls -q --filter "label=com.docker.compose.project=$p" | while read -r x; do docker volume rm -f "$x" >/dev/null 2>&1; done
+  done <<<"$projects"
+  if [[ "$owner" =~ $OWNER_RE ]]; then                     # réseaux et volumes créés à la main avec l'étiquette du propriétaire
+    docker network ls -q --filter "label=syshub.owner=$owner" | while read -r x; do docker network rm "$x" >/dev/null 2>&1; done
+    docker volume ls -q --filter "label=syshub.owner=$owner" | while read -r x; do docker volume rm -f "$x" >/dev/null 2>&1; done
+  fi
+  local nm; for nm in ${names//,/ }; do [[ "$nm" == syshub-browser-* ]] && rm -f "$BDIR/${nm#syshub-browser-}.token"; done
+  log "supprimé owner=$owner raison=\"$why\" conteneurs=$names"
+  jq -nc --arg o "$owner" --arg w "$why" --arg n "$names" '{owner:$o, reason:$w, containers:($n | split(",") | map(select(length > 0)))}'
+}
+
+reap() {
+  lock
+  local all isfresh=false act='[]' seen='{}' out='[]'
+  fresh && isfresh=true
+  $isfresh && act=$(jq -c '.owners // []' "$ACTIVE")
+  [[ -f "$SEEN" ]] && seen=$(jq -c . "$SEEN" 2>/dev/null || echo '{}')
+  all=$(containers) || exit 1
+  # décision par conteneur, puis regroupement par propriétaire
+  local plan
+  plan=$(jq -c --argjson act "$act" --argjson seen "$seen" --argjson now "$now" --argjson grace "$GRACE" --argjson ttl "$TTL" --argjson fresh "$isfresh" '
+    [ .[] | select(.keep | not) |
+      . as $c | ($c.owner // "-") as $o |
+      if $fresh then
+        if ($act | index($o)) then empty
+        else (($seen[$o] // $c.created) as $last | if ($now - $last) >= $grace then {id, owner: $o, reason: (if $o == "-" then "orphelin (sans propriétaire)" else "plus aucun agent actif" end)} else empty end)
+        end
+      else (if ($now - $c.created) > $ttl then {id, owner: $o, reason: "hub sans nouvelles, durée maximale dépassée"} else empty end)
+      end ] | group_by(.owner) | map({owner: .[0].owner, reason: .[0].reason, ids: map(.id)})' <<<"$all")
+  local n i g
+  n=$(jq length <<<"$plan")
+  for (( i = 0; i < n; i++ )); do
+    g=$(jq -c ".[$i]" <<<"$plan")
+    r=$(jq -r '.ids[]' <<<"$g" | remove_group "$(jq -r .owner <<<"$g")" "$(jq -r .reason <<<"$g")")
+    [[ -n "$r" ]] && out=$(jq -c --argjson r "$r" '. + [$r]' <<<"$out")
+  done
+  # les propriétaires oubliés depuis longtemps sortent de la mémoire
+  jq -c --argjson now "$now" 'with_entries(select(($now - .value) < 86400))' <<<"$seen" >"$SEEN.tmp" && mv "$SEEN.tmp" "$SEEN"
+  jq -nc --argjson removed "$out" --argjson fresh "$isfresh" --argjson total "$(jq length <<<"$all")" '{removed:$removed, fresh:$fresh, containers:$total}'
+}
+
+# ---------- navigateur de test ----------
+browser_tag() {
+  [[ -f "$BSRC/Dockerfile" && -f "$BSRC/viewer.mjs" && -f "$BSRC/pipe.mjs" ]] || die "fichiers du navigateur absents ($BSRC) : réinstalle les scripts depuis le hub (assistant de la machine)"
+  echo "syshub/browser:$(cat "$BSRC/Dockerfile" "$BSRC/viewer.mjs" "$BSRC/pipe.mjs" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)"
+}
+build_image() {   # synchrone, une construction à la fois
+  local tag old; tag=$(browser_tag) || exit 1
+  docker image inspect "$tag" >/dev/null 2>&1 && { echo "$tag"; return 0; }
+  if ! mkdir "$D/build.lock" 2>/dev/null; then
+    (( now - $(stat -c %Y "$D/build.lock" 2>/dev/null || stat -f %m "$D/build.lock" 2>/dev/null || echo "$now") > 1800 )) || die "construction de l'image déjà en cours"
+    rmdir "$D/build.lock" 2>/dev/null; mkdir "$D/build.lock" 2>/dev/null || die "construction de l'image déjà en cours"
+  fi
+  trap 'rmdir "$D/build.lock" 2>/dev/null' EXIT
+  rm -f "$D/build.err"; log "construction de l'image du navigateur $tag"
+  if docker build -t "$tag" --label syshub.browser-image=1 "$BSRC" >"$D/build.log" 2>&1; then
+    docker image ls --filter label=syshub.browser-image=1 --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | while read -r old; do
+      [[ -n "$old" && "$old" != "$tag" ]] && docker image rm "$old" >/dev/null 2>&1; done
+    log "image du navigateur $tag prête"; echo "$tag"
+  else
+    tail -n 15 "$D/build.log" >"$D/build.err"; log "échec de la construction de l'image du navigateur (voir $D/build.log)"
+    die "construction de l'image du navigateur impossible : $(tail -n 2 "$D/build.log" | tr '\n' ' ' | cut -c1-300)"
+  fi
+}
+browser_start() {
+  local owner="$arg" key="$arg2" name tag tok st
+  [[ "$owner" =~ $OWNER_RE && "$key" =~ $KEY_RE ]] || die "arguments invalides"
+  name="syshub-browser-$key"; mkdir -p "$BDIR"; chmod 700 "$BDIR"
+  # déjà là (reprise de la session): le même navigateur, avec ses onglets
+  if st=$(docker inspect --format '{{.State.Status}}' "$name" 2>/dev/null) && [[ -s "$BDIR/$key.token" ]]; then
+    [[ "$st" == running ]] || docker start "$name" >/dev/null 2>&1 || die "navigateur $name : redémarrage impossible"
+    jq -nc --arg n "$name" --arg t "$(tr -cd 'a-f0-9' <"$BDIR/$key.token")" '{container:$n, token:$t, created:false}'; return
+  fi
+  tag=$(browser_tag) || exit 1
+  if ! docker image inspect "$tag" >/dev/null 2>&1; then
+    # première fois (ou nouvelle version): construction en arrière-plan, le hub redemande dans quelques secondes
+    if [[ -s "$D/build.err" ]]; then local e; e=$(tail -n 3 "$D/build.err" | tr '\n' ' ' | cut -c1-300); rm -f "$D/build.err"; die "construction de l'image du navigateur impossible : $e"; fi
+    [[ -d "$D/build.lock" ]] || nohup "$0" browser-image >/dev/null 2>&1 </dev/null &
+    jq -nc '{building:true}'; return
+  fi
+  tok=$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')
+  docker rm -f "$name" >/dev/null 2>&1
+  docker run -d --name "$name" --label "syshub.owner=$owner" --label "syshub.browser=$key" -e "HUB_VIEW_TOKEN=$tok" \
+    --shm-size=1g --memory=2g --pids-limit=512 --cap-drop=ALL --security-opt=no-new-privileges \
+    --add-host=host.docker.internal:host-gateway --restart=on-failure:3 "$tag" >/dev/null 2>"$BDIR/$key.err" \
+    || die "navigateur : docker run a échoué ($(tail -n 1 "$BDIR/$key.err"))"
+  rm -f "$BDIR/$key.err"; (umask 077; printf '%s' "$tok" >"$BDIR/$key.token")
+  log "navigateur $name démarré owner=$owner"
+  jq -nc --arg n "$name" --arg t "$tok" --arg i "$tag" '{container:$n, token:$t, image:$i, created:true}'
+}
+
+case "$cmd" in
+  browser-image) build_image ;;
+  browser-start) browser_start ;;
+  browser-pipe)
+    [[ "$arg" =~ $KEY_RE ]] || die "arguments invalides"
+    exec docker exec -i "syshub-browser-$arg" node /opt/hub/pipe.mjs ;;
+  browser-stop)
+    [[ "$arg" =~ $KEY_RE ]] || die "arguments invalides"
+    docker rm -f "syshub-browser-$arg" >/dev/null 2>&1; rm -f "$BDIR/$arg.token"; log "navigateur syshub-browser-$arg supprimé depuis le hub"
+    jq -nc '{ok:true}' ;;
+  active)
+    input=$(head -c 200000)
+    owners=$(jq -c --arg re "$OWNER_RE" '[(.owners // [])[] | strings | select(test($re))] | unique | .[0:2000]' <<<"$input" 2>/dev/null) || die "liste illisible"
+    jq -nc --argjson o "$owners" --argjson ts "$now" '{ts:$ts, owners:$o}' >"$ACTIVE.tmp" && mv "$ACTIVE.tmp" "$ACTIVE"
+    seen='{}'; [[ -f "$SEEN" ]] && seen=$(jq -c . "$SEEN" 2>/dev/null || echo '{}')
+    jq -c --argjson o "$owners" --argjson now "$now" 'reduce $o[] as $x (.; .[$x] = $now)' <<<"$seen" >"$SEEN.tmp" && mv "$SEEN.tmp" "$SEEN"
+    reap ;;
+  reap) reap ;;
+  stacks)
+    all=$(containers) || exit 1
+    act='[]'; fresh && act=$(jq -c '.owners // []' "$ACTIVE")
+    jq -nc --argjson c "$all" --argjson a "$act" --argjson now "$now" --argjson grace "$GRACE" '{now:$now, grace:$grace, active:$a, containers:$c}' ;;
+  stop)
+    [[ "$arg" =~ $OWNER_RE ]] || die "propriétaire invalide"
+    lock
+    out=$(containers | jq -r --arg o "$arg" '.[] | select(.owner == $o and (.keep | not)) | .id' | remove_group "$arg" "arrêté depuis le hub")
+    jq -nc --argjson r "${out:-null}" '{removed: ([$r] | map(select(. != null)))}' ;;
+  allow|revoke)
+    key=$(head -c 2000 | head -1 | tr -d '\r')
+    [[ "$key" =~ ^ssh-ed25519\ [A-Za-z0-9+/=]{40,100}(\ [A-Za-z0-9._@-]{1,64})?$ ]] || die "clé publique invalide (ssh-ed25519 attendue)"
+    body=$(awk '{print $2}' <<<"$key")
+    f="$HOME/.ssh/authorized_keys"; mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"; touch "$f"; chmod 600 "$f"
+    grep -vF -- " $body" "$f" >"$f.tmp" || true                    # jamais deux lignes pour la même clé
+    [[ "$cmd" == allow ]] && printf 'restrict,command="docker system dial-stdio" %s\n' "$key" >>"$f.tmp"
+    mv "$f.tmp" "$f"; chmod 600 "$f"
+    log "accès docker $([[ $cmd == allow ]] && echo donné || echo retiré): ${key##* }"
+    jq -nc --arg c "$cmd" '{ok:true, action:$c}' ;;
+  log) tail -n "$( [[ "$arg" =~ ^[0-9]{1,4}$ ]] && echo "$arg" || echo 200)" "$LOG" 2>/dev/null || true ;;
+  status)
+    dv=$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo absent)
+    cv=$(docker compose version --short 2>/dev/null || echo absent)
+    n=$(docker ps -q 2>/dev/null | wc -l | tr -d ' ')
+    jq -nc --arg d "$dv" --arg c "$cv" --arg n "${n:-0}" --argjson fresh "$(fresh && echo true || echo false)" '{docker:$d, compose:$c, running:($n|tonumber), fresh:$fresh}' ;;
+  *) die "commande inconnue" ;;
+esac
