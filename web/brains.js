@@ -47,9 +47,10 @@ async function act(what) {
 function drawObs() {
   const b = B(); const st = b.st; const fr = $('#br-frame'); if (!fr) return;
   const show = (id, on) => $(id).classList.toggle('hidden', !on);
-  show('#br-obs-start', !!st && st.docker && !st.running && !st.pulling); show('#br-obs-stop', !!st && st.running); show('#br-obs-tab', !!st && st.ready && !!st.url);
+  const own = !!st && st.managed !== 'compose';      // service de docker compose: ni démarrer ni arrêter depuis le hub
+  show('#br-obs-start', own && st.docker && !st.running && !st.pulling); show('#br-obs-stop', own && st.running); show('#br-obs-tab', !!st && st.ready && !!st.url);
   $('#br-obs-start').disabled = b.busy; if (st && st.url) $('#br-obs-tab').href = st.url;
-  $('#br-obs-st').textContent = !st ? 'vérification…' : !st.docker ? '' : st.pulling ? `téléchargement de l'image… ${st.progress || ''}` : st.running ? (st.ready ? `coffre : les Brains du hub · conteneur à part` : 'démarre…') : 'arrêté';
+  $('#br-obs-st').textContent = !st ? 'vérification…' : !st.docker ? '' : st.pulling ? `téléchargement de l'image… ${st.progress || ''}` : st.running ? (st.ready ? `coffre : les Brains du hub · ${own ? 'conteneur à part' : 'service obsidian (docker compose)'}` : 'démarre…') : own ? 'arrêté' : 'ne répond pas';
   const want = st && st.ready && st.url ? st.url : '';
   if (fr.dataset.url === want && (want || fr.dataset.sig === sigOf(st))) return;
   fr.dataset.url = want; fr.dataset.sig = sigOf(st);
@@ -59,6 +60,7 @@ function drawObs() {
       : !st.docker ? h('div', { class: 'banner', text: st.error || 'Docker ne répond pas.' })
         : st.pulling ? h('p', { text: 'Téléchargement de l\'image Obsidian (une seule fois, environ 1 Go)…' })
           : st.running ? h('p', { text: 'Obsidian démarre…' })
+            : !own ? h('div', { class: 'banner', text: st.error || 'Obsidian ne répond pas.' })
             : [h('p', { text: 'Obsidian s\'ouvre ici, sur les Brains du hub : tu lis et modifies les rôles des agents, leurs skills, les workflows et tes notes, avec les liens et la recherche d\'Obsidian.' }),
               h('p', { class: 'muted', text: `Il tourne dans son propre conteneur Docker (${st.imageName}), sur ce Mac, séparé des machines des agents. Tes modifications restent locales jusqu'à ce que tu les publies ci-dessous.` }),
               st.error ? h('div', { class: 'banner', text: st.error }) : null]));

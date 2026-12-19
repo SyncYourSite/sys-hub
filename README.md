@@ -21,7 +21,7 @@ review → ship), across **your own machines**, over SSH. A **cockpit** shows yo
 Code terminals: you answer their questions, approve or refuse what they ask to do, follow each task on a board linked to
 its Git branch, and review the result before anything ships.
 
-The hub itself never holds a Claude account, a GitHub token or your admin SSH key.
+The hub itself never holds a Claude account or your admin SSH key. The only GitHub token it may keep is optional and read-only: it lists your repositories in « Ajouter un projet ».
 
 > [!WARNING]
 > **This project is under active development and is not finished.** It works end to end in a local lab, but it is
@@ -219,7 +219,7 @@ flowchart TB
 
 | Principle | How |
 |---|---|
-| No central credentials | The hub stores no Claude account, no GitHub token and no admin key. Each machine keeps its own `claude` login, done by you. |
+| No central credentials | The hub stores no Claude account and no admin key. Each machine keeps its own `claude` login, done by you, and its own Git access. An admin password or key given in the setup wizard stays in memory for the setup only. One optional exception: a read-only GitHub token to list your repositories, kept in the hub's data (mode 600), never sent back to the page or to the machines. |
 | One restricted key per machine | `restrict,command="~/hub/bin/entry.sh"`: no shell, no port forwarding, only whitelisted commands, checked twice (hub, then machine). |
 | Code goes through Git | Agents work in worktrees and commit. The hub pushes `hub/*` branches, and nothing is copied around by hand. |
 | Agents never write the Brains | Shared context changes only through the hub, after a human review. Skills found on the internet stay in quarantine. |

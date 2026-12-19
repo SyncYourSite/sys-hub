@@ -104,8 +104,9 @@ describe('compte GitHub des machines (connexion depuis le hub, jeton gardé sur 
       await page.screenshot({ path: join(SHOTS, 'github-connecte.png') });
       // un clic sur un dépôt remplit le champ du formulaire « Ajouter un projet »
       await page.click('#tabs button[data-tab=canvas]'); await page.click('#proj-add');
-      await page.waitForSelector('.gh-picks [data-repo="octo-stub/site-vitrine"]', { timeout: 10_000 });
-      await page.click('.gh-picks [data-repo="octo-stub/site-vitrine"]');
+      await page.waitForSelector('#repo-picks [data-repo="octo-stub/site-vitrine"]', { timeout: 10_000 });
+      assert.match(await page.locator('.rp-head').innerText(), /octo-stub · via dev/, 'sans compte du hub: les dépôts du compte de la machine');
+      await page.click('#repo-picks [data-repo="octo-stub/site-vitrine"]');
       assert.equal(await page.locator('#repo-slug').inputValue(), 'octo-stub/site-vitrine');
       assert.deepEqual(errors, [], errors.join('\n'));
     });

@@ -46,9 +46,11 @@ RUN export DEBIAN_FRONTEND=noninteractive \
  && rm -rf /var/lib/apt/lists/*
 # Runtime user: the image's "node" user, uid 1000 and gid 1000 (the build stops if that ever changes). 1000 is also the
 # first user on most Linux hosts, which lets a forwarded ssh-agent socket and bind mounts work without changes.
-# State lives in three volumes, never in the image: /data (SQLite, keys, known_hosts, uploads…), /brains, /home/node.
+# State lives in volumes, never in the image: /data (SQLite, keys, known_hosts, uploads…), /brains, /home/node, and
+# /obsidian-config (shared with the Obsidian service of compose.yaml).
 RUN test "$(id -u node):$(id -g node)" = "1000:1000" \
  && install -d -o node -g node -m 0700 /data /brains /home/node/.ssh \
+ && install -d -o node -g node -m 0755 /obsidian-config \
  && chmod 0700 /home/node \
  && printf '#!/bin/sh\nexec node --disable-warning=ExperimentalWarning /app/src/cli.ts "$@"\n' > /usr/local/bin/hubctl \
  && chmod 0755 /usr/local/bin/hubctl

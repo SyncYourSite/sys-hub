@@ -935,3 +935,54 @@ button.vsc.bwr { background: none; cursor: pointer; font: inherit; font-size: 11
 .cc-meta .bwr, .tcard .tc-open { display: inline-flex; align-items: center; gap: 4px; }
 .cc-meta .bwr { border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; font-size: 11.5px; }
 .cc-meta .bwr:hover { border-color: var(--volt); color: var(--volt); }
+
+/* Assistant d'installation: accès administrateur (mot de passe / clé gardés en mémoire par le hub) */
+.item.adm.attention { border: 1px solid var(--wait); border-radius: 10px; padding: 12px; margin-top: 10px; }
+.item.adm .seg { align-self: flex-start; }
+.item.adm textarea.mono { font-family: var(--mono); font-size: 12px; }
+.adm-kept { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12.5px; }
+.adm-kept .ghost { margin-left: auto; }
+
+/* Conteneurs d'une machine (page Machines → « Conteneurs ») */
+.ctr-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 6px; }
+.ctr-bar input[type=search] { flex: 1 1 180px; min-width: 140px; }
+.ctr-list { display: flex; flex-direction: column; gap: 8px; }
+.ctr { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: var(--panel); display: flex; flex-direction: column; gap: 6px; }
+.ctr.bad { border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); }
+.ctr-main { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ctr-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--lt-off); flex: none; }
+.ctr-dot.ok { background: var(--ok); } .ctr-dot.bad { background: var(--bad); } .ctr-dot.wait { background: var(--wait); }
+.ctr-id { display: flex; flex-direction: column; min-width: 0; flex: 1 1 200px; }
+.ctr-id b, .ctr-id .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ctr-id .mono { font-family: var(--mono); font-size: 11.5px; }
+.ctr-acts { display: flex; flex-wrap: wrap; gap: 6px; }
+.ctr-acts button { padding: 4px 10px; font-size: 12.5px; }
+.ctr-acts button.on { background: var(--hover); }
+.ctr-acts button.danger { color: var(--bad); }
+.ctr-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 0; font-size: 12px; padding-left: 19px; }
+.ctr-meta .chip.mono { font-family: var(--mono); }
+.ctr-pol-l { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.ctr-pol { font-size: 12px; padding: 2px 6px; }
+.ctr-logs { display: flex; flex-direction: column; gap: 6px; }
+.ctr-logs pre.code { max-height: 280px; overflow: auto; font-size: 11.5px; margin: 0; white-space: pre-wrap; word-break: break-all; }
+
+/* ---------- « Ajouter un projet »: tes dépôts GitHub, à choisir dans une liste ---------- */
+.rp-box { display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--line); border-radius: 10px; padding: 10px; margin: 4px 0 12px; background: var(--panel); }
+.rp-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.rp-head button { height: 28px; font-size: 12.5px; }
+.rp-list { display: flex; flex-direction: column; gap: 2px; max-height: 340px; overflow: auto; margin: 0 -4px; padding: 0 4px; }
+.rpi { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 6px 8px; border: 1px solid transparent; border-radius: 8px; background: none; text-align: left; color: inherit; cursor: pointer; }
+.rpi:hover { background: var(--hover); }
+.rpi.on { border-color: var(--ring, var(--line2)); background: var(--hover); }
+.rpi:focus-visible { outline: 2px solid var(--ring, var(--line2)); outline-offset: 1px; }
+.rp-main { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.rp-name { font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rp-desc { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rp-tags { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.rp-when { font-size: 12px; }
+.rp-empty, .rp-more { font-size: 12.5px; padding: 8px; }
+.rp-connect .row { gap: 8px; } .rp-connect input { flex: 1; min-width: 200px; }
+.ghh { display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; }
+.ghh-h { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ghh .row { gap: 8px; } .ghh input { flex: 1; min-width: 220px; }
+.ghh-warn { font-size: 12.5px; color: var(--warn, inherit); }

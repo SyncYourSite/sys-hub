@@ -1,9 +1,10 @@
-// Compte GitHub des machines (page Connexions): se connecter par code (comme pour Claude) ou par jeton collé, voir le
-// compte connecté, ses dépôts, se déconnecter. Le jeton reste sur la machine: le hub ne le garde pas.
+// Comptes GitHub (page Connexions). Le HUB: un jeton à lecture seule, gardé par le hub, pour lister tes dépôts dans
+// « Ajouter un projet ». Les MACHINES: connexion par code (comme pour Claude) ou jeton collé; ce jeton reste sur la
+// machine (le hub ne le garde pas) et sert aux agents pour cloner et pousser.
 import { S, $, h, fill, api, toast, confirmDialog } from './core.js';
 import { icon } from './flow.js';
 
-const G = () => (S.gh ||= { st: {}, at: 0, busy: {}, repos: {}, tokOpen: false, timer: null });
+const G = () => (S.gh ||= { st: {}, at: 0, busy: {}, repos: {}, tokOpen: false, timer: null, hub: null, hubBusy: false });
 
 /** L'encadré, placé en tête de la page Connexions (rempli ensuite, sans bloquer la page). */
 export function githubBox() { const el = h('section', { class: 'gh', id: 'gh-box' }); queueMicrotask(() => { draw(); load(); }); return el; }
@@ -11,6 +12,7 @@ export function githubBox() { const el = h('section', { class: 'gh', id: 'gh-box
 export async function load(force = false) {
   const g = G(); if (!force && Date.now() - g.at < 4000) { draw(); return; }
   g.at = Date.now();
+  try { g.hub = await api('/api/github-hub'); } catch (e) { g.hub = { connected: false, error: e.message }; }
   await Promise.all((S.state.nodes || []).map(async (n) => { try { g.st[n.id] = await api(`/api/github/${n.id}`); } catch (e) { g.st[n.id] = { node: n.id, installed: false, logged: false, error: e.message }; } }));
   draw();
   // une connexion par code est en cours: on suit jusqu'à ta confirmation sur github.com
@@ -49,6 +51,36 @@ function row(n) {
       repos.length > 30 ? h('span', { class: 'muted', text: `… et ${repos.length - 30} autres` }) : null) : null);
 }
 
+// Compte GitHub du HUB: un jeton à lecture seule, pour lister tes dépôts dans « Ajouter un projet » sans machine connectée.
+function hubBox() {
+  const g = G(); const st = g.hub; const b = g.hubBusy;
+  const run = async (fn) => { if (g.hubBusy) return; g.hubBusy = true; draw(); try { await fn(); } catch (e) { toast(`GitHub (hub) : ${e.message}`); } finally { g.hubBusy = false; await load(true); } };
+  if (st && st.connected) {
+    return h('div', { class: 'ghh', id: 'gh-hub' },
+      h('div', { class: 'ghh-h' }, h('span', { class: 'dot ok' }), h('b', { text: 'Hub' }), h('span', { class: 'muted', text: `connecté : ${st.login}${st.name ? ` (${st.name})` : ''}` }),
+        h('span', { class: 'chip', text: st.kind === 'fine-grained' ? 'jeton fine-grained' : st.kind === 'classic' ? 'jeton classique' : 'jeton' }),
+        st.expires ? h('span', { class: 'muted', text: `expire le ${st.expires.slice(0, 10)}` }) : null,
+        h('span', { class: 'grow' }),
+        h('button', { class: 'ghost', id: 'gh-hub-repos', text: 'Ses dépôts', disabled: b, onclick: () => run(async () => { g.repos.hub = await api('/api/github-hub/repos?refresh=1'); }) }),
+        h('button', { class: 'ghost', id: 'gh-hub-off', text: 'Déconnecter', disabled: b, onclick: async () => {
+          if (await confirmDialog({ title: 'Déconnecter GitHub du hub ?', text: 'Le jeton est effacé du hub. « Ajouter un projet » ne listera plus tes dépôts (sauf via une machine connectée). Pense à révoquer le jeton sur github.com.', ok: 'Déconnecter', danger: true })) run(() => api('/api/github-hub', 'DELETE'));
+        } })),
+      st.warning ? h('div', { class: 'ghh-warn', text: st.warning }) : null,
+      st.error ? h('div', { class: 'bad', text: st.error }) : null,
+      g.repos.hub ? h('div', { class: 'gh-repos' }, g.repos.hub.length ? g.repos.hub.slice(0, 30).map((r) => h('span', { class: 'chip', title: r.description || '', text: `${r.nameWithOwner}${r.isPrivate ? ' · privé' : ''}` })) : h('span', { class: 'muted', text: 'Aucun dépôt.' }),
+        g.repos.hub.length > 30 ? h('span', { class: 'muted', text: `… et ${g.repos.hub.length - 30} autres` }) : null) : null);
+  }
+  const tok = h('input', { type: 'password', id: 'gh-hub-token', placeholder: 'github_pat_…', autocomplete: 'off', spellcheck: 'false' });
+  return h('div', { class: 'ghh', id: 'gh-hub' },
+    h('div', { class: 'ghh-h' }, h('span', { class: 'dot' }), h('b', { text: 'Hub' }), h('span', { class: 'muted', text: 'pas connecté' })),
+    h('p', { class: 'hint', text: 'Pour choisir tes dépôts dans « Ajouter un projet ». Colle un jeton fine-grained à lecture seule (GitHub → Settings → Developer settings → Fine-grained tokens, permission Metadata en lecture). Le hub le garde dans ses données, ne le renvoie jamais à la page et ne le donne à aucune machine.' }),
+    st && st.error ? h('div', { class: 'bad', text: st.error }) : null,
+    h('div', { class: 'row' }, tok, h('button', { class: 'primary', id: 'gh-hub-connect', text: 'Connecter le hub', disabled: b, onclick: () => {
+      const v = tok.value.trim(); if (!v) { toast('Colle d\'abord le jeton.'); return; }
+      tok.value = ''; run(async () => { const r = await api('/api/github-hub', 'POST', { token: v }); toast(`Compte GitHub ${r.login} connecté au hub.`); });
+    } })));
+}
+
 function draw() {
   const el = $('#gh-box'); if (!el) return; const g = G();
   const nodes = S.state.nodes || [];
@@ -63,7 +95,8 @@ function draw() {
   fill(el,
     h('div', { class: 'gh-head' }, icon('repo'), h('h3', { text: 'Compte GitHub' }), h('span', { class: 'grow' }),
       h('button', { class: 'ghost', id: 'gh-token-toggle', text: g.tokOpen ? 'Masquer' : 'Coller un jeton plutôt', onclick: () => { g.tokOpen = !g.tokOpen; draw(); } })),
-    h('p', { class: 'hint', text: 'Connecte ton compte GitHub sur les machines : les agents clonent et poussent avec lui (git en https), tu choisis tes dépôts dans « Ajouter un projet », et le compte est autorisé pour le clonage. Le jeton reste sur la machine : le hub ne le garde pas et ne l\'écrit nulle part.' }),
+    h('p', { class: 'hint', text: 'Deux usages séparés. Le hub : un jeton à lecture seule pour lister tes dépôts dans « Ajouter un projet ». Les machines : les agents clonent et poussent avec le compte connecté sur chacune (git en https) ; ce jeton-là reste sur la machine, le hub ne le garde pas.' }),
+    hubBox(),
     h('div', { class: 'gh-rows' }, nodes.map(row)),
     g.tokOpen ? h('div', { class: 'gh-tok' },
       h('p', { class: 'hint', text: 'Conseillé : un jeton « fine-grained » limité aux dépôts du projet (droits Contents et Pull requests en lecture/écriture), créé dans GitHub → Settings → Developer settings. Il est transmis directement à la machine.' }),
@@ -73,6 +106,7 @@ function draw() {
 
 /** Pour « Ajouter un projet »: les dépôts du compte GitHub connecté (sur la première machine qui l'est). */
 export async function connectedRepos() {
+  try { const st = await api('/api/github-hub'); if (st.connected) return { node: 'hub', login: st.login, repos: await api('/api/github-hub/repos') }; } catch { /* les machines ensuite */ }
   for (const n of S.state.nodes || []) {
     try { const s = await api(`/api/github/${n.id}`); if (s.logged) return { node: n.id, login: s.login, repos: await api(`/api/github/${n.id}/repos`) }; } catch { /* machine suivante */ }
   }

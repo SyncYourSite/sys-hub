@@ -8,7 +8,7 @@ import { validateMcp, MCP_CATALOG } from './mcp.ts';
 import { validateProjectConf, writeProjectConf, PROJECT_RE, brainsAlias, aliasError } from './projectconf.ts';
 import { keyPrefix } from './tasks.ts';
 import { readdirSync } from 'node:fs';
-import { STEPS, dockerOnly } from './setup.ts';
+import { STEPS, dockerOnly, adminCredOf } from './setup.ts';
 import type { Hub } from './hub.ts';
 import { summary } from './hub.ts';
 import { listPipelines, readPipeline, writePipeline, searchBrains, indexBrains } from './brains.ts';
@@ -22,13 +22,14 @@ import { redact } from './redactor.ts';
 import { ProjectApps } from './apps.ts';
 import { projectDeleter, DeleteError } from './projectdel.ts';
 import { IMAGE_TYPES, UPLOAD_MAX, runAttachments } from './uploads.ts';
+import { OBS_PREFIX } from './obsidian.ts';
 
 const WEB = join(fileURLToPath(new URL('..', import.meta.url)), 'web');
 const STATIC: Record<string, string> = { '/': 'index.html', '/index.html': 'index.html', '/style.css': 'style.css', '/ui.css': 'ui.css', '/cockpit.css': 'cockpit.css' };
-for (const m of ['app', 'core', 'blocks', 'canvas', 'drawer', 'pages', 'console', 'notify', 'flow', 'story', 'infra', 'agents', 'projects', 'workflows', 'claude', 'vsweb', 'github', 'bot', 'brains', 'plane', 'docker', 'shell', 'team', 'cockpit', 'tasks', 'gitview', 'settings', 'preview', 'observer', 'apps']) STATIC[`/${m}.js`] = `${m}.js`;
+for (const m of ['app', 'core', 'blocks', 'canvas', 'drawer', 'pages', 'console', 'notify', 'flow', 'story', 'infra', 'agents', 'projects', 'workflows', 'claude', 'vsweb', 'github', 'bot', 'brains', 'plane', 'docker', 'shell', 'team', 'cockpit', 'tasks', 'gitview', 'settings', 'preview', 'observer', 'apps', 'containers']) STATIC[`/${m}.js`] = `${m}.js`;
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
 const SEC = {
-  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
   'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
 };
 
@@ -359,6 +360,16 @@ export function createServerFor(hub: Hub): Server {
       } catch (e) { if (e instanceof HttpError) throw e; throw bad((e as Error).message); }
     }
     // ---- compte GitHub des machines (jeton gardé sur la machine, jamais par le hub) ----
+    // ---- compte GitHub du HUB (lecture de tes dépôts pour « Ajouter un projet »); le jeton ne revient jamais à la page ----
+    if (a === 'github-hub') {
+      try {
+        if (m === 'GET' && !b) return send(res, 200, hub.ghHub.status());
+        if (m === 'POST' && !b) return send(res, 200, await hub.ghHub.connect(String(body.token ?? '')));
+        if (m === 'DELETE' && !b) { hub.ghHub.disconnect(); return send(res, 200, { ok: true }); }
+        if (m === 'GET' && b === 'repos' && !c) return send(res, 200, await hub.ghHub.repos(url.searchParams.get('refresh') === '1'));
+      } catch (e) { if (e instanceof HttpError) throw e; throw bad((e as Error).message); }
+      throw new HttpError(404, 'inconnu');
+    }
     if (a === 'github' && b) {
       if (!hub.nodes().some(n => n.id === b)) throw new HttpError(404, 'machine inconnue');
       try {
@@ -540,11 +551,16 @@ export function createServerFor(hub: Hub): Server {
         if (m === 'GET' && !c) return send(res, 200, hub.setup.snapshot(b));
         if (m === 'POST' && c === 'run') {
           const o = { confirmFingerprint: body.confirmFingerprint, installClaude: body.installClaude === true, installPackages: body.installPackages === true, brainsRepo: body.brainsRepo, owners: Array.isArray(body.owners) ? body.owners.map(String) : undefined, repos: Array.isArray(body.repos) ? body.repos.map(String) : undefined };
+          // accès admin donné dans la page (hub sans ssh-agent): vérifié, puis gardé en mémoire seulement
+          let cred: ReturnType<typeof adminCredOf> | null = null;
+          if (body.admin !== undefined && body.admin !== null) { try { cred = adminCredOf(body.admin); } catch (e) { throw bad((e as Error).message); } }
           try { hub.setup.check(b, o); } catch (e) { throw new HttpError(/déjà en cours/.test((e as Error).message) ? 409 : 400, (e as Error).message); }
+          if (cred) hub.setup.setAdmin(b, cred);
           const p = hub.setup.run(b, o);
           if (body.wait === true) return send(res, 200, await p);
           p.catch(() => {}); return send(res, 202, hub.setup.snapshot(b));      // la progression arrive par le flux d'événements
         }
+        if (c === 'admin' && m === 'DELETE') { hub.setup.setAdmin(b, null); return send(res, 200, hub.setup.snapshot(b)); }
         if (m === 'POST' && c === 'reset') {
           if (hub.setup.isRunning(b)) throw new HttpError(409, 'installation en cours');
           hub.setup.reset(b, String(body.from ?? '')); return send(res, 200, hub.setup.snapshot(b));
@@ -666,6 +682,17 @@ export function createServerFor(hub: Hub): Server {
         const r = await hub.transport.exec(n, 'logs 200');
         return send(res, 200, { lines: r.stdout.split('\n').filter(Boolean), code: r.code });
       }
+      // conteneurs de la machine (bouton « Conteneurs »): liste, journal, démarrer/arrêter/redémarrer/supprimer, redémarrage auto
+      if (b && c === 'containers') {
+        if (!hub.nodes().some(n => n.id === b)) throw new HttpError(404, 'nœud inconnu');
+        try {
+          if (m === 'GET' && !d) return send(res, 200, await hub.docker.machineContainers(b));
+          const e = seg[4];
+          if (m === 'GET' && d && e === 'logs') return send(res, 200, await hub.docker.containerLogs(b, decodeURIComponent(d), Number(url.searchParams.get('n') ?? 200)));
+          if (m === 'POST' && d && e && ['start', 'stop', 'restart', 'rm'].includes(e)) return send(res, 200, await hub.docker.containerAction(b, decodeURIComponent(d), e));
+          if (m === 'PUT' && d && e === 'policy') return send(res, 200, await hub.docker.containerPolicy(b, decodeURIComponent(d), String(body.policy ?? '')));
+        } catch (err) { if (err instanceof HttpError) throw err; throw bad((err as Error).message); }
+      }
       if (m === 'POST' && b && c) {
         if (!hub.nodes().some(n => n.id === b)) throw new HttpError(404, 'nœud inconnu');
         if (c === 'health') return send(res, 200, await runs.health(b, !!body.deep));
@@ -682,7 +709,7 @@ export function createServerFor(hub: Hub): Server {
     throw new HttpError(404, 'route inconnue');
   }
 
-  return createServer((req, res) => {
+  const server = createServer((req, res) => {
     // un en-tête Host ou une adresse illisible (« Host: a b ») faisait lever new URL hors de tout try: le hub tombait, sans jeton
     let url: URL;
     try { url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`); }
@@ -695,6 +722,8 @@ export function createServerFor(hub: Hub): Server {
       return;
     }
     if (url.pathname === '/favicon.ico') { res.writeHead(204, SEC); res.end(); return; }
+    // Obsidian (service « obsidian » de docker compose): servi par le hub sous /obsidian/, avec son propre jeton puis cookie
+    if ((url.pathname === OBS_PREFIX || url.pathname.startsWith(`${OBS_PREFIX}/`)) && hub.obsidian.handle(req, res, url)) return;
     // sonde de santé (HEALTHCHECK Docker, proxy): sans jeton, elle ne dit rien d'autre que « le hub et sa base répondent »
     if (url.pathname === '/healthz' && (req.method === 'GET' || req.method === 'HEAD')) {
       let ok = false; try { db.get('SELECT 1'); ok = true; } catch { /* base fermée ou illisible */ }
@@ -708,4 +737,11 @@ export function createServerFor(hub: Hub): Server {
     res.writeHead(200, { ...SEC, 'Content-Type': MIME[extname(f)] ?? 'application/octet-stream', 'Cache-Control': 'no-store' });
     res.end(readFileSync(p));
   });
+  // websockets: seulement l'écran d'Obsidian (service de docker compose); tout le reste est refusé
+  server.on('upgrade', (req, sock, head) => {
+    const path = String(req.url ?? '').split('?')[0]!;
+    if (path.startsWith(`${OBS_PREFIX}/`) && hub.obsidian.upgrade(req, sock, head)) return;
+    sock.end('HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n');
+  });
+  return server;
 }

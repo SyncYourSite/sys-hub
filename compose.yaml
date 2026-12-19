@@ -32,6 +32,10 @@ services:
       HUB_DATA: /data
       HUB_BRAINS: /brains
       # Required: without it, Compose stops before it starts anything.
+      # Obsidian on the Brains (Brains page): the "obsidian" service below, served by the hub under /obsidian/.
+      HUB_OBSIDIAN_URL: http://obsidian:3000
+      HUB_OBSIDIAN_CONFIG: /obsidian-config
+      HUB_OBSIDIAN_PASSWORD: "${OBSIDIAN_PASSWORD:-}"
       HUB_TOKEN: "${HUB_TOKEN:?set it in .env (cp .env.example .env && chmod 600 .env, then generate one with openssl rand -hex 32), see docs/deploy.md. The demo needs no token: docker compose -f compose.demo.yaml up}"
     ports:
       - "127.0.0.1:${HUB_PORT_PUBLISHED:-8790}:8790"
@@ -39,6 +43,10 @@ services:
       - hub-data:/data        # SQLite database, the hub's key for each machine, known_hosts, uploads, task files
       - hub-brains:/brains    # the Brains: a Git clone of your Brains repository
       - hub-home:/home/node   # ~/.ssh: the Brains deploy key and github.com's host key
+      - obsidian-config:/obsidian-config   # Obsidian's settings: the hub sets it to open the Brains vault directly
+    networks:
+      - default               # out to your machines (SSH) and to GitHub
+      - obsidian              # to the Obsidian service only
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777
@@ -55,9 +63,45 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
     # Health check: built into the image (GET /healthz every 15 s).
-    # Your ssh-agent for the setup wizard: see compose.override.example.yaml.
+    # Admin access for the setup wizard: a password or a private key given in the page (kept in memory only), or your
+    # ssh-agent (compose.override.example.yaml).
+
+  # Obsidian on the Brains, in your browser (Brains page). It is reachable only by the hub (internal network, no port
+  # published, no internet access): the hub serves it under /obsidian/ on its own address, after its token. To leave it
+  # out (it needs about 1 GB of RAM), set OBSIDIAN_REPLICAS=0 in .env.
+  obsidian:
+    image: lscr.io/linuxserver/obsidian:latest
+    depends_on:
+      hub:
+        condition: service_healthy   # the hub prepares its settings first (opens the Brains vault)
+    environment:
+      PUID: "1000"                   # same user as the hub: both edit the Brains
+      PGID: "1000"
+      TZ: "${TZ:-Etc/UTC}"
+      TITLE: Brains - Obsidian
+      CUSTOM_USER: hub
+      PASSWORD: "${OBSIDIAN_PASSWORD:-}"
+    volumes:
+      - obsidian-config:/config
+      - hub-brains:/brains
+    shm_size: "1gb"
+    networks:
+      - obsidian
+    deploy:
+      replicas: ${OBSIDIAN_REPLICAS:-1}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
+networks:
+  obsidian:
+    internal: true
 
 volumes:
   hub-data:
   hub-brains:
   hub-home:
+  obsidian-config:

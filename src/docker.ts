@@ -21,8 +21,11 @@ interface Opts { db: Db; transport: Transport; nodes: () => NodeConf[]; data: st
 export interface LiveEvent { action: string; name: string; owner: string | null; project: string | null; exit: string | null; time: number }
 export interface LiveStat { name: string; cpu: string; mem: string; memp: string; net: string; pids: string }
 interface Watch { proc: ChildProcess | null; seen: number; retry: NodeJS.Timeout | null; frame: LiveStat[]; sentAt: number }
-export interface Container { id: string; name: string; image: string; state: string; created: number; project: string | null; service: string | null; owner: string | null; keep: boolean; ports: string[] }
+export interface Container { id: string; name: string; image: string; state: string; created: number; project: string | null; service: string | null; owner: string | null; keep: boolean; ports: string[]
+  /** donnés par « docker-ps » (conteneurs d'une machine) */
+  preview?: boolean; restart?: string; health?: string | null; exit?: number | null; started?: number }
 const OWNER = /^[pr]_[a-z0-9]{6,40}$/;
+const CTR = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const lastLine = (s: string) => s.trim().split('\n').filter(Boolean).pop() ?? '';
 
 export class DockerHosts {
@@ -172,6 +175,37 @@ export class DockerHosts {
     const j = this.json(await this.exec(this.host(id), `docker-stop ${owner}`)); this.o.log(`VM Docker ${id} : conteneurs de ${owner} arrêtés depuis le hub`); this.o.onChange?.(); return j;
   }
   async reaperLog(id: string) { return (await this.exec(this.host(id), 'docker-log 300')).split('\n').filter(Boolean).slice(-300); }
+
+  // ----- conteneurs d'une machine, depuis l'interface (bouton « Conteneurs »): toute machine où docker répond -----
+  /** Tous les conteneurs de la machine, avec le workflow (ou la session) qui s'en sert encore. Docker absent: on le dit. */
+  async machineContainers(id: string): Promise<{ node: string; available: boolean; docker?: string; error?: string; containers: (Container & { usedBy: string | null })[] }> {
+    const n = this.node(id);
+    const r = await this.o.transport.exec(n, 'docker-ps').catch((e: Error) => ({ code: -1, stdout: '', stderr: e.message }));
+    if (r.code !== 0) return { node: id, available: false, error: lastLine(r.stderr) || 'docker ne répond pas sur cette machine', containers: [] };
+    const j = this.json(r.stdout) as { docker?: string; containers?: Container[] };
+    const active = new Set(this.activeOwners());
+    const cs = (j.containers ?? []).map(c => ({ ...c, usedBy: c.owner && active.has(c.owner) ? c.owner : null }));
+    cs.sort((a, b) => Number(b.state === 'running') - Number(a.state === 'running') || a.name.localeCompare(b.name));
+    return { node: id, available: true, docker: j.docker, containers: cs };
+  }
+  async containerAction(id: string, container: string, action: string) {
+    if (!/^(start|stop|restart|rm)$/.test(action)) throw new Error('action invalide (start, stop, restart, rm)');
+    if (!CTR.test(container)) throw new Error('conteneur invalide');
+    const j = this.json(await this.exec(this.node(id), `docker-ctl ${action} ${container}`));
+    const what = { start: 'démarré', stop: 'arrêté', restart: 'redémarré', rm: 'supprimé' }[action];
+    this.o.log(`${id} : conteneur ${container} ${what} depuis le hub`); this.o.onChange?.(); return j;
+  }
+  async containerPolicy(id: string, container: string, policy: string) {
+    if (!/^(no|always|unless-stopped|on-failure)$/.test(policy)) throw new Error('redémarrage invalide (no, always, unless-stopped, on-failure)');
+    if (!CTR.test(container)) throw new Error('conteneur invalide');
+    const j = this.json(await this.exec(this.node(id), `docker-policy ${container} ${policy}`));
+    this.o.log(`${id} : conteneur ${container}, redémarrage automatique « ${policy} » depuis le hub`); this.o.onChange?.(); return j;
+  }
+  async containerLogs(id: string, container: string, lines = 200) {
+    if (!CTR.test(container)) throw new Error('conteneur invalide');
+    const n = Math.max(10, Math.min(2000, Math.floor(Number(lines) || 200)));
+    return { lines: (await this.exec(this.node(id), `docker-clogs ${container} ${n}`)).split('\n').filter(Boolean).slice(-n) };
+  }
 
   /** Relecture: une requête HTTP (JSON, voir http-relay.sh) vers l'application d'un conteneur du hub, par son adresse sur le
    *  réseau Docker de la VM. Réponse brute (code, en-têtes et corps): le service d'aperçu la lit (parseRelay). */

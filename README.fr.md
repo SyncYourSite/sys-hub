@@ -21,7 +21,7 @@ sécurité → ta relecture → livraison), sur **tes propres machines**, en SSH
 travail dans leurs terminaux Claude Code : tu réponds à leurs questions, tu acceptes ou refuses ce qu'ils demandent, tu
 suis chaque tâche sur un tableau relié à sa branche Git, et tu relis le résultat avant toute livraison.
 
-Le hub lui-même ne garde jamais de compte Claude, de jeton GitHub ni ta clé SSH d'administration.
+Le hub lui-même ne garde jamais de compte Claude ni ta clé SSH d'administration. Le seul jeton GitHub qu'il peut garder est optionnel et à lecture seule : il sert à lister tes dépôts dans « Ajouter un projet ».
 
 > [!WARNING]
 > **Ce projet est en cours de développement et n'est pas terminé.** Il fonctionne de bout en bout dans un labo local,
@@ -223,7 +223,7 @@ flowchart TB
 
 | Principe | Comment |
 |---|---|
-| Aucun identifiant central | Le hub ne stocke ni compte Claude, ni jeton GitHub, ni clé d'administration. Chaque machine garde son propre login `claude`, fait par toi. |
+| Aucun identifiant central | Le hub ne stocke ni compte Claude ni clé d'administration. Chaque machine garde son propre login `claude`, fait par toi, et ses propres accès Git. Un mot de passe ou une clé d'admin donnés dans l'assistant restent en mémoire le temps de l'installation. Seule exception, optionnelle : un jeton GitHub à lecture seule pour lister tes dépôts, gardé dans les données du hub (fichier 600), jamais renvoyé à la page ni donné aux machines. |
 | Une clé restreinte par machine | `restrict,command="~/hub/bin/entry.sh"` : pas de shell, pas de redirection de port, seulement des commandes en liste blanche, vérifiées deux fois (hub puis machine). |
 | Le code passe par Git | Les agents travaillent dans des worktrees et commitent. Le hub pousse les branches `hub/*`, et rien n'est copié à la main. |
 | Les agents n'écrivent jamais dans le Brains | Le contexte partagé ne change que par le hub, après une relecture humaine. Les skills trouvés sur internet restent en quarantaine. |

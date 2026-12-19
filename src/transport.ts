@@ -32,6 +32,9 @@ const WHITELIST = [
   /^docker-(active|reap|stacks|status|allow|revoke|watch)$/, /^docker-stop [pr]_[a-z0-9]{6,40}$/, /^docker-log( [0-9]{1,4})?$/, /^docker-client-(key|config|status|remove)$/, /^docker-browser-start [pr]_[a-z0-9]{6,40} r_[a-z0-9]{6,40}$/, /^docker-browser-(pipe|stop) r_[a-z0-9]{6,40}$/, /^docker-browser-image$/,
   // relecture: relais HTTP vers l'application de la branche, dans un conteneur du hub sur la VM Docker
   /^docker-http [A-Za-z0-9][A-Za-z0-9_.-]{0,127} [1-9][0-9]{0,4}$/,
+  // conteneurs d'une machine depuis l'interface (bouton « Conteneurs »): liste, actions, redémarrage auto, journal
+  /^docker-ps$/, /^docker-ctl (start|stop|restart|rm) [A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/,
+  /^docker-policy [A-Za-z0-9][A-Za-z0-9_.-]{0,127} (no|always|unless-stopped|on-failure)$/, /^docker-clogs [A-Za-z0-9][A-Za-z0-9_.-]{0,127}( [0-9]{1,4})?$/,
 ];
 
 export function assertCommand(cmd: string): void {

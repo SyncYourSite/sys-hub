@@ -5,6 +5,7 @@ import { questionUI, approvalUI, gateUI, interruptUI, retryUI, loadFeed, renderF
 import { taskInfo } from './team.js';
 import { taskPanel } from './tasks.js';
 import { appPanel } from './apps.js';
+import { containersPanel } from './containers.js';
 import { current, drawEdges } from './canvas.js';
 import { renderConsole, agentList, composer } from './console.js';
 import { projects } from './flow.js';
@@ -68,6 +69,7 @@ export async function renderDrawer() {
     else if (d.type === 'proposal') await proposalPanel(el, d);
     else if (d.type === 'setup') await setupPanel(el, d);
     else if (d.type === 'audit') await auditPanel(el, d);
+    else if (d.type === 'containers') await containersPanel(el, d, head);
     else if (d.type === 'clone') clonePanel(el, d);
     else if (d.type === 'claude') loginPanel(el, d, head);
     else if (d.type === 'task') await taskPanel(el, d, head);
@@ -211,15 +213,61 @@ function launchPanel(el) {
     pp.el,
     h('button', { class: 'primary', id: 'launch-go', text: 'Lancer', onclick: async () => { const r = await act(() => api('/api/pipeline-runs', 'POST', { pipeline: S.pipelineId, task: task.value, repo: projs.length ? repo.value : undefined, plane: pp.ids() }), 'Workflow lancé.'); if (r) { delete S.drafts['launch-task']; S.runId = r.id; S.snap = null; closeDrawer(); S.hooks.refresh(); } } }));
 }
-// ajouter un projet GitHub: chaque machine le clone avec SES accès Git (le hub ne voit jamais de clé ni de jeton)
+// ajouter un projet GitHub: tes dépôts listés par le compte GitHub du hub (lecture seule) ou d'une machine; chaque
+// machine clone ensuite avec SES accès Git (le jeton du hub ne quitte jamais le hub)
 async function addRepoPanel(el) {
   const d = S.drawer; let owners = []; try { owners = (await api('/api/setup')).owners || []; } catch { /* sans assistant */ }
-  const slug = h('input', { id: 'repo-slug', placeholder: owners[0] ? `${owners[0]}/mon-projet` : 'proprietaire/projet', autocomplete: 'off', list: 'repo-list' });
-  // compte GitHub connecté sur une machine: ses dépôts proposés dans la liste
-  const gh = await connectedRepos().catch(() => null);
+  const slug = h('input', { id: 'repo-slug', placeholder: owners[0] ? `${owners[0]}/mon-projet` : 'proprietaire/projet', autocomplete: 'off', spellcheck: 'false' });
+  const have = new Set(projects().map((p) => p.name));
+  const pick = { q: '', src: null, err: '' };
+  // tes dépôts: le compte GitHub du hub d'abord, sinon celui d'une machine connectée
+  const load = async (refresh = false) => {
+    pick.err = '';
+    try {
+      const st = await api('/api/github-hub');
+      if (st.connected) { pick.src = { who: st.login, from: 'hub', repos: await api(`/api/github-hub/repos${refresh ? '?refresh=1' : ''}`) }; return; }
+    } catch (e) { pick.err = e.message; }
+    const gh = await connectedRepos().catch(() => null);
+    pick.src = gh ? { who: gh.login, from: gh.node, repos: gh.repos } : null;
+  };
+  await load();
   if (S.drawer !== d) return;                       // un autre panneau a été ouvert pendant le chargement
-  const dl = h('datalist', { id: 'repo-list' }, gh ? gh.repos.map((r) => h('option', { value: r.nameWithOwner, text: r.description || '' })) : null);
-  const picks = gh && gh.repos.length ? h('div', { class: 'gh-picks' }, h('span', { class: 'muted', text: `Tes dépôts (${gh.login}) :` }), gh.repos.slice(0, 12).map((r) => h('button', { class: 'chip', 'data-repo': r.nameWithOwner, text: r.nameWithOwner, onclick: () => { slug.value = r.nameWithOwner; } }))) : h('p', { class: 'hint', text: 'Astuce : connecte ton compte GitHub (page Connexions) pour choisir parmi tes dépôts.' });
+  const list = h('div', { class: 'rp-list', id: 'repo-picks', role: 'listbox', 'aria-label': 'Tes dépôts GitHub' });
+  const search = h('input', { id: 'repo-q', type: 'search', placeholder: 'Chercher un dépôt…', autocomplete: 'off', oninput: () => { pick.q = search.value.trim().toLowerCase(); drawList(); } });
+  const choose = (name) => { slug.value = name; drawList(); go.focus(); };
+  const drawList = () => {
+    const all = pick.src ? pick.src.repos : [];
+    const shown = all.filter((r) => !pick.q || r.nameWithOwner.toLowerCase().includes(pick.q) || (r.description || '').toLowerCase().includes(pick.q)).slice(0, 60);
+    fill(list, shown.length ? shown.map((r) => {
+      const name = r.nameWithOwner.split('/')[1]; const added = have.has(name); const sel = slug.value === r.nameWithOwner;
+      return h('button', { class: `rpi${sel ? ' on' : ''}`, type: 'button', role: 'option', 'aria-selected': String(sel), 'data-repo': r.nameWithOwner, onclick: () => choose(r.nameWithOwner) },
+        icon('repo', 'xs'),
+        h('span', { class: 'rp-main' }, h('span', { class: 'rp-name' }, h('span', { class: 'muted', text: `${r.nameWithOwner.split('/')[0]} / ` }), h('b', { text: name })),
+          r.description ? h('span', { class: 'rp-desc muted', text: r.description }) : null),
+        h('span', { class: 'rp-tags' }, added ? h('span', { class: 'chip ok', text: 'déjà ajouté' }) : null, r.isPrivate ? h('span', { class: 'chip', text: 'privé' }) : null,
+          r.archived ? h('span', { class: 'chip', text: 'archivé' }) : null, r.updatedAt ? h('span', { class: 'muted rp-when', text: ago(r.updatedAt) }) : null));
+    }) : h('div', { class: 'muted rp-empty', text: all.length ? 'Aucun dépôt ne correspond.' : 'Aucun dépôt sur ce compte.' }),
+    all.length > shown.length && !pick.q ? h('div', { class: 'muted rp-more', text: `${all.length - shown.length} autres : cherche-les par leur nom.` }) : null);
+  };
+  // pas de compte: on peut en connecter un ici, sans quitter le panneau
+  const tok = h('input', { id: 'repo-gh-token', type: 'password', placeholder: 'github_pat_…', autocomplete: 'off', spellcheck: 'false' });
+  const connect = h('button', { class: 'primary', id: 'repo-gh-connect', text: 'Connecter', onclick: async () => {
+    const v = tok.value.trim(); if (!v) { toast('Colle d\'abord le jeton.'); return; }
+    connect.disabled = true;
+    try { const r = await api('/api/github-hub', 'POST', { token: v }); tok.value = ''; toast(`Compte GitHub ${r.login} connecté au hub.`); await load(); if (S.drawer === d) draw(); }
+    catch (e) { toast(`GitHub : ${e.message}`); } finally { connect.disabled = false; }
+  } });
+  const picker = () => pick.src
+    ? h('section', { class: 'rp-box' },
+      h('div', { class: 'rp-head' }, h('b', { text: 'Tes dépôts' }), h('span', { class: 'muted', text: `${pick.src.who} · ${pick.src.from === 'hub' ? 'compte du hub' : `via ${pick.src.from}`} · ${pick.src.repos.length}` }),
+        h('span', { class: 'grow' }), h('button', { class: 'ghost', id: 'repo-refresh', text: 'Actualiser', onclick: async () => { await load(true); if (S.drawer === d) draw(); } })),
+      search, list)
+    : h('section', { class: 'rp-box rp-connect', id: 'repo-connect' },
+      h('b', { text: 'Choisis parmi tes dépôts GitHub' }),
+      h('p', { class: 'hint', text: 'Connecte un compte GitHub au hub avec un jeton à lecture seule : il sert seulement à lister tes dépôts ici. Les machines clonent toujours avec leurs propres accès.' }),
+      pick.err ? h('div', { class: 'bad', text: pick.err }) : null,
+      h('div', { class: 'row' }, tok, connect),
+      h('p', { class: 'hint', text: 'Jeton « fine-grained » : GitHub → Settings → Developer settings → Fine-grained tokens, accès aux dépôts voulus, permission Metadata en lecture seule. Tu peux aussi le gérer dans Connexions.' }));
   const out = h('div', { class: 'repo-res' });
   const go = h('button', { class: 'primary', id: 'repo-clone', text: 'Cloner sur toutes les machines', onclick: async () => {
     const v = slug.value.trim(); if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(v)) { toast('Format attendu : propriétaire/projet'); return; }
@@ -232,10 +280,15 @@ async function addRepoPanel(el) {
     }
     go.disabled = false; S.repo = v.split('/')[1]; setTimeout(() => S.hooks.refresh(), 800);
   } });
-  fill(el, head('Ajouter un projet GitHub'),
-    h('p', { class: 'hint', text: `Chaque machine clone le projet avec ses propres accès Git (compte GitHub connecté, ou clé de déploiement). Le hub ne voit jamais de clé ni de jeton.${owners.length ? ` Propriétaires autorisés : ${owners.join(', ')}.` : ''}` }),
-    picks, h('div', { class: 'field' }, h('label', { text: 'Projet (propriétaire/nom)' }), slug, dl), go, out);
-  slug.focus();
+  slug.addEventListener('input', () => drawList());
+  const draw = () => {
+    fill(el, head('Ajouter un projet GitHub'),
+      h('p', { class: 'hint', text: `Chaque machine clone le projet avec ses propres accès Git (compte GitHub connecté sur la machine, ou clé de déploiement).${owners.length ? ` Propriétaires autorisés : ${owners.join(', ')}.` : ''}` }),
+      picker(), h('div', { class: 'field' }, h('label', { for: 'repo-slug', text: 'Projet (propriétaire/nom)' }), slug), go, out);
+    drawList();
+  };
+  draw();
+  (pick.src ? search : tok).focus();
 }
 async function edgePanel(el, d) {
   const P = current(); const e = P && P.edges.find((x) => x.id === d.id); if (!e) { fill(el, head('Flèche')); return; }
@@ -427,6 +480,9 @@ async function proposalPanel(el, d) {
 
 // ---------- installation d'une machine ----------
 export async function loadSetup(id) { const s = await api(`/api/setup/${id}`); S.setup[id] = s; return s; }
+// Accès admin tapé dans l'assistant: seulement dans la mémoire de cette page (pas S.drafts), effacé dès qu'il est envoyé.
+const ADMIN_SECRETS = new Map();
+const adminForm = (node) => { if (!ADMIN_SECRETS.has(node)) ADMIN_SECRETS.set(node, { method: '', user: '', password: '', key: '', passphrase: '', sudo: '' }); return ADMIN_SECRETS.get(node); };
 async function setupPanel(el, d) {
   if (!S.setupInfo) S.setupInfo = await api('/api/setup');
   const info = S.setupInfo;
@@ -440,13 +496,51 @@ async function setupPanel(el, d) {
   const list = (t) => t.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
   const options = (extra = {}) => { const o = { wait: false, ...extra }; if (brainsRepo.value.trim()) o.brainsRepo = brainsRepo.value.trim(); const ow = list(owners.value); if (ow.length) o.owners = ow; const rp = list(repos.value); if (rp.length) o.repos = rp;
     o.installPackages = S.drafts[draftKey('pkgs')] === '1'; o.installClaude = S.drafts[draftKey('claude')] === '1'; return o; };
+  // ---- accès administrateur: ssh-agent du hub, ou mot de passe / clé privée donnés ici (gardés en mémoire par le hub) ----
+  const nodeConf = (S.state.nodes || []).find((n) => n.id === d.node) || {};
+  const reach = snap.steps.find((s) => s.id === 'reach'); const needsAdmin = !!(reach && reach.state === 'failed' && reach.data && reach.data.needs === 'admin');
+  const af = adminForm(d.node); if (!af.method) af.method = snap.admin ? snap.admin.method : needsAdmin ? 'password' : 'agent';
+  const secret = (k, attrs) => { const i = h(attrs.rows ? 'textarea' : 'input', { id: `su-adm-${k}`, autocomplete: 'off', spellcheck: 'false', ...attrs }); i.value = af[k] || ''; i.addEventListener('input', () => { af[k] = i.value; }); return i; };
+  const adminBody = () => {
+    if (af.method === 'agent') return null;
+    const user = (af.user || '').trim(); const sudo = af.sudo || '';
+    if (af.method === 'password') return af.password ? { method: 'password', ...(user ? { user } : {}), password: af.password, ...(sudo ? { sudo } : {}) } : null;
+    return af.key.trim() ? { method: 'key', ...(user ? { user } : {}), key: af.key, ...(af.passphrase ? { passphrase: af.passphrase } : {}), ...(sudo ? { sudo } : {}) } : null;
+  };
   const run = async (extra) => {
     const o = options(extra);
+    const adm = adminBody();
+    if (af.method !== 'agent' && !adm && !snap.admin) { toast(af.method === 'password' ? 'Mot de passe administrateur manquant.' : 'Clé privée manquante.'); $('#su-adm-' + (af.method === 'password' ? 'password' : 'key'))?.focus(); return; }
+    if (adm) o.admin = adm;
     if (o.installPackages || o.installClaude) {
       const ok = await confirmDialog({ title: 'Installer des logiciels sur la machine ?', text: `${o.installPackages ? 'git, jq et curl seront installés avec sudo (apt-get). ' : ''}${o.installClaude ? 'Claude Code sera téléchargé depuis claude.ai/install.sh et installé pour l\'utilisateur de la machine. ' : ''}Le hub ne fait que lancer ces commandes; tu peux les lire dans le journal.`, ok: 'Installer' });
       if (!ok) return;
     }
-    const r = await act(() => api(`/api/setup/${d.node}/run`, 'POST', o), null); if (r) { S.setup[d.node] = r; renderDrawer(); }
+    const r = await act(() => api(`/api/setup/${d.node}/run`, 'POST', o), null);
+    if (r) { if (adm) Object.assign(af, { password: '', key: '', passphrase: '', sudo: '' }); S.setup[d.node] = r; renderDrawer(); }
+  };
+  const adminBox = () => {
+    if (snap.done) return null;
+    const pick = (m, label) => h('button', { type: 'button', role: 'radio', 'aria-checked': String(af.method === m), class: af.method === m ? 'on' : '', 'data-adm': m, text: label, onclick: () => { af.method = m; renderDrawer(); } });
+    const kept = snap.admin ? h('div', { class: 'adm-kept', id: 'su-adm-kept' },
+      h('span', { class: 'chip ok', text: snap.admin.method === 'password' ? 'Mot de passe en mémoire' : 'Clé en mémoire' }),
+      h('span', { class: 'muted', text: ` ${snap.admin.user || nodeConf.admin_user || 'admin'}@${nodeConf.host || '?'}${snap.admin.sudo ? ', avec mot de passe sudo' : ''} · oublié dans ${Math.max(1, Math.round((snap.admin.until - Date.now()) / 60000))} min ou à la fin de l'installation` }),
+      h('button', { class: 'ghost', id: 'su-adm-forget', text: 'Oublier', onclick: () => act(() => api(`/api/setup/${d.node}/admin`, 'DELETE'), 'Accès administrateur oublié.').then((r) => { if (r) { S.setup[d.node] = r; renderDrawer(); } }) })) : null;
+    const userField = h('div', { class: 'field' }, h('label', { for: 'su-adm-user', text: 'Compte administrateur' }), secret('user', { placeholder: nodeConf.admin_user || 'root' }));
+    const fields = af.method === 'password' ? [userField,
+      h('div', { class: 'field' }, h('label', { for: 'su-adm-password', text: 'Mot de passe SSH' }), secret('password', { type: 'password', placeholder: snap.admin ? 'déjà en mémoire (laisse vide pour le garder)' : '' })),
+      h('div', { class: 'field' }, h('label', { for: 'su-adm-sudo', text: 'Mot de passe sudo (si différent)' }), secret('sudo', { type: 'password', placeholder: 'le même par défaut' }))]
+      : af.method === 'key' ? [userField,
+        h('div', { class: 'field' }, h('label', { for: 'su-adm-key', text: 'Clé privée (tout le fichier, ex. ~/.ssh/id_ed25519)' }), secret('key', { rows: 4, class: 'mono', placeholder: snap.admin ? 'déjà en mémoire (laisse vide pour la garder)' : '-----BEGIN OPENSSH PRIVATE KEY-----' })),
+        h('div', { class: 'field' }, h('label', { for: 'su-adm-passphrase', text: 'Phrase de passe de la clé (si elle en a une)' }), secret('passphrase', { type: 'password' })),
+        h('div', { class: 'field' }, h('label', { for: 'su-adm-sudo', text: 'Mot de passe sudo (si sudo en demande un)' }), secret('sudo', { type: 'password' }))]
+      : [h('div', { class: 'hint', text: `Le hub se connecte avec les clés de son ssh-agent. Vérifie depuis la machine du hub : ssh ${nodeConf.admin_user || 'admin'}@${nodeConf.host || '…'} true` })];
+    return h('div', { class: `item adm${needsAdmin ? ' attention' : ''}`, id: 'su-admin' },
+      h('b', { text: 'Accès administrateur' }),
+      h('div', { class: 'hint', text: 'Pour installer, le hub a besoin d\'un compte administrateur une seule fois. Un mot de passe ou une clé donnés ici restent dans la mémoire du hub : jamais enregistrés ni écrits dans les journaux, oubliés à la fin de l\'installation, après 30 min sans servir, ou au redémarrage.' }),
+      kept,
+      h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Méthode d\'accès administrateur' }, pick('agent', 'ssh-agent du hub'), pick('password', 'Mot de passe'), pick('key', 'Clé privée')),
+      fields);
   };
   const stepEl = (s) => {
     const dt = s.data || {}; const extra = [];
@@ -468,8 +562,11 @@ async function setupPanel(el, d) {
   const hasManual = snap.steps.some((s) => ['manual', 'failed'].includes(s.state));
   fill(el, head(`Installation de ${d.node}`, true),
     snap.done ? h('div', { class: 'banner ok', id: 'setup-done', text: 'Machine installée et activée. Les connexions MCP du hub y sont déjà appliquées.' }) : null,
-    h('div', { class: 'note' }, h('b', { text: 'Le hub n\'enregistre aucun compte. ' }), 'Ton administrateur passe par ton ssh-agent, claude se connecte avec ton compte sur la machine, les Brains arrivent par les accès Git de la machine. Le hub ne garde qu\'une clé SSH restreinte à ses commandes fixes.'),
+    h('div', { class: 'note' }, h('b', { text: 'Le hub n\'enregistre aucun compte. ' }), 'L\'administrateur passe par le ssh-agent du hub ou par un accès donné ici (en mémoire seulement), claude se connecte avec ton compte sur la machine, les Brains arrivent par les accès Git de la machine. Le hub ne garde qu\'une clé SSH restreinte à ses commandes fixes.'),
+    // tant que l'accès admin n'a pas réussi, c'est la prochaine chose à faire: en haut, avant la liste des étapes
+    reach && reach.state === 'ok' ? null : adminBox(),
     h('div', { class: 'steps', id: 'setup-steps' }, snap.steps.map(stepEl)),
+    reach && reach.state === 'ok' ? adminBox() : null,
     snap.done ? null : h('div', { class: 'item' }, h('b', { text: 'Options' }),
       h('div', { class: 'field' }, h('label', { text: 'URL Git des Brains (cloné par la machine elle-même)' }), brainsRepo),
       h('div', { class: 'field' }, h('label', { text: 'Propriétaires GitHub autorisés à cloner' }), owners),
@@ -483,7 +580,7 @@ function newNodeForm(el, info) {
   const local = info.localMode ? h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'nn-local', checked: true }), h('span', { text: 'Machine locale (démo / tests): aucun SSH, un dossier sur cette machine.' })) : null;
   const val = (k) => $(`#nn-${k}`).value.trim();
   fill(el, head('Ajouter une machine'),
-    h('div', { class: 'note', text: 'Il te faut un compte administrateur sur la machine, joignable en SSH depuis le hub (clé dans ton ssh-agent). Le hub y crée un utilisateur sans droits, installe ses scripts et une clé restreinte, puis te guide pour le reste.' }),
+    h('div', { class: 'note', text: 'Il te faut un compte administrateur sur la machine, joignable en SSH depuis le hub (clé dans le ssh-agent du hub, ou mot de passe / clé privée donnés à l\'étape suivante, gardés en mémoire seulement). Le hub y crée un utilisateur sans droits, installe ses scripts et une clé restreinte, puis te guide pour le reste.' }),
     f('id', 'Nom (ex: mac-build, pc-qa)', 'mac-build'), local,
     f('host', 'Adresse (nom ou IP)', 'mac-build.local'), f('admin_user', 'Ton compte administrateur sur la machine', 'alice'), f('user', 'Utilisateur sans droits à créer', 'agent', 'agent'),
     f('ssh_port', 'Port SSH', '22', '22'), f('caps', 'Capacités (séparées par des virgules)', 'build, qa'), f('max_parallel', 'Runs en parallèle', '2', '2'),

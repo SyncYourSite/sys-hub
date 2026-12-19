@@ -3,6 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import type { Db } from './db.ts';
 import type { NodeConf } from './types.ts';
@@ -17,7 +18,9 @@ import { redact } from './redactor.ts';
 //
 // Sécurité (non négociable):
 //  • La clé d'ADMIN n'est jamais stockée par le hub: l'accès admin passe par le ssh-agent / la config SSH du processus
-//    qui fait tourner le hub (typiquement ton Mac). Sans accès admin, le hub ne peut pas installer: il te montre quoi faire.
+//    qui fait tourner le hub (typiquement ton Mac). Sans agent (hub dans un conteneur sur un serveur), un mot de passe ou
+//    une clé privée donnés dans la page, gardés EN MÉMOIRE seulement le temps de l'installation (jamais en base, sur le
+//    disque ou dans les journaux; une clé passe par un fichier temporaire 0600 effacé dès que ssh a fini).
 //  • Le seul secret du hub: une clé SSH dédiée par machine (data/keys/<id>), restreinte côté machine (commande forcée).
 //  • Le login `claude` et l'accès Git de chaque machine restent ceux de la machine: le hub ne les voit pas.
 //  • L'empreinte SSH d'une machine inconnue doit être confirmée par un humain avant tout (pas de confiance au premier contact).
@@ -55,15 +58,67 @@ export const STEPS: { id: string; title: string }[] = [
 
 // ───────── accès administrateur ─────────
 export interface Admin {
-  run(node: NodeConf, script: string, o?: { stdin?: Buffer | string; timeoutMs?: number; agent: string }): Promise<ExecResult>;
+  run(node: NodeConf, script: string, o?: { stdin?: Buffer | string; timeoutMs?: number; agent: string; cred?: AdminCred }): Promise<ExecResult>;
 }
 export const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+
+/** Accès administrateur donné dans la page (quand le hub n'a pas ton ssh-agent): mot de passe, ou clé privée (et sa phrase
+ *  de passe). sudo: le mot de passe sudo s'il en faut un (par défaut, celui de connexion). Gardé en mémoire seulement. */
+export interface AdminCred { method: 'password' | 'key'; user?: string; password?: string; key?: string; passphrase?: string; sudo?: string }
+const ADMIN_USER = /^[a-z_][a-z0-9_-]{0,31}$/;
+const oneLine = (v: unknown, what: string, max = 1024) => {
+  if (v === undefined || v === null || v === '') return undefined;
+  if (typeof v !== 'string' || v.length > max || /[\r\n\0]/.test(v)) throw new Error(`${what} invalide`);
+  return v;
+};
+/** Vérifie et normalise un accès admin reçu de la page (rien n'est gardé si c'est invalide). */
+export function adminCredOf(x: unknown): AdminCred {
+  const o = (x && typeof x === 'object' ? x : {}) as Record<string, unknown>;
+  const method = o.method === 'password' || o.method === 'key' ? o.method : null;
+  if (!method) throw new Error('accès administrateur : méthode « password » ou « key » attendue');
+  const user = oneLine(o.user, 'compte administrateur', 32);
+  if (user !== undefined && !ADMIN_USER.test(user)) throw new Error('compte administrateur invalide');
+  const c: AdminCred = { method, ...(user ? { user } : {}) };
+  const sudo = oneLine(o.sudo, 'mot de passe sudo'); if (sudo) c.sudo = sudo;
+  if (method === 'password') {
+    const pw = oneLine(o.password, 'mot de passe'); if (!pw) throw new Error('mot de passe manquant');
+    c.password = pw;
+  } else {
+    const k = typeof o.key === 'string' ? o.key.replace(/\r\n?/g, '\n').trim() : '';
+    if (!k || k.length > 16384 || !/^-----BEGIN (OPENSSH |RSA |EC |DSA )?PRIVATE KEY-----\n[\s\S]+\n-----END (OPENSSH |RSA |EC |DSA )?PRIVATE KEY-----$/.test(k))
+      throw new Error('clé privée invalide (colle tout le fichier, de « -----BEGIN … PRIVATE KEY----- » à « -----END … ----- »)');
+    c.key = k + '\n';
+    const pp = oneLine(o.passphrase, 'phrase de passe'); if (pp) c.passphrase = pp;
+  }
+  return c;
+}
+/** Mot de passe donné à sudo sur la machine: celui pour sudo s'il est donné, sinon celui de connexion. */
+const sudoPassword = (c?: AdminCred) => c?.sudo ?? (c?.method === 'password' ? c.password : undefined);
+/** Programme que ssh appelle pour le mot de passe (ou la phrase de passe de la clé), lu dans SON environnement. */
+export const ASKPASS = fileURLToPath(new URL('./askpass.sh', import.meta.url));
 
 const PREFACE = (agent: string, agentHome: string) => `set -euo pipefail
 export AGENT=${shq(agent)}
 AH=${shq(agentHome)}
 [ -n "$AH" ] || AH="$(eval echo "~$AGENT")"
 as_agent() { if [ "$(id -un)" = "$AGENT" ]; then bash -c "$1"; else sudo -n -u "$AGENT" bash -c "$1"; fi; }
+# root sans sudo (Debian minimale, conteneur LXC): les commandes « sudo » tournent directement, « -u » par runuser
+if [ "$(id -u)" = 0 ] && ! command -v sudo >/dev/null 2>&1; then
+  sudo() {
+    local u=''; while [ $# -gt 0 ]; do case "$1" in -u) u="$2"; shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac; done
+    if [ -n "$u" ] && [ "$u" != root ]; then runuser -u "$u" -- env HOME="$(getent passwd "$u" | cut -d: -f6)" USER="$u" LOGNAME="$u" "$@"; else "$@"; fi
+  }
+fi
+`;
+/** Mot de passe sudo donné dans la page: lu sur la 1re ligne de stdin (jamais dans la ligne de commande), puis donné à sudo
+ *  par un petit programme SUDO_ASKPASS qui le lit dans l'environnement (le fichier ne contient pas le mot de passe). */
+export const SUDO_PW = `IFS= read -r SYSHUB_PW || true; export SYSHUB_PW
+if [ "$(id -u)" != 0 ] && command -v sudo >/dev/null 2>&1; then
+  __apd=$(mktemp -d "\${HOME:-/tmp}/.syshub-ap.XXXXXX" 2>/dev/null || mktemp -d)
+  printf '#!/bin/sh\nprintf "%%s\\n" "$SYSHUB_PW"\n' >"$__apd/ap"; chmod 700 "$__apd" "$__apd/ap"
+  trap 'rm -rf "$__apd"' EXIT
+  sudo() { if [ "\${1:-}" = -n ]; then shift; fi; SUDO_ASKPASS="$__apd/ap" command sudo -A "$@"; }
+fi
 `;
 
 function collectChild(child: ReturnType<typeof spawn>, stdin: Buffer | string | undefined, timeoutMs: number): Promise<ExecResult> {
@@ -81,16 +136,32 @@ function collectChild(child: ReturnType<typeof spawn>, stdin: Buffer | string | 
 /** SSH avec TON identité (ssh-agent / ~/.ssh), jamais une clé stockée par le hub. */
 export class SshAdmin implements Admin {
   private knownHosts?: string; constructor(knownHosts?: string) { this.knownHosts = knownHosts; }
-  args(node: NodeConf, script: string, agent: string, agentHome = ''): string[] {
+  /** cred: accès donné dans la page (mot de passe, ou clé dans keyFile); sans lui, ton ssh-agent / ~/.ssh. */
+  args(node: NodeConf, script: string, agent: string, agentHome = '', cred?: AdminCred, keyFile?: string): string[] {
     if (!node.host) throw new Error(`machine ${node.id}: host requis`);
-    const admin = node.admin_user ?? node.user ?? '';
-    if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(admin)) throw new Error(`machine ${node.id}: admin_user requis pour l'installation`);
-    return ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes', ...knownHostsOption(this.knownHosts),
-      '-p', String(node.ssh_port ?? 22), `${admin}@${node.host}`, '--', `bash -c ${shq(PREFACE(agent, agentHome) + script)}`];
+    const admin = cred?.user || (node.admin_user ?? node.user ?? '');
+    if (!ADMIN_USER.test(admin)) throw new Error(`machine ${node.id}: admin_user requis pour l'installation`);
+    const auth = !cred ? ['-o', 'BatchMode=yes']
+      : cred.method === 'password'
+        ? ['-o', 'BatchMode=no', '-o', 'IdentityAgent=none', '-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=keyboard-interactive,password', '-o', 'NumberOfPasswordPrompts=1']
+        : ['-o', `BatchMode=${cred.passphrase ? 'no' : 'yes'}`, '-o', 'IdentityAgent=none', '-o', 'IdentitiesOnly=yes', '-o', 'PreferredAuthentications=publickey', '-i', keyFile ?? ''];
+    if (cred?.method === 'key' && !keyFile) throw new Error('clé privée: fichier temporaire manquant');
+    return [...auth, '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes', ...knownHostsOption(this.knownHosts),
+      '-p', String(node.ssh_port ?? 22), `${admin}@${node.host}`, '--', `bash -c ${shq(PREFACE(agent, agentHome) + (sudoPassword(cred) !== undefined ? SUDO_PW : '') + script)}`];
   }
-  async run(node: NodeConf, script: string, o: { stdin?: Buffer | string; timeoutMs?: number; agent: string }) {
-    const child = spawn('ssh', this.args(node, script, o.agent), { stdio: ['pipe', 'pipe', 'pipe'] });
-    return collectChild(child, o.stdin, o.timeoutMs ?? 120_000);
+  async run(node: NodeConf, script: string, o: { stdin?: Buffer | string; timeoutMs?: number; agent: string; cred?: AdminCred }) {
+    const cred = o.cred; let dir: string | null = null; let keyFile: string | undefined;
+    try {
+      // la clé: un fichier 0600 dans un dossier 0700 à soi, effacé dès que ssh a fini (même en cas d'erreur)
+      if (cred?.method === 'key') { dir = mkdtempSync(join(tmpdir(), 'syshub-admin-')); chmodSync(dir, 0o700); keyFile = join(dir, 'key'); writeFileSync(keyFile, cred.key ?? '', { mode: 0o600 }); }
+      const secret = cred?.method === 'password' ? cred.password : cred?.passphrase;
+      // le secret ne vit que dans l'environnement de CE processus ssh; sans terminal (detached), ssh passe par SSH_ASKPASS
+      const env = secret ? { ...process.env, SSH_ASKPASS: ASKPASS, SSH_ASKPASS_REQUIRE: 'force', SYSHUB_ASKPASS: secret } : process.env;
+      const pw = sudoPassword(cred);
+      const stdin = pw !== undefined ? Buffer.concat([Buffer.from(`${pw}\n`), Buffer.from(o.stdin ?? '')]) : o.stdin;
+      const child = spawn('ssh', this.args(node, script, o.agent, '', cred, keyFile), { stdio: ['pipe', 'pipe', 'pipe'], env });
+      return await collectChild(child, stdin, o.timeoutMs ?? 120_000);
+    } finally { if (dir) rmSync(dir, { recursive: true, force: true }); }
   }
 }
 /** Mode local (démo, tests): mêmes scripts, exécutés ici avec HOME = dossier de la machine simulée. */
@@ -197,6 +268,10 @@ echo client=installé`;
 type Cloned = Awaited<ReturnType<SetupDeps['clone']>>;
 export class SetupEngine extends EventEmitter {
   private d: SetupDeps; private running = new Set<string>();
+  /** Accès admin donné dans la page, par machine: en mémoire seulement, oublié après ADMIN_TTL_MS sans s'en servir, à la
+   *  fin de l'installation, par « Oublier » ou au redémarrage du hub. */
+  private creds = new Map<string, { cred: AdminCred; until: number }>();
+  static ADMIN_TTL_MS = 30 * 60_000;
   /** Un projet supprimé dans le hub, ajouté de nouveau par l'étape « Dépôts du projet » (src/projectdel.ts s'y branche): une
    *  suppression de sa copie déjà en route est attendue avant de cloner, puis le projet n'est plus caché. Sans lui: le clonage. */
   readd: (name: string, clone: () => Promise<Cloned>) => Promise<Cloned> = (_name, clone) => clone();
@@ -205,6 +280,21 @@ export class SetupEngine extends EventEmitter {
   private get knownHosts() { return join(this.d.data, 'known_hosts'); }
   private keyPath(id: string) { return join(this.d.data, 'keys', id); }
   isRunning(id: string) { return this.running.has(id); }
+  /** Garde (cred) ou oublie (null) l'accès admin d'une machine donné dans la page. */
+  setAdmin(id: string, cred: AdminCred | null) {
+    if (cred) this.creds.set(id, { cred, until: Date.now() + SetupEngine.ADMIN_TTL_MS }); else this.creds.delete(id);
+    this.emit('change', id);
+  }
+  private adminOf(id: string): AdminCred | undefined {
+    const c = this.creds.get(id); if (!c) return undefined;
+    if (c.until < Date.now()) { this.creds.delete(id); return undefined; }
+    c.until = Date.now() + SetupEngine.ADMIN_TTL_MS; return c.cred;
+  }
+  /** Ce que la page peut savoir de l'accès gardé (jamais le secret). */
+  adminInfo(id: string): { method: AdminCred['method']; user: string | null; sudo: boolean; until: number } | null {
+    const c = this.creds.get(id); if (!c || c.until < Date.now()) return null;
+    return { method: c.cred.method, user: c.cred.user ?? null, sudo: !!c.cred.sudo, until: c.until };
+  }
 
   // ----- VS Code (Remote-SSH) -----
   // Une clé à part, pour toi: shell normal sur le compte des agents (pour relire le code, lancer hub-console, reprendre
@@ -297,7 +387,7 @@ export class SetupEngine extends EventEmitter {
   private facts(id: string): Record<string, any> { try { return JSON.parse(this.row(id, '_facts')?.data ?? '{}'); } catch { return {}; } }
   private setFacts(id: string, f: Record<string, unknown>) { this.d.db.run(`INSERT INTO setup_steps(node_id,step_id,state,detail,output,data,updated_at) VALUES(?,'_facts','ok','','',?,?) ON CONFLICT(node_id,step_id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at`, id, JSON.stringify({ ...this.facts(id), ...f }), Date.now()); }
 
-  snapshot(id: string): { node: string; running: boolean; done: boolean; steps: SetupStepView[]; facts: Record<string, unknown> } | null {
+  snapshot(id: string): { node: string; running: boolean; done: boolean; steps: SetupStepView[]; facts: Record<string, unknown>; admin: ReturnType<SetupEngine['adminInfo']> } | null {
     if (!this.d.nodes().some(n => n.id === id)) return null;
     const steps = STEPS.map(s => {
       const r = this.row(id, s.id);
@@ -305,7 +395,7 @@ export class SetupEngine extends EventEmitter {
       return { id: s.id, title: s.title, state: (r?.state ?? 'pending') as StepState, detail: r?.detail ?? '', output: r?.output ?? '', data, updated_at: r?.updated_at ?? null };
     });
     const f = this.facts(id); delete f.fingerprints;
-    return { node: id, running: this.running.has(id), done: steps.every(s => s.state === 'ok' || s.state === 'skipped'), steps, facts: f };
+    return { node: id, running: this.running.has(id), done: steps.every(s => s.state === 'ok' || s.state === 'skipped'), steps, facts: f, admin: this.adminInfo(id) };
   }
 
   // ----- exécution -----
@@ -335,7 +425,12 @@ export class SetupEngine extends EventEmitter {
         this.d.log(id, r.state === 'ok' || r.state === 'skipped' ? 'info' : r.state === 'manual' ? 'warn' : 'error', `installation ${id}: ${s.title} → ${r.state}${r.detail ? ` (${r.detail.split('\n')[0]!.slice(0, 160)})` : ''}`);
         if (r.state === 'manual' || r.state === 'failed') break;
       }
-    } finally { this.running.delete(id); this.emit('change', id); }
+    } finally {
+      this.running.delete(id);
+      // installation finie: l'accès admin donné dans la page ne sert plus, il est oublié tout de suite
+      if (this.snapshot(id)?.done) this.creds.delete(id);
+      this.emit('change', id);
+    }
     return this.snapshot(id)!;
   }
 
@@ -347,7 +442,8 @@ export class SetupEngine extends EventEmitter {
 
   private agentOf(n: NodeConf) { return n.local ? userInfo().username : (n.user ?? 'agent'); }
   private adminRun(n: NodeConf, script: string, o: { stdin?: Buffer | string; timeoutMs?: number } = {}) {
-    return this.d.admin.run(n, script, { ...o, agent: this.agentOf(n) });
+    const cred = this.adminOf(n.id);
+    return this.d.admin.run(n, script, { ...o, agent: this.agentOf(n), ...(cred ? { cred } : {}) });
   }
   /** VM Docker: docker + compose utilisables par l'utilisateur sans droits (groupe docker), jq, et le minuteur du nettoyeur. */
   private async dockerTools(node: NodeConf, o: SetupOptions): Promise<StepResult> {
@@ -403,9 +499,19 @@ sudo -n apt-get update -qq && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get
       }
       case 'reach': {
         const r = await this.adminRun(node, `echo who=$(id -un); echo os=$(uname -s); if sudo -n true 2>/dev/null; then echo sudo=yes; else echo sudo=no; fi; if id "$AGENT" >/dev/null 2>&1; then echo agent=exists; else echo agent=missing; fi`);
-        if (r.code !== 0) return { state: 'failed', detail: `Pas d'accès administrateur à ${adminHint} depuis le hub (clé dans ton ssh-agent ?). ${r.stderr.trim().split('\n').pop() ?? ''}`.trim(), output: r.stderr, data: { instructions: `Le hub utilise TON ssh-agent, il ne stocke pas ta clé admin. Vérifie: ssh ${adminHint} true\nSi le hub tourne sur une machine sans accès admin, applique ces étapes à la main (voir le plan) ou lance le hub depuis ton Mac.` } };
+        const cred = this.adminInfo(id); const who = `${cred?.user ?? node.admin_user ?? 'admin'}@${node.host ?? '?'}`;
+        if (r.code !== 0) {
+          const last = r.stderr.trim().split('\n').pop() ?? '';
+          const how = cred ? (cred.method === 'password' ? 'avec le mot de passe donné' : 'avec la clé donnée') : 'avec ton ssh-agent';
+          return { state: 'failed', detail: `Pas d'accès administrateur à ${who} depuis le hub (${how}). ${last}`.trim(), output: r.stderr,
+            data: { needs: 'admin', instructions: `Donne un accès administrateur dans « Accès administrateur » (mot de passe ou clé privée : gardé en mémoire le temps de l'installation, jamais enregistré). Ou lance le hub là où ton ssh-agent a accès, et vérifie : ssh ${who} true` } };
+        }
         const f = this.kv(r.stdout); this.setFacts(id, { os: f.os, admin_sudo: f.sudo === 'yes', agent_exists: f.agent === 'exists' });
-        return { state: 'ok', detail: `${f.who}@${node.host ?? 'local'} · ${f.os} · sudo ${f.sudo === 'yes' ? 'sans mot de passe' : 'indisponible'} · utilisateur ${agent} ${f.agent === 'exists' ? 'présent' : 'à créer'}`, data: f };
+        // un mot de passe sudo a été donné mais sudo refuse: il est faux (sans, la suite explique quoi faire à la main)
+        if (f.sudo !== 'yes' && f.who !== 'root' && (cred?.sudo || cred?.method === 'password'))
+          return { state: 'failed', detail: `${f.who}@${node.host ?? '?'} se connecte, mais sudo refuse le mot de passe donné.`, data: { ...f, needs: 'admin', instructions: `Vérifie le mot de passe sudo de ${f.who} dans « Accès administrateur » (ou connecte-toi en root).` } };
+        const sudoHow = f.who === 'root' ? 'root' : f.sudo !== 'yes' ? 'indisponible (mot de passe sudo à donner dans « Accès administrateur »)' : cred?.sudo || cred?.method === 'password' ? 'avec ton mot de passe (en mémoire)' : 'sans mot de passe';
+        return { state: 'ok', detail: `${f.who}@${node.host ?? 'local'} · ${f.os} · sudo ${sudoHow} · utilisateur ${agent} ${f.agent === 'exists' ? 'présent' : 'à créer'}`, data: f };
       }
       case 'user': {
         const owners = (o.owners ?? this.d.owners ?? []).filter(x => RE.owner.test(x));

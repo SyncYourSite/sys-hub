@@ -111,11 +111,16 @@ Le hub a besoin de son propre clone des Brains, et il doit pouvoir y pousser. Qu
 
    L'assistant d'installation fait cloner ce dépôt par chaque machine, avec **sa propre** clé de déploiement en lecture seule. Le hub ne distribue jamais de clé.
 
-### 4.2 Ajouter tes machines avec l'assistant et ton ssh-agent
+### 4.2 Ajouter tes machines avec l'assistant
 
 Dans la page, ouvre **Administration → Serveurs**, puis clique sur « Ajouter une machine ».
 
-L'assistant se connecte à la nouvelle machine **avec ton identité**, par ton ssh-agent. Ensuite :
+L'assistant se connecte à la nouvelle machine **avec un compte administrateur**. Deux façons de le lui donner :
+
+- **Dans la page (le plus simple, surtout sur un serveur)** : dans la section « Accès administrateur » de l'assistant, choisis « Mot de passe » ou « Clé privée », puis le compte (par exemple `root`). Ajoute le mot de passe sudo s'il est différent. Le hub le garde **en mémoire seulement** : jamais en base, sur le disque ni dans les journaux. Il l'oublie à la fin de l'installation, après 30 minutes sans servir, au redémarrage du hub, ou quand tu cliques « Oublier ». Une clé privée ne passe que par un fichier temporaire (droits 600), effacé dès que `ssh` a fini.
+- **Ton ssh-agent**, partagé avec le conteneur (voir plus bas).
+
+Ensuite :
 
 1. Il affiche l'empreinte de la machine, et tu la compares.
 2. Il crée un utilisateur sans droits pour les agents.
@@ -124,7 +129,7 @@ L'assistant se connecte à la nouvelle machine **avec ton identité**, par ton s
 
 Le hub ne garde jamais ta clé d'admin.
 
-Le conteneur doit voir ton ssh-agent pendant que tu ajoutes des machines :
+Pour passer par ton ssh-agent plutôt que par la page, le conteneur doit le voir pendant que tu ajoutes des machines :
 
 1. Lance `cp compose.override.example.yaml compose.override.yaml`.
 2. Dans `compose.override.yaml`, décommente le bloc `hub:` de la partie 2. Garde la ligne qui correspond à ton système.
@@ -209,6 +214,20 @@ Dans ce `hub.yml`, ne mets ni `data`, ni `brains`, ni `host`, ni `port`, ni `ssh
 
 `docker compose down -v` **supprime les volumes** : ta base, ton clone des Brains et les clés du hub. Ne l'utilise que pour tout effacer.
 
+**Les conteneurs de tes machines** se gèrent depuis la page : **Serveurs → Conteneurs** sur la carte d'une machine. Tu y vois tous ses conteneurs Docker (état, ports, projet compose, redémarrage automatique). Tu peux les démarrer, les arrêter, les redémarrer, les supprimer, changer leur redémarrage automatique et lire leur journal. Ceux d'un workflow en cours sont signalés, et la suppression demande une confirmation. Il faut que Docker tourne sur la machine et que son utilisateur sans droits (celui des agents) puisse s'en servir (groupe `docker`).
+
+### Tes dépôts GitHub dans « Ajouter un projet »
+
+Dans **Connexions → Compte GitHub → Hub**, colle un jeton GitHub *fine-grained* à lecture seule (GitHub → Settings → Developer settings → Fine-grained tokens : les dépôts voulus, permission « Metadata » en lecture). Tu peux aussi le coller directement dans « Ajouter un projet ». Le hub s'en sert seulement pour lister tes dépôts : il le garde dans `/data/github/hub.json` (droits 600), ne le renvoie jamais à la page, ne l'écrit pas dans les journaux et ne le donne à aucune machine. Les machines clonent et poussent toujours avec leurs propres accès. « Déconnecter » l'efface du hub ; révoque-le aussi sur github.com.
+
+### Obsidian (page Brains)
+
+Le service `obsidian` de `compose.yaml` ouvre les Brains dans Obsidian, dans ton navigateur. Il est joignable **par le hub seul** : réseau interne, aucun port publié, pas d'accès à Internet. Le hub le sert sous `/obsidian/`, sur sa propre adresse, après son jeton : il passe donc par le même HTTPS ou tunnel que le hub, sans rien configurer de plus. Le premier démarrage télécharge l'image (environ 2,4 Go sur le disque).
+
+- Il demande environ 1 Go de mémoire. Pour t'en passer : `OBSIDIAN_REPLICAS=0` dans `.env`, puis `docker compose up -d`.
+- `OBSIDIAN_PASSWORD` (optionnel) ajoute un mot de passe entre le hub et Obsidian.
+- Obsidian est servi sur la même adresse que le hub : n'y installe que des extensions de confiance.
+
 ## 6. Mettre à jour
 
 ```sh
@@ -287,7 +306,7 @@ Il te faut trois choses :
 
 - un nom de domaine qui pointe vers le serveur, par exemple `hub.example.com` ;
 - les ports 80 et 443 ouverts sur Internet ;
-- le même `compose.override.yaml` qu'en [4.2](#42-ajouter-tes-machines-avec-lassistant-et-ton-ssh-agent).
+- le même `compose.override.yaml` qu'en [4.2](#42-ajouter-tes-machines-avec-lassistant).
 
 Ensuite :
 
@@ -310,7 +329,8 @@ Caddy garde l'adresse de la page, donc la protection du hub contre les requêtes
   - `/tmp` est un petit système de fichiers temporaire, d'où rien ne peut être exécuté.
 - **L'image ne contient aucun secret.** Le contexte de build est une liste blanche (`.dockerignore`) : `.env`, `hub.yml` et les données locales n'y entrent jamais. Les secrets ne vivent que dans les volumes : protège donc les volumes et tes sauvegardes.
 - **Ton ssh-agent :** tant qu'il est partagé avec le conteneur, le hub peut utiliser tes clés. Ne le partage que pendant l'ajout de machines.
-- **Ne monte jamais le socket Docker** dans le hub : ce serait un accès root à l'hôte. C'est pour ça que l'intégration Obsidian n'est pas disponible dans le conteneur.
+- **Un mot de passe ou une clé d'admin donnés dans la page** ne sont gardés qu'en mémoire, le temps de l'installation (30 minutes au plus sans servir). Ils ne passent jamais dans la ligne de commande, la base ou les journaux.
+- **Ne monte jamais le socket Docker** dans le hub : ce serait un accès root à l'hôte. Obsidian tourne pour ça dans son propre service, que le hub ne pilote pas.
 - **La démo** n'a pas de jeton : garde son port sur `127.0.0.1`.
 
 ## 10. Ce qui ne marche pas encore en conteneur
@@ -319,8 +339,9 @@ Certaines fonctions ouvrent un lien vers `127.0.0.1`, sur un port à elles :
 
 - l'application d'une branche, avec « Ouvrir l'application » pendant une relecture ;
 - VS Code dans le navigateur ;
-- le navigateur de test en direct ;
-- Obsidian, qui demande aussi la commande Docker.
+- le navigateur de test en direct.
+
+Obsidian, lui, marche en conteneur : c'est le service `obsidian` (voir [5](#5-au-quotidien)).
 
 Dans un conteneur, `127.0.0.1` est le conteneur lui-même : ces liens ne s'ouvrent donc pas depuis ton navigateur. Tout le reste marche, y compris les workflows, les agents, les relectures et l'assistant d'installation. Si tu as besoin de ces fonctions maintenant, lance le hub directement avec Node, comme l'explique le [README](../README.fr.md#utiliser-pour-de-vrai).
 
@@ -339,6 +360,6 @@ L'image n'a pas de navigateur (`playwright-core` est une dépendance de dévelop
 | `Permission denied` dans `/data`, `/brains` ou `/home/node`, ou git dit `dubious ownership` | Les fichiers des volumes doivent appartenir à l'uid 1000. Si tu as monté un dossier de l'hôte à la place d'un volume, lance `sudo chown -R 1000:1000 <dossier>`. Pour un volume, lance `docker compose run --rm --no-deps --user 0 --cap-add CHOWN --cap-add DAC_READ_SEARCH --entrypoint chown hub -R 1000:1000 /data /brains /home/node`. |
 | `Host key verification failed`, ou l'empreinte d'une machine a changé | Demande à qui gère la machine si elle a été réinstallée. Si oui, retire l'ancienne clé avec `docker compose exec hub ssh-keygen -R web-1.example.com -f /data/known_hosts` (`-R '[web-1.example.com]:2222'` pour un autre port). Confirme ensuite la nouvelle empreinte dans l'assistant. |
 | `ssh-add -l` dans le conteneur : « Could not open a connection » | L'agent n'est pas partagé. Vérifie `compose.override.yaml` et lance `docker compose up -d` depuis un shell où `SSH_AUTH_SOCK` est défini. |
-| `ssh-add -l` dans le conteneur : « Permission denied » | Linux : donne à l'uid 1000 l'accès au socket, avec `setfacl` comme en [4.2](#42-ajouter-tes-machines-avec-lassistant-et-ton-ssh-agent). |
+| `ssh-add -l` dans le conteneur : « Permission denied » | Linux : donne à l'uid 1000 l'accès au socket, avec `setfacl` comme en [4.2](#42-ajouter-tes-machines-avec-lassistant). |
 | Le `git push` des Brains échoue | La clé de déploiement du hub doit avoir l'accès en **écriture** sur le dépôt Brains (voir [4.1](#41-ton-dépôt-brains)). |
 | « Ouvrir l'application », VS Code ou le navigateur en direct ne s'ouvrent pas | Pas encore disponible en conteneur : vois la [section 10](#10-ce-qui-ne-marche-pas-encore-en-conteneur). |

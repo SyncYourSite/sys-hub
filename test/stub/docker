@@ -24,7 +24,7 @@ const lock = () => {
     Atomics.wait(pause, 0, 0, 15);
   }
 };
-if (['compose', 'rm', 'network', 'volume', 'image', 'build', 'create', 'run', 'start'].includes(process.argv[2])) process.on('exit', lock());
+if (['compose', 'rm', 'network', 'volume', 'image', 'build', 'create', 'run', 'start', 'stop', 'restart', 'update'].includes(process.argv[2])) process.on('exit', lock());
 const st = load();
 st.images ||= [];
 // écriture atomique: d'autres faux docker (et les processus des conteneurs) lisent l'état en même temps
@@ -56,6 +56,8 @@ async function previewCtr({ name, image, labels, env, cmd, dir: cwd, net, expose
     ...(port ? { _port: port, _cmd: cmd, _dir: cwd ?? join(ctrDir(id), 'app') } : {}) };
 }
 const parseEnv = (list) => Object.fromEntries((list || []).map((x) => [x.split('=')[0], x.split('=').slice(1).join('=')]));
+// démon arrêté (fichier docker.down dans l'état): tout échoue comme le vrai client
+if (existsSync(join(dir, 'docker.down'))) { process.stderr.write('Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n'); process.exit(1); }
 if (a[0] === '--version') { out('Docker version 27.0.0-stub, build stub'); process.exit(0); }
 switch (a[0]) {
   case 'version': out('27.0.0-stub'); break;
@@ -201,6 +203,19 @@ switch (a[0]) {
     const was = c.State.Status; c.State = { Status: 'running' }; save();
     if (isPreview(c) && c._port && was !== 'running') { keep(c); save(); }
     out(a[1]); break;
+  }
+  // conteneurs d'une machine depuis l'interface (« Conteneurs »): arrêter, redémarrer, redémarrage automatique
+  case 'stop': case 'restart': {
+    const c = find(a[a.length - 1]); if (!c) { process.stderr.write(`Error: No such container: ${a[a.length - 1]}\n`); process.exit(1); }
+    kill(c); c.State = { Status: a[0] === 'stop' ? 'exited' : 'running', ExitCode: a[0] === 'stop' ? 0 : undefined };
+    if (a[0] === 'restart' && isPreview(c) && c._port) keep(c);
+    save(); out(a[a.length - 1]); break;
+  }
+  case 'update': {
+    const r = a.find((x) => x.startsWith('--restart='))?.slice(10); const c = find(a[a.length - 1]);
+    if (!c) { process.stderr.write(`Error: No such container: ${a[a.length - 1]}\n`); process.exit(1); }
+    if (!r) { process.stderr.write('update non simulé\n'); process.exit(1); }
+    c.HostConfig = { ...(c.HostConfig || {}), RestartPolicy: { Name: r } }; save(); out(a[a.length - 1]); break;
   }
   case 'cp': {
     // docker cp - <conteneur>:<dossier>: archive tar sur stdin, extraite dans le disque du conteneur

@@ -13,6 +13,10 @@
 #   browser-start <owner> <clé>    navigateur de test d'un agent (conteneur « syshub-browser-<clé> »), idempotent
 #   browser-pipe <clé>             relie une connexion du hub à la page de visionnage du conteneur (stdin/stdout)
 #   browser-stop <clé>             supprime ce navigateur
+#   ps                             tous les conteneurs de la machine (JSON): état, ports, redémarrage auto, propriétaire
+#   ctl start|stop|restart|rm <c>  agit sur un conteneur de la machine (bouton « Conteneurs » de l'interface)
+#   policy <c> no|always|unless-stopped|on-failure   redémarrage automatique d'un conteneur (docker update --restart)
+#   clogs <c> [n]                  fin du journal d'un conteneur (docker logs, 200 ko au plus)
 #   http <conteneur> <port>        relais HTTP de la relecture (requête JSON sur stdin) vers l'application, dans un conteneur du hub, par son
 #                                  adresse sur le réseau Docker: rien n'est publié sur la VM
 # Propriétaire d'un conteneur: l'étiquette syshub.owner, sinon le projet compose « hub-<propriétaire>[-…] » (le hub règle
@@ -56,6 +60,8 @@ containers() {
       project: ($l["com.docker.compose.project"] // null), service: ($l["com.docker.compose.service"] // null),
       owner: ($l["syshub.owner"] // ([($l["com.docker.compose.project"] // "") | capture("^hub-(?<o>[pr]_[a-z0-9]+)") | .o] | first)),
       keep: ($l["syshub.keep"] == "true"), browser: ($l["syshub.browser"] // null), app: ($l["syshub.app"] // null),
+      preview: ($l["syshub.preview"] != null), restart: (.HostConfig.RestartPolicy.Name // "no"), health: (.State.Health.Status // null),
+      exit: (.State.ExitCode // null), started: ((.State.StartedAt // "") | sub("\\.[0-9]+"; "") | (try fromdateiso8601 catch 0)),
       ports: [ (.NetworkSettings.Ports // {}) | to_entries[] | select(.value != null) | .key as $k | .value[] | select(.HostIp != "::") | "\(.HostPort):\($k)" ] } ]'
 }
 
@@ -228,6 +234,34 @@ case "$cmd" in
     log "accès docker $([[ $cmd == allow ]] && echo donné || echo retiré): ${key##* }"
     jq -nc --arg c "$cmd" '{ok:true, action:$c}' ;;
   log) tail -n "$( [[ "$arg" =~ ^[0-9]{1,4}$ ]] && echo "$arg" || echo 200)" "$LOG" 2>/dev/null || true ;;
+  ps)
+    v=$(docker version --format '{{.Server.Version}}' 2>/dev/null) || die "docker ne répond pas (démon arrêté, ou l'utilisateur $(id -un) n'est pas dans le groupe docker)"
+    all=$(containers) || exit 1
+    jq -nc --arg v "$v" --argjson c "$all" --argjson now "$now" '{docker:$v, now:$now, containers:$c}' ;;
+  ctl|policy|clogs)
+    # un conteneur de la machine, par son nom ou son identifiant (jamais une option ni un motif)
+    if [[ "$cmd" == ctl ]]; then c="$arg2"; else c="$arg"; fi
+    [[ "$c" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || die "conteneur invalide"
+    name=$(docker inspect --format '{{.Name}}' "$c" 2>/dev/null) || die "conteneur introuvable : $c"; name="${name#/}"
+    case "$cmd" in
+      ctl)
+        case "$arg" in
+          start|stop|restart) docker "$arg" "$c" >/dev/null 2>"$D/ctl.err" || die "docker $arg : $(tail -n 1 "$D/ctl.err")" ;;
+          rm) docker rm -f "$c" >/dev/null 2>"$D/ctl.err" || die "docker rm : $(tail -n 1 "$D/ctl.err")" ;;
+          *) die "action invalide" ;;
+        esac
+        log "conteneur $name : $arg depuis le hub"
+        st=$(docker inspect --format '{{.State.Status}}' "$c" 2>/dev/null || echo removed)
+        jq -nc --arg n "$name" --arg a "$arg" --arg s "$st" '{ok:true, name:$n, action:$a, state:$s}' ;;
+      policy)
+        [[ "$arg2" =~ ^(no|always|unless-stopped|on-failure)$ ]] || die "redémarrage invalide (no, always, unless-stopped, on-failure)"
+        docker update --restart="$arg2" "$c" >/dev/null 2>"$D/ctl.err" || die "docker update : $(tail -n 1 "$D/ctl.err")"
+        log "conteneur $name : redémarrage automatique $arg2 depuis le hub"
+        jq -nc --arg n "$name" --arg p "$arg2" '{ok:true, name:$n, restart:$p}' ;;
+      clogs)
+        n=200; [[ "$arg2" =~ ^[0-9]{1,4}$ ]] && n="$arg2"
+        docker logs --tail "$n" --timestamps "$c" 2>&1 | tail -c 200000 ;;
+    esac ;;
   watch)
     trap 'pkill -P $$ 2>/dev/null; exit 0' TERM HUP INT           # le hub arrête le flux: rien ne reste derrière
     # changements de conteneurs (pas les « exec »: Playwright MCP passe par docker exec à chaque commande de l'agent)

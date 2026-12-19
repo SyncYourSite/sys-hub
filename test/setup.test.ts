@@ -215,7 +215,7 @@ describe('Installation automatique des machines', () => {
       const f = sshHub({ admin: new FakeAdmin().on(/sudo -n true/, () => ko('alice@h.example.test: Permission denied (publickey).', 255)), hostKeys: scanOf(KEY('SHA256:' + 'A'.repeat(43))) });
       try {
         f.hub.setup.addNode(NEW); const s = await f.hub.setup.run('mini', confirmed());
-        const r = s.steps.find(x => x.id === 'reach')!; assert.equal(r.state, 'failed'); assert.match(r.detail, /ssh-agent/); assert.match(String((r.data as any).instructions), /il ne stocke pas ta clé admin/);
+        const r = s.steps.find(x => x.id === 'reach')!; assert.equal(r.state, 'failed'); assert.match(r.detail, /ssh-agent/); assert.match(String((r.data as any).instructions), /Accès administrateur/); assert.equal((r.data as any).needs, 'admin');
         assert.ok(s.steps.slice(2).every(x => x.state === 'pending'));
       } finally { await f.close(); }
     });

@@ -111,11 +111,16 @@ The hub needs its own clone of the Brains, and it must be able to push to it. Wh
 
    The setup wizard has each machine clone this repository with **its own** read-only deploy key. The hub never hands out a key.
 
-### 4.2 Add your machines: the setup wizard and your ssh-agent
+### 4.2 Add your machines: the setup wizard
 
 In the web page, open **Administration → Serveurs**, then click « Ajouter une machine » (add a machine).
 
-The wizard logs in to the new machine **with your identity**, through your ssh-agent. Then it does the following:
+The wizard logs in to the new machine **with an administrator account**. There are two ways to give it one:
+
+- **In the page (simplest, especially on a server):** in the wizard's « Accès administrateur » section, choose « Mot de passe » (password) or « Clé privée » (private key), then the account (for example `root`). Add the sudo password if it is different. The hub keeps it **in memory only**: never in the database, on disk or in the logs. It forgets it when the setup ends, after 30 minutes unused, when the hub restarts, or when you click « Oublier ». A private key only goes through a temporary file (mode 600), deleted as soon as `ssh` ends.
+- **Your ssh-agent**, shared with the container (see below).
+
+Then it does the following:
 
 1. It shows the machine's fingerprint, and you compare it.
 2. It creates a user without rights for the agents.
@@ -124,7 +129,7 @@ The wizard logs in to the new machine **with your identity**, through your ssh-a
 
 The hub never stores your admin key.
 
-The container must see your ssh-agent while you add machines:
+To use your ssh-agent instead of the page, the container must see it while you add machines:
 
 1. Run `cp compose.override.example.yaml compose.override.yaml`.
 2. In `compose.override.yaml`, uncomment the `hub:` block of part 2. Keep the line that fits your system.
@@ -209,6 +214,20 @@ In that `hub.yml`, do not set `data`, `brains`, `host`, `port` or `ssh.control_d
 
 `docker compose down -v` **deletes the volumes**: your database, your Brains clone and the hub's keys. Use it only to erase everything.
 
+**Your machines' containers** are managed from the page: **Serveurs → Conteneurs** on a machine's card. It lists all the machine's Docker containers (state, ports, compose project, restart policy). You can start, stop, restart and remove them, change their restart policy and read their log. The containers of a running workflow are flagged, and removing asks for confirmation. Docker must run on the machine, and its unprivileged user (the agents' user) must be able to use it (`docker` group).
+
+### Your GitHub repositories in « Ajouter un projet »
+
+In **Connexions → Compte GitHub → Hub**, paste a read-only *fine-grained* GitHub token (GitHub → Settings → Developer settings → Fine-grained tokens: the repositories you want, "Metadata" read permission). You can also paste it right in « Ajouter un projet ». The hub only uses it to list your repositories: it keeps it in `/data/github/hub.json` (mode 600), never sends it back to the page, never writes it to the logs and never gives it to a machine. Machines always clone and push with their own access. « Déconnecter » erases it from the hub; revoke it on github.com too.
+
+### Obsidian (Brains page)
+
+The `obsidian` service of `compose.yaml` opens the Brains in Obsidian, in your browser. **Only the hub** can reach it: internal network, no published port, no internet access. The hub serves it under `/obsidian/` on its own address, after its token, so it goes through the same HTTPS or tunnel as the hub with nothing more to set up. The first start downloads the image (about 2.4 GB on disk).
+
+- It needs about 1 GB of RAM. To leave it out: `OBSIDIAN_REPLICAS=0` in `.env`, then `docker compose up -d`.
+- `OBSIDIAN_PASSWORD` (optional) adds a password between the hub and Obsidian.
+- Obsidian is served on the hub's own address: install only plugins you trust.
+
 ## 6. Update
 
 ```sh
@@ -287,7 +306,7 @@ You need three things:
 
 - a domain name that points to the server, for example `hub.example.com`;
 - ports 80 and 443 open to the Internet;
-- the same `compose.override.yaml` as in [4.2](#42-add-your-machines-the-setup-wizard-and-your-ssh-agent).
+- the same `compose.override.yaml` as in [4.2](#42-add-your-machines-the-setup-wizard).
 
 Then:
 
@@ -310,7 +329,8 @@ Caddy keeps the address of the page, so the hub's protection against requests fr
   - `/tmp` is a small temporary filesystem from which nothing can be executed.
 - **The image holds no secret.** The build context is an allowlist (`.dockerignore`): `.env`, `hub.yml` and local data never enter it. Secrets live in the volumes only, so protect the volumes and your backups.
 - **Your ssh-agent:** while it is shared with the container, the hub can use your keys. Share it only while you add machines.
-- **Never mount the Docker socket** into the hub: it would give root access to the host. This is why the Obsidian integration is not available in the container.
+- **An admin password or key given in the page** is kept in memory only, for the setup (at most 30 minutes unused). It never goes on a command line, in the database or in the logs.
+- **Never mount the Docker socket** into the hub: it would give root access to the host. This is why Obsidian runs as its own service, which the hub does not control.
 - **The demo** has no token: keep its port on `127.0.0.1`.
 
 ## 10. What does not work in a container yet
@@ -319,8 +339,9 @@ Some features open a link to `127.0.0.1` on a port of their own:
 
 - the app of a branch, with « Ouvrir l'application » during a review;
 - VS Code in the browser;
-- the live test browser;
-- Obsidian, which also needs the Docker command.
+- the live test browser.
+
+Obsidian does work in a container: it is the `obsidian` service (see [5](#5-day-to-day)).
 
 Inside a container, `127.0.0.1` is the container itself, so these links do not open from your browser. Everything else works, including workflows, agents, reviews and the setup wizard. If you need these features now, run the hub with Node directly, as described in the [README](../README.md#using-it-for-real).
 
@@ -339,6 +360,6 @@ The image has no browser (`playwright-core` is a development dependency). Only t
 | `Permission denied` in `/data`, `/brains` or `/home/node`, or git says `dubious ownership` | Files in the volumes must belong to uid 1000. If you mounted a host folder instead of a volume, run `sudo chown -R 1000:1000 <folder>`. For a volume, run `docker compose run --rm --no-deps --user 0 --cap-add CHOWN --cap-add DAC_READ_SEARCH --entrypoint chown hub -R 1000:1000 /data /brains /home/node`. |
 | `Host key verification failed`, or a machine's fingerprint changed | Ask whoever runs the machine whether it was reinstalled. If so, remove the old key with `docker compose exec hub ssh-keygen -R web-1.example.com -f /data/known_hosts` (`-R '[web-1.example.com]:2222'` for another port). Then confirm the new fingerprint in the wizard. |
 | `ssh-add -l` in the container: "Could not open a connection" | The agent is not shared. Check `compose.override.yaml` and run `docker compose up -d` from a shell where `SSH_AUTH_SOCK` is set. |
-| `ssh-add -l` in the container: "Permission denied" | Linux: give uid 1000 access to the socket, with `setfacl` as shown in [4.2](#42-add-your-machines-the-setup-wizard-and-your-ssh-agent). |
+| `ssh-add -l` in the container: "Permission denied" | Linux: give uid 1000 access to the socket, with `setfacl` as shown in [4.2](#42-add-your-machines-the-setup-wizard). |
 | `git push` of the Brains fails | The hub's deploy key needs **write** access on the Brains repository (see [4.1](#41-your-brains-repository)). |
 | « Ouvrir l'application », VS Code or the live browser do not open | Not available in a container yet: see [section 10](#10-what-does-not-work-in-a-container-yet). |

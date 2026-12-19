@@ -14,6 +14,7 @@ import { ProposalService } from './proposals.ts';
 import { SetupEngine, SshAdmin, LocalAdmin, SshKeyscan, dockerOnly, type Admin, type HostKeys } from './setup.ts';
 import { indexBrains, listRoles, loadNodes, readPipeline, writeJournal } from './brains.ts';
 import { GitHubs } from './github.ts';
+import { GitHubAccount } from './ghaccount.ts';
 import { Plane } from './plane.ts';
 import { DockerHosts } from './docker.ts';
 import { Browsers } from './browser.ts';
@@ -56,7 +57,7 @@ export function loadConfig(file?: string, env = process.env): HubConfig {
 }
 
 export interface Hub {
-  cfg: HubConfig; db: Db; runs: RunManager; engine: PipelineEngine; previews: PreviewService; bus: EventEmitter; logs: LogStore; transport: Transport; mcp: McpSync; setup: SetupEngine; proposals: ProposalService; logins: ClaudeLogins; vscode: VsCodes; github: GitHubs; obsidian: Obsidian; plane: Plane; docker: DockerHosts; browsers: Browsers;
+  cfg: HubConfig; db: Db; runs: RunManager; engine: PipelineEngine; previews: PreviewService; bus: EventEmitter; logs: LogStore; transport: Transport; mcp: McpSync; setup: SetupEngine; proposals: ProposalService; logins: ClaudeLogins; vscode: VsCodes; github: GitHubs; ghHub: GitHubAccount; obsidian: Obsidian; plane: Plane; docker: DockerHosts; browsers: Browsers;
   nodes: () => NodeConf[]; ctx: () => ValidationCtx; reload: () => void; start: () => void; stop: () => Promise<void>;
   tasks: TaskBoard; git: GitView; memory: ProjectMemory; confOf: (project: string) => ProjectConf; pipelinesOf: (project: string) => string[];
   /** Agent observateur de la relecture humaine (erreurs, requêtes en échec, actions, captures → tâches). */
@@ -227,6 +228,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     installClient: id => setup.dockerClient(id), onLive: (host, data) => bus.emit('push', { type: 'docker-live', data: { host, ...data } }) });
   const browsers = new Browsers({ db, transport, nodes: () => nodes, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'docker', text }); } });
   runs.prepare = (r, n, t) => browsers.prepare(r, n, t);
+  const ghHub = new GitHubAccount({ data: cfg.data, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'github', text }); bus.emit('push', { type: 'github', data: 'hub' }); } });
   const github = new GitHubs({ transport, node: id => nodes.find(n => n.id === id),
     log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'github', text }); },
     onChange: id => bus.emit('push', { type: 'github', data: id }) });
@@ -238,7 +240,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
       if (snap && !setup.isRunning(id) && snap.steps.some(s => s.id === 'login' && s.state === 'manual')) setup.run(id, {}).catch(e => log(`installation de ${id} après connexion: ${(e as Error).message}`));
     } });
   return {
-    cfg, db, runs, engine, previews, bus, logs, transport, mcp, setup, proposals, logins, vscode, github, obsidian, plane, docker, browsers, nodes: () => nodes, ctx,
+    cfg, db, runs, engine, previews, bus, logs, transport, mcp, setup, proposals, logins, vscode, github, ghHub, obsidian, plane, docker, browsers, nodes: () => nodes, ctx,
     tasks, git, memory: memory!, confOf, publish, pipelinesOf, forgetConf: (p?: string) => { if (p) confCache.delete(p); else confCache.clear(); },
     observer, reload, uploads,
     start: () => { indexBrains(db, cfg.brains); mcp.reload(); runs.start(); engine.recover(); previews.recover(); mcp.watch(); docker.start(); if (mcp.cur.exists && mcp.valid) void mcp.pushAll();

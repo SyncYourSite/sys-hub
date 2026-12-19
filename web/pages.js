@@ -124,12 +124,13 @@ export function renderNodesPage() {
         h('button', { text: 'Vérifier le login (usage)', title: 'Lance un claude -p minimal: consomme un peu d\'usage', onclick: () => act(() => api(`/api/nodes/${n.id}/health`, 'POST', { deep: true }), 'Test du login terminé.') }),
         h('button', { text: 'Synchroniser Brains', onclick: () => act(() => api(`/api/nodes/${n.id}/sync`, 'POST', {}), 'Synchronisé.') }),
         h('button', { text: n.paused ? 'Reprendre' : 'Pause', onclick: () => act(() => api(`/api/nodes/${n.id}/pause`, 'POST', { paused: !n.paused })) }),
+        h('button', { 'data-act': 'containers', text: 'Conteneurs', title: 'Les conteneurs Docker de la machine : démarrer, arrêter, supprimer, redémarrage automatique, journal', onclick: () => openDrawer({ type: 'containers', node: n.id }) }),
         h('button', { 'data-act': 'audit', text: 'Journal', title: 'Ce que la machine a enregistré de chaque commande reçue', onclick: () => openDrawer({ type: 'audit', node: n.id }) }),
         h('button', { text: 'Cloner un dépôt', onclick: () => openDrawer({ type: 'clone', node: n.id }) })));
   });
   fill($('#main'), h('div', { class: 'page' },
     h('div', { class: 'page-head' }, h('h2', { text: 'Machines' }), h('span', { class: 'grow' }), h('button', { class: 'primary', id: 'add-node', text: 'Ajouter une machine', onclick: () => openDrawer({ type: 'setup' }) })),
-    h('div', { class: 'hint', text: 'Le hub ne stocke aucun compte Claude ni GitHub: chaque machine garde son propre login `claude` et sa clé Git. Il ne garde qu\'une clé SSH restreinte par machine, qui ne sait lancer que des commandes fixes.' }),
+    h('div', { class: 'hint', text: 'Le hub ne stocke aucun compte Claude : chaque machine garde son propre login `claude` et ses accès Git. Il ne garde qu\'une clé SSH restreinte par machine, qui ne sait lancer que des commandes fixes.' }),
     h('div', { class: 'cards' }, cards.length ? cards : h('div', { class: 'empty', text: 'Aucune machine pour l\'instant. Ajoute la première.' }))));
 }
 
