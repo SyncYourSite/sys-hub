@@ -31,14 +31,16 @@ export async function brainsChanges(b: string): Promise<BrainsChange[]> {
   return out.sort((a, c) => a.path.localeCompare(c.path));
 }
 
-/** Un chemin des modifications en cours (jamais un chemin libre: pas de « .. », pas de .git). */
-async function checked(b: string, path: string): Promise<BrainsChange> {
-  const p = normalize(String(path ?? ''));
-  if (!p || p.startsWith('..') || p.startsWith('/') || p.split('/').includes('.git')) throw new Error('chemin invalide');
-  const c = (await brainsChanges(b)).find(x => x.path === p);
-  if (!c) throw new Error('ce fichier n\'a pas de modification en cours');
-  return c;
+/** Un chemin des modifications en cours (jamais un chemin libre: pas de « .. », pas de .git). Un dossier qui n'existe plus
+ *  (projet supprimé: « projects/<p> ») vaut pour tout ce qui a disparu dessous, en un seul chemin. */
+function pick(b: string, changes: BrainsChange[], path: string): BrainsChange {
+  const p = normalize(String(path ?? '')).replace(/\/+$/, '');
+  if (!p || p === '.' || p.startsWith('..') || p.startsWith('/') || p.split('/').includes('.git')) throw new Error('chemin invalide');
+  const c = changes.find(x => x.path === p); if (c) return c;
+  if (!existsSync(join(b, p)) && changes.some(x => x.path.startsWith(`${p}/`))) return { path: p, state: 'supprimé' };
+  throw new Error('ce fichier n\'a pas de modification en cours');
 }
+async function checked(b: string, path: string): Promise<BrainsChange> { return pick(b, await brainsChanges(b), path); }
 
 export async function brainsDiff(b: string, path: string): Promise<{ path: string; state: string; diff: string }> {
   const c = await checked(b, path);
@@ -56,8 +58,8 @@ export async function brainsDiff(b: string, path: string): Promise<{ path: strin
 export async function publishBrains(b: string, paths: string[], message: string): Promise<{ commit: string | null; pushed: boolean; error?: string }> {
   if (!existsSync(join(b, '.git'))) throw new Error('Brains n\'est pas un dépôt Git');
   if (!Array.isArray(paths) || !paths.length) throw new Error('aucun fichier choisi');
-  const list: string[] = [];
-  for (const p of paths.slice(0, 500)) { const c = await checked(b, p); list.push(c.path); if (c.from) list.push(c.from); }
+  const list: string[] = []; const changes = await brainsChanges(b);   // un seul « git status » pour tous les chemins
+  for (const p of paths.slice(0, 500)) { const c = pick(b, changes, p); list.push(c.path); if (c.from) list.push(c.from); }
   const add = await git(b, ['add', '-A', '--', ...list]); if (add.code !== 0) throw new Error(`git add: ${errOf(add.err)}`);
   const ident = (await git(b, ['config', 'user.email'])).out.trim() ? [] : ['-c', 'user.name=sys-hub', '-c', 'user.email=sys-hub@localhost'];
   const msg = String(message ?? '').trim().slice(0, 200) || 'Brains : modifications relues dans le hub';

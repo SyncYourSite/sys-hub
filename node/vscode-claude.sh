@@ -24,7 +24,26 @@ if has --resume || has -r; then
   # l'extension rouvre une conversation: si elle appartient à un espace de travail d'agent, on s'y replace (sinon introuvable)
   id=$(argof --resume); [[ -n "$id" ]] || id=$(argof -r)
   if [[ "$id" =~ ^[0-9a-f-]{36}$ ]]; then
-    for w in "$WORK"/.wt/*/; do w=${w%/}; [[ -f "$CL/projects/$(sanitize "$w")/$id.jsonl" ]] && { cd "$w" || true; run=$(run_of_wt "$w"); break; }; done
+    # La conversation peut exister dans plusieurs espaces: la reprise des sessions d'un projet (run.sh, reuse_prep) en COPIE
+    # une dans le dossier de sessions du nouveau worktree. On rouvre celui du run qui la POSSÈDE (sa session démarre ou
+    # continue là: session_id de l'init de son flux, ou sa tâche la reprend), jamais celui d'un run qui l'a seulement
+    # copiée (reuse_session); sinon le premier espace qui n'est pas une copie, sinon le premier (comme avant).
+    pick="" plain="" first="" orun=""
+    for w in "$WORK"/.wt/*/; do w=${w%/}; [[ -f "$CL/projects/$(sanitize "$w")/$id.jsonl" ]] || continue
+      [[ -n "$first" ]] || first="$w"
+      own=0 copy=0
+      for r in "$HUB"/runs/r_*/; do r=${r%/}; [[ "$(cat "$r/wt" 2>/dev/null)" == "$w" ]] || continue
+        if [[ "$(jq -r '.reuse_session // "" | tostring' "$r/task.json" 2>/dev/null)" == "$id" ]]; then copy=1; continue; fi
+        if [[ "$(session_of "$r")" == "$id" || "$(jq -r '.resume // "" | tostring' "$r/task.json" 2>/dev/null)" == "$id" ]]; then own=1; orun="$r"; break; fi
+      done
+      if (( own )); then pick="$w"; break; fi
+      (( copy )) || [[ -n "$plain" ]] || plain="$w"
+    done
+    w="${pick:-${plain:-$first}}"
+    if [[ -n "$w" ]]; then
+      cd "$w" || true
+      if [[ -n "$orun" && -f "$orun/role.md" ]]; then run="$orun"; else run=$(run_of_wt "$w"); fi   # rôle du propriétaire
+    fi
     [[ -n "$run" ]] && note_extra="Tu continues une conversation avec un agent du hub, dans son dossier de travail $PWD (branche $(jq -r '.branch // ""' "$run/task.json" 2>/dev/null)). Pour que le workflow voie tes modifications : commit sur cette branche puis git push origin HEAD."
   fi
 elif [[ -f "$HUB/vscode/focus" ]]; then

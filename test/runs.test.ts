@@ -4,6 +4,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeHub, settle, waitFor, agentTask, branchExists, stubCalls, events, sleep, gitOut, type TestHub } from './helpers.ts';
 import { createHub } from '../src/hub.ts';
+import { StartLater } from '../src/runs.ts';
 
 describe('RunManager (nœud local + faux claude)', () => {
   let t: TestHub;
@@ -86,6 +87,41 @@ describe('RunManager (nœud local + faux claude)', () => {
     assert.equal(r.state, 'cancelled'); assert.equal(r.exit_code, 130);
   });
 
+  it('annulation pendant le démarrage (« starting »): le run finit annulé, claude ne tourne jamais ou est arrêté aussitôt', async () => {
+    for (let k = 0; k < 3; k++) {
+      const tag = `démarrage-annulé-${k}`;
+      const a = t.hub.runs.launch({ nodeId: 'dev', task: agentTask(`${tag}\nSTUB sleep 2\nSTUB write fini-${k}.txt oui\nSTUB say ${tag}-fini`) });
+      assert.equal(t.hub.runs.get(a)!.state, 'starting', 'annulé pendant que le nœud prépare le démarrage');
+      await sleep(k * 60);                                 // avant, pendant ou juste après l'envoi du start
+      await t.hub.runs.cancel(a);
+      const r = await settle(t.hub, a, 30_000);
+      assert.equal(r.state, 'cancelled', `essai ${k}: ${r.note ?? ''}`);
+      await sleep(2500);                                   // le temps qu'un claude oublié aurait mis à finir
+      assert.equal(t.hub.runs.get(a)!.state, 'cancelled', 'reste annulé');
+      assert.ok(!events(t.hub, a).some(e => e.text === `${tag}-fini`), 'claude n\'est jamais allé au bout');
+      const wt = join(t.sb.root, 'nodes', 'dev', 'work', '.wt', a);
+      assert.ok(!existsSync(join(wt, `fini-${k}.txt`)), 'aucun fichier écrit');
+      const calls = stubCalls(t.sb).filter(c => c.args.some(x => x.includes(tag))).length;
+      assert.ok(calls <= 1, 'jamais relancé');
+    }
+    // une annulation avant même l'envoi (pendant la préparation): rien n'est envoyé, la relance repart d'un worktree neuf
+    const prep = t.hub.runs.prepare;
+    let release!: () => void; const gate = new Promise<void>(r => { release = r; });
+    t.hub.runs.prepare = async (run, node, task) => { await gate; return prep ? prep(run, node, task) : task; };
+    try {
+      const b = t.hub.runs.launch({ nodeId: 'dev', task: agentTask('préparation-annulée\nSTUB say jamais') });
+      assert.equal(t.hub.runs.get(b)!.state, 'starting');
+      await t.hub.runs.cancel(b); release();
+      const rb = await settle(t.hub, b);
+      assert.equal(rb.state, 'cancelled'); assert.equal(rb.note, 'annulé avant le démarrage');
+      await sleep(300);
+      assert.ok(!stubCalls(t.sb).some(c => c.args.some(x => x.includes('préparation-annulée'))), 'claude jamais lancé');
+      t.hub.runs.prepare = prep;
+      const again = await settle(t.hub, t.hub.runs.retry(b));
+      assert.equal(again.state, 'done', again.note ?? ''); assert.equal(JSON.parse(again.task).wt_of, undefined, 'pas de worktree à reprendre');
+    } finally { t.hub.runs.prepare = prep; release(); }
+  });
+
   it('« interrompre et envoyer »: annule le tour puis reprend la session avec le message', async () => {
     const a = t.hub.runs.launch({ nodeId: 'dev', task: agentTask('long\nSTUB sleep 30') });
     await t.hub.runs.waitState(a, s => s === 'running'); await sleep(300);
@@ -130,7 +166,7 @@ describe('RunManager (nœud local + faux claude)', () => {
   it('rôle inconnu / branche invalide: refus propre au démarrage (rien ne reste sur le nœud)', async () => {
     const a = t.hub.runs.launch({ nodeId: 'dev', task: agentTask('x', { role: 'inexistant' }) });
     const ra = await settle(t.hub, a);
-    assert.equal(ra.state, 'failed'); assert.match(ra.note ?? '', /role inconnu/);
+    assert.equal(ra.state, 'failed'); assert.match(ra.note ?? '', /rôle inconnu/);
     assert.ok(!existsSync(join(t.sb.root, 'nodes', 'dev', 'hub', 'runs', a)));
     const b = t.hub.runs.launch({ nodeId: 'dev', task: agentTask('x', { branch: 'a/../b' }) });
     const rb = await settle(t.hub, b);
@@ -179,6 +215,38 @@ describe('ordonnancement', () => {
       t.hub.runs.setPaused('n1', false); t.hub.runs.setPaused('n2', false);
       assert.equal((await settle(t.hub, c)).state, 'done');
       await settle(t.hub, a);
+    } finally { await t.close(); }
+  });
+
+  it('worktree partagé (wt_of): attend que son run ait créé le worktree, part sur sa machine; jamais « wt_of invalide »', async () => {
+    const t = makeHub({ nodes: [{ id: 'n1', caps: ['build'], max_parallel: 4 }, { id: 'n2', caps: ['build'], max_parallel: 4 }] });
+    try {
+      const cwdOf = (tag: string) => stubCalls(t.sb).find(c => c.args.some(x => x.includes(tag)))?.cwd;
+      // 1) file relue après une pause, la suite AVANT son propriétaire (même milliseconde, identifiants dans l'autre ordre)
+      t.hub.runs.setPaused('n1', true);
+      const owner = t.hub.runs.launch({ nodeId: 'n1', task: agentTask('proprio-1\nSTUB write a.txt A') });
+      const kids = ['suite-1a', 'suite-1b', 'suite-1c'].map(p => t.hub.runs.launch({ cap: 'build', task: { ...agentTask(`${p}\nSTUB say ${p}`), wt_of: owner } }));
+      const at = t.hub.runs.get(owner)!.created_at;
+      for (const k of kids) t.hub.db.run('UPDATE runs SET created_at=? WHERE id=?', at - 5, k);
+      t.hub.runs.setPaused('n1', false);
+      for (const k of [owner, ...kids]) { const r = await settle(t.hub, k); assert.equal(r.state, 'done', `${k}: ${r.note ?? ''}`); assert.equal(r.node_id, 'n1', 'la machine du worktree'); }
+      for (const p of ['suite-1a', 'suite-1b', 'suite-1c']) assert.equal(cwdOf(p), cwdOf('proprio-1'), `${p}: même worktree`);
+      // 2) propriétaire remis en attente (préparation pas prête): la suite l'attend au lieu de partir sans worktree
+      const prep = t.hub.runs.prepare; let once = true;
+      t.hub.runs.prepare = (run, node, task) => {
+        if (once && run.task.includes('proprio-2')) { once = false; throw new StartLater('image en construction', 400); }
+        return prep ? prep(run, node, task) : task;
+      };
+      try {
+        const o2 = t.hub.runs.launch({ nodeId: 'n2', task: agentTask('proprio-2\nSTUB write b.txt B') });
+        const k2 = t.hub.runs.launch({ nodeId: 'n1', task: { ...agentTask('suite-2\nSTUB say suite-2'), wt_of: o2 } });
+        await sleep(150);
+        assert.equal(t.hub.runs.get(k2)!.state, 'pending', 'attend le worktree');
+        const [r2, rk] = [await settle(t.hub, o2), await settle(t.hub, k2)];
+        assert.equal(r2.state, 'done'); assert.equal(rk.state, 'done', rk.note ?? '');
+        assert.equal(rk.node_id, 'n2', 'part sur la machine du worktree, pas sur celle demandée');
+        assert.equal(cwdOf('suite-2'), cwdOf('proprio-2'));
+      } finally { t.hub.runs.prepare = prep; }
     } finally { await t.close(); }
   });
 

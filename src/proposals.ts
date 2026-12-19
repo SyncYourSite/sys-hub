@@ -9,6 +9,7 @@ import type { NodeConf, RunRow } from './types.ts';
 import { parsePipelineText, type ValidationCtx } from './pipeline.ts';
 import { indexBrains, writePipeline, readPipeline } from './brains.ts';
 import { redact } from './redactor.ts';
+import { PROJECT_RE } from './projectconf.ts';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Mise en place automatique d'un workflow.
@@ -27,7 +28,7 @@ export interface Proposal {
 }
 export interface NewProposal { project: string; repo: string; goal: string; mode?: 'claude' | 'template'; nodeId?: string; research?: boolean }
 
-const PROJECT = /^[a-z0-9][a-z0-9_-]{0,47}$/; const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 export const PIPELINE_SCHEMA_DOC = `Format d'un pipeline (YAML):
 name: <nom>            repo: <dépôt par défaut>
 steps:                 # chaque étape a un id [a-z0-9_-]
@@ -74,7 +75,7 @@ export function templatePipeline(o: { project: string; repo: string; nodes: Node
   edges.push(last === 'build' ? { id: 'e_review', from: 'build', to: 'review', label: 'Relecture humaine avant livraison.' } : { id: 'e_review', from: last, to: 'review', when: 'pass', label: 'Relecture humaine avant livraison.' });
   edges.push({ id: 'e_ship', from: 'review', to: 'ship', when: 'ok' });
   edges.push({ id: 'e_rework', from: 'review', to: 'build', when: 'fix', label: 'Correction demandée: {{human.comment}}', max: 2, then: 'stuck' });
-  const yaml = `# Workflow standard généré pour ${o.project} (aucune IA): à relire et ajuster.\n` + yamlStringify({ name: `${o.project}-standard`, repo: o.repo, steps, edges });
+  const yaml = `# Workflow standard généré pour ${o.project} (aucune IA): à relire et ajuster.\n` + yamlStringify({ name: `${o.project.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+/, '') || 'projet'}-standard`, repo: o.repo, steps, edges });
   const rationale = `Workflow standard pour **${o.project}** (dépôt \`${o.repo}\`).\n\n- Le code est écrit par un agent « build » sur une machine de capacité \`${buildCap}\`.\n${withTest ? `- Les tests sont lancés par un agent « qa » sur \`${qaCap}\`, sur la branche exacte du build (detach). S'ils échouent, le build reprend (3 essais maximum, puis le pipeline est bloqué et te le signale).\n` : '- Pas de rôle « qa » dans Brains: aucune étape de test (à ajouter).\n'}${withScan ? '- Un script de scan cherche des secrets dans le diff.\n' : ''}- Une relecture humaine est obligatoire avant la livraison; tu peux demander une correction (2 essais maximum).\n- Les outils de chaque agent sont limités au strict nécessaire.`;
   return { yaml, rationale };
 }
@@ -139,7 +140,7 @@ export class ProposalService extends EventEmitter {
   private validate(yaml: string) { const v = parsePipelineText(yaml, this.d.ctx()); return { ok: !!v.pipeline, errors: v.errors, warnings: v.warnings }; }
 
   create(i: NewProposal): Proposal {
-    if (!PROJECT.test(i.project ?? '')) throw new Error('projet: a-z, 0-9, _ ou - (48 max)');
+    if (!PROJECT_RE.test(i.project ?? '')) throw new Error('projet invalide (lettres, chiffres, ., _ ou -, 100 max)');
     if (!REPO.test(i.repo ?? '')) throw new Error('dépôt invalide');
     const goal = String(i.goal ?? '').trim();
     if (goal.length < 5 || goal.length > 4000) throw new Error('objectif: entre 5 et 4000 caractères');

@@ -145,7 +145,11 @@ export class Obsidian {
   private async serve(): Promise<void> {
     if (this.srv) return;
     const srv = createServer((req, res) => {
-      const u = new URL(req.url ?? '/', 'http://x');
+      // une adresse illisible (« GET http://[/x ») faisait lever new URL hors de tout try: le relais tourne dans le processus du
+      // hub, qui tombait (tout processus local pouvait le faire, sans jeton)
+      let u: URL;
+      try { u = new URL(req.url ?? '/', 'http://x'); }
+      catch { res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' }); res.end('requête invalide : adresse illisible'); return; }
       const t = u.searchParams.get('tkn');
       if (t !== null) {
         if (!this.same(t, this.secret.token)) { res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' }); res.end('accès refusé'); return; }

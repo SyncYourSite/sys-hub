@@ -14,15 +14,27 @@ audit() {
   printf '%s %s\n' "$(date -u +%FT%TZ)" "${c:0:200}" >>"$f" 2>/dev/null || return 0
   if [[ $(wc -c <"$f" 2>/dev/null || echo 0) -gt 1048576 ]]; then tail -n 2000 "$f" >"$f.tmp" && mv "$f.tmp" "$f"; fi
 }
-case "${cmd:-}" in status|tail|stderr|logs|health|preview-http|vscode-pipe|vscode-status|vscode-requests|github-status|docker-active|docker-stacks|docker-status|docker-client-status|docker-browser-pipe) ;; *) audit ;; esac
+case "${cmd:-}" in status|tail|stderr|logs|health|preview-http|docker-http|vscode-pipe|vscode-status|vscode-requests|github-status|docker-active|docker-stacks|docker-status|docker-watch|docker-client-status|docker-browser-pipe|git-graph|git-diff|repo-check) ;; *) audit ;; esac
 id_ok() { [[ "${1:-}" =~ ^[A-Za-z0-9_-]{8,64}$ ]]; }
 case "${cmd:-}" in
-  start|status|cancel|push|cleanup)
+  start|status|cancel|push|cleanup|commit)
+    # commit: message sur stdin, dans l'espace de travail de la session (refusé par le hub si l'agent travaille encore)
     id_ok "$a1" || bad
     exec "$HUB/bin/run.sh" "$cmd" "$a1" ;;
+  git-graph|git-diff|git-branch|git-push|git-pr)
+    # Git du projet depuis le clone principal: arbre, diff d'une branche, nouvelle branche, push, pull request (gh)
+    [[ "${a1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || bad
+    # branche: ni « origin/… », « refs/… », « remotes/… » ni HEAD (une branche locale origin/main masquerait la vraie)
+    if [[ "$cmd" == git-graph ]]; then [[ -z "${a2:-}" ]] || bad
+    else [[ "${a2:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$ && "${a2}" != *..* && ! "$a2" =~ ^(origin|refs|remotes)/ && "/$a2/" != */HEAD/* ]] || bad; fi
+    exec "$HUB/bin/git.sh" "${cmd#git-}" "$a1" "${a2:-}" ;;
   preview-http)
     id_ok "$a1" && [[ -z "${a2:-}" ]] || bad
     exec "$HUB/bin/run.sh" preview-http "$a1" ;;
+  attach)
+    # image jointe par l'humain (base64 sur stdin) pour le prochain start de ce run: nom choisi par le hub, image seule
+    id_ok "$a1" && [[ "${a2:-}" =~ ^[0-9]{1,2}-[a-z0-9]{4,16}\.(png|jpg|gif|webp)$ ]] || bad
+    exec "$HUB/bin/run.sh" attach "$a1" "$a2" ;;
   tail|stderr)
     id_ok "$a1" && [[ "${a2:-0}" =~ ^[0-9]+$ ]] || bad
     exec "$HUB/bin/run.sh" "$cmd" "$a1" "${a2:-0}" ;;
@@ -37,6 +49,10 @@ case "${cmd:-}" in
   clone)
     [[ "${a1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "${a2:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || bad
     exec "$HUB/bin/clone.sh" "$a1" "$a2" ;;
+  repo-check|repo-remove)
+    # copie d'un projet supprimé dans le hub: ce qui serait perdu (lecture seule), puis suppression (clone et worktrees)
+    [[ "${a1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$a1" != *..* && -z "${a2:-}" ]] || bad
+    exec "$HUB/bin/repo.sh" "${cmd#repo-}" "$a1" ;;
   sync)   exec "$HUB/bin/sync.sh" ;;
   claude-login)
     # Connexion du compte Claude de l'agent, pilotée depuis l'interface du hub: claude affiche un lien, l'humain colle le code
@@ -55,7 +71,7 @@ case "${cmd:-}" in
     # compte GitHub de la machine (jeton gardé ici, jamais envoyé au hub); « token » lit le jeton sur stdin
     [[ -z "${a1:-}" ]] || bad
     exec "$HUB/bin/github.sh" "${cmd#github-}" ;;
-  docker-active|docker-reap|docker-stacks|docker-status|docker-allow|docker-revoke)
+  docker-active|docker-reap|docker-stacks|docker-status|docker-allow|docker-revoke|docker-watch)
     # VM Docker partagée: propriétaires actifs (stdin), nettoyage, liste des conteneurs, accès des machines de dev (stdin: clé)
     [[ -z "${a1:-}" ]] || bad
     exec "$HUB/bin/docker-host.sh" "${cmd#docker-}" ;;
@@ -66,6 +82,10 @@ case "${cmd:-}" in
   docker-browser-pipe|docker-browser-stop)
     [[ "${a1:-}" =~ ^r_[a-z0-9]{6,40}$ && -z "${a2:-}" ]] || bad
     exec "$HUB/bin/docker-host.sh" "${cmd#docker-}" "$a1" ;;
+  docker-http)
+    # relais HTTP de la relecture vers l'application de la branche, dans un conteneur du hub (requête JSON sur stdin)
+    [[ "${a1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ && "${a2:-}" =~ ^[1-9][0-9]{0,4}$ ]] || bad
+    exec "$HUB/bin/docker-host.sh" http "$a1" "$a2" ;;
   docker-browser-image)
     [[ -z "${a1:-}" ]] || bad
     exec "$HUB/bin/docker-host.sh" browser-image ;;

@@ -92,6 +92,14 @@ on('Target.targetInfoChanged', ({ targetInfo: t }) => {
   if (moved && cur?.targetId !== t.targetId) return show(t.targetId);       // l'agent navigue dans un autre onglet: on le suit
   if (cur?.targetId === t.targetId) broadcast('page', info());
 });
+// le titre arrive souvent après l'adresse, et targetInfoChanged ne le renvoie pas toujours: on le relit au chargement
+const retitle = async (_, sessionId) => {
+  if (!cur || sessionId !== cur.sessionId) return;
+  const r = await send('Target.getTargetInfo', { targetId: cur.targetId }).catch(() => null); const t = r?.targetInfo;
+  const p = t && pages.get(t.targetId); if (!p || p.title === t.title) return;
+  p.title = t.title; if (cur?.targetId === t.targetId) broadcast('page', info());
+};
+on('Page.domContentEventFired', retitle); on('Page.loadEventFired', retitle);
 on('Target.targetDestroyed', ({ targetId }) => { pages.delete(targetId); if (cur?.targetId === targetId) { cur = null; return pickLatest(); } });
 on('Page.screencastFrame', ({ data, metadata, sessionId: sid }, sessionId) => {
   send('Page.screencastFrameAck', { sessionId: sid }, sessionId).catch(() => {});
@@ -126,7 +134,11 @@ async function input(j) {
 // ---------- page de visionnage ----------
 const okTok = (t) => typeof t === 'string' && t.length === TOKEN.length && timingSafeEqual(Buffer.from(t), Buffer.from(TOKEN));
 const server = createServer(async (req, res) => {
-  const u = new URL(req.url, 'http://x');
+  // une adresse illisible (« GET http://[/x ») ferait lever new URL dans ce gestionnaire async: rejet non géré, le navigateur
+  // de test tomberait
+  let u;
+  try { u = new URL(req.url || '/', 'http://x'); }
+  catch { res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' }).end('requête invalide : adresse illisible'); return; }
   // relayé par le hub sur 127.0.0.1 : tout autre hôte est refusé (pas de « DNS rebinding »)
   if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host || '')) { res.writeHead(403).end('hôte refusé'); return; }
   if (!okTok(u.searchParams.get('t'))) { res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' }).end('Accès refusé : ouvre ce navigateur depuis le hub.'); return; }

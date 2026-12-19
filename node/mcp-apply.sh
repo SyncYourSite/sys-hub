@@ -39,7 +39,10 @@ status() {
 
 apply() {
   local body; body=$(cat)
-  jq -e '.hash and (.servers | type == "object")' <<<"$body" >/dev/null 2>&1 || { echo '{"error":"charge invalide"}'; exit 65; }
+  # exactement une valeur JSON: un objet avec hash et servers. -n + inputs: une charge vide (ou blanche) est refusée par tout
+  # jq. Avec « jq -e » seul, jq 1.6 (Debian 12, Ubuntu 22.04, image du hub) sort avec 0 quand il ne lit aucune valeur: la
+  # config de la machine était alors remplacée par une config vide
+  jq -en '[inputs] | length == 1 and (.[0] | .hash and (.servers | type == "object"))' <<<"$body" >/dev/null 2>&1 || { echo '{"error":"charge invalide"}'; exit 65; }
   local node_bin; node_bin=$(command -v node || true)
   local cfg='{"mcpServers":{}}' st='{}' name
   while IFS= read -r name; do

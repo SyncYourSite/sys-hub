@@ -1,10 +1,12 @@
 import { EventEmitter } from 'node:events';
+import { okBranch } from './gitview.ts';
 import { randomBytes } from 'node:crypto';
 import { parse as parseYaml, parseDocument, isMap, isSeq } from 'yaml';
 import type { Db } from './db.ts';
 import type { RunManager } from './runs.ts';
 import type { NodeConf, RunRow, TaskSpec } from './types.ts';
 import { extBlock, type ExtItem } from './plane.ts';
+import { IMAGES_ONLY, RUN_IMAGES, runAttachments, type UploadRow } from './uploads.ts';
 
 // ───────────────────────────── schéma ─────────────────────────────
 export type StepType = 'input' | 'agent' | 'script' | 'gate' | 'command' | 'team';
@@ -17,8 +19,10 @@ export interface Step {
   browser?: boolean;
   /** Agent d'analyse: il écrit .hub/plan.json (taille de la tâche, modèle par étape); les étapes « model: auto » suivent son choix. */
   plan?: boolean; ui?: { x: number; y: number }; ui_live?: { x: number; y: number };
-  /** Porte humaine: application de test démarrée sur une machine (script de la liste blanche) et relayée vers le navigateur. */
-  preview?: { node_cap: string; script?: string; repo?: string; open?: string };
+  /** Porte humaine: application de test relayée vers le navigateur. Absent (ou true): l'application de la branche tourne sur le
+   *  serveur « Test et hébergement » du projet (conteneur de la VM Docker). Un objet: sur une machine de cette capacité
+   *  (script de la liste blanche), comme avant. false: aucune application pour cette porte. */
+  preview?: { node_cap: string; script?: string; repo?: string; open?: string } | boolean;
   /** Équipe: nombre d'agents dev en parallèle (1 à 10, 3 par défaut). Chacun reçoit une tâche du fichier écrit par le manager. */
   agents?: number;
   /** Équipe: fichier des tâches écrit par l'étape (manager) qui mène ici (défaut .hub/tasks.json). */
@@ -40,6 +44,8 @@ export const MODEL_RE = /^[a-z0-9][a-z0-9.\[\]-]{0,63}$/;
 const WHENS = ['always', 'pass', 'fail', 'ok', 'fix'];
 const TYPES: StepType[] = ['input', 'agent', 'script', 'gate', 'command', 'team'];
 export const TEAM_MAX_TASKS = 20;
+/** Ce qu'un lancement garde de sa demande (pipeline_runs.task, la section « ## Tâche » des agents): au-delà, coupée. */
+export const TASK_MAX = 20_000;
 const COMMANDS = ['ship'];
 const TPL = /\{\{\s*([^}]+?)\s*\}\}/g;
 
@@ -104,7 +110,8 @@ export function validatePipeline(raw: unknown, ctx: ValidationCtx = {}): Validat
     if (s.preview !== undefined) {
       const pv = s.preview;
       if (type !== 'gate') err(`${s.id}.preview: réservé aux portes humaines`);
-      else if (!pv || typeof pv !== 'object') err(`${s.id}.preview: objet attendu (node_cap, script, open)`);
+      else if (typeof pv === 'boolean') { /* true: par défaut (serveur de test du projet) · false: aucune application */ }
+      else if (!pv || typeof pv !== 'object') err(`${s.id}.preview: objet attendu (node_cap, script, open), ou false pour aucune application`);
       else {
         if (typeof pv.node_cap !== 'string' || !pv.node_cap) err(`${s.id}.preview.node_cap: requis (machine qui fait tourner l'application)`);
         else if (ctx.nodes && !ctx.nodes.some(n => n.caps.includes(pv.node_cap))) err(`${s.id}.preview: aucun nœud n'a la capacité "${pv.node_cap}"`);
@@ -214,17 +221,68 @@ export function patchYaml(text: string, patch: { edge?: { id: string; set: Recor
 // ───────────────────────────── moteur ─────────────────────────────
 interface PRow {
   id: string; pipeline: string; spec: string; task: string; repo: string; branch: string; state: string;
-  stuck_reason: string | null; stuck_step: string | null; skip: string | null; iterations: string; fired: string; worktrees: string; step_runs: string;
+  stuck_reason: string | null; stuck_step: string | null; stuck_entry: string | null; skip: string | null; iterations: string; fired: string; worktrees: string; step_runs: string;
   created_at: number; finished_at: number | null;
+  /** Images qui attendent à une étape sans agent (script, relecture), par étape: JSON { étape: [identifiants d'uploads] }. */
+  carry: string | null;
 }
+/** Entrée d'une étape qui n'a pas pu partir (aucun agent, aucun serveur): gardée avec l'arrêt, « Relancer » repart d'elle.
+ *  images: celles de l'humain (décision de relecture, lancement) qui devaient partir avec elle. */
+interface Entry { step: string; edge: string; fromRun: string | null; human?: string; images?: string[] }
 const FILE_CAP = 50_000;
+
+// ───────────── correction demandée à une relecture ─────────────
+/** Route implicite d'une correction: une relecture sans flèche « fix » renvoie la correction au premier agent du workflow qui
+ *  mène à elle. Flèche synthétique, jamais dans le YAML ni dans la carte (spec.edges); ses passages comptent comme les autres. */
+export const FIX_PREFIX = '__fix:';
+export const FIX_MAX = 3;
+const WHO: Record<string, string> = { build: 'le dev', dev: 'le dev', fix: 'le dev', manager: 'le manager', test: 'le testeur', qa: 'le testeur',
+  review: 'le relecteur', reviewer: 'le relecteur', architect: 'l\'architecte', security: 'l\'agent sécurité', docs: 'le rédacteur', design: 'le designer' };
+/** Qui est une étape, en mots simples (« le manager », « l'équipe de devs »): jamais l'identifiant seul. */
+export function whoOf(s: Pick<Step, 'id' | 'type' | 'role'>): string {
+  if (s.type === 'team') return 'l\'équipe de devs';
+  return WHO[s.role ?? ''] ?? WHO[s.id] ?? (s.role ? `l'agent « ${s.role} »` : `l'étape « ${s.id} »`);
+}
+/** « au manager », « à l'équipe de devs », « à Dev 2 ». */
+export const toWho = (who: string) => who.startsWith('le ') ? `au ${who.slice(3)}` : who.startsWith('les ') ? `aux ${who.slice(4)}` : `à ${who}`;
+
+/** Où repart une correction demandée à cette relecture: la flèche « fix » du workflow, sinon le premier agent (hors agents à
+ *  part, detach) d'où l'on arrive à la relecture (le plus proche du départ, puis l'ordre du workflow); à défaut une équipe.
+ *  null: personne ne peut la recevoir. */
+export function fixRoute(p: Pipeline, gateId: string): { edge: Edge; explicit: boolean } | null {
+  const own = p.edges.find(e => e.from === gateId && e.when === 'fix');
+  if (own) return { edge: own, explicit: true };
+  const dist = new Map<string, number>(); const todo = p.steps.filter(s => s.type === 'input').map(s => s.id);
+  for (const id of todo) dist.set(id, 0);
+  while (todo.length) { const id = todo.shift()!; for (const e of p.edges.filter(x => x.from === id)) if (!dist.has(e.to)) { dist.set(e.to, dist.get(id)! + 1); todo.push(e.to); } }
+  const reaches = (from: string) => { const seen = new Set([from]); const q = [from]; while (q.length) { const id = q.shift()!; for (const e of p.edges.filter(x => x.from === id)) { if (e.to === gateId) return true; if (!seen.has(e.to)) { seen.add(e.to); q.push(e.to); } } } return false; };
+  const order = (list: Step[]) => list.filter(s => !s.detach && reaches(s.id)).sort((a, b) => (dist.get(a.id) ?? 1e9) - (dist.get(b.id) ?? 1e9) || p.steps.indexOf(a) - p.steps.indexOf(b));
+  const to = order(p.steps.filter(s => s.type === 'agent'))[0] ?? order(p.steps.filter(s => s.type === 'team'))[0];
+  if (!to) return null;
+  return { explicit: false, edge: { id: `${FIX_PREFIX}${gateId}`, from: gateId, to: to.id, when: 'fix', label: 'Correction demandée à la relecture : {{human.comment}}', max: FIX_MAX, then: 'stuck' } };
+}
+/** Pourquoi personne ne peut recevoir une correction de cette relecture (fixTarget null): le refus de la décision, et pour
+ *  l'interface l'infobulle de « Demander une correction » (fixWhy). Les mots de l'éditeur, jamais « fix » ni un identifiant. */
+export const NO_FIX_WHY = 'Personne ne peut recevoir une correction : ce workflow n\'a pas d\'agent avant cette relecture. Valide-la, ou ajoute dans l\'éditeur du workflow une flèche « si tu demandes une correction » qui part de la relecture.';
+/** Pour l'interface (relecture, tâche): l'étape qui recevra la correction, en mots simples; null si aucune. */
+export function fixTargetOf(p: Pipeline, gateId: string): { stepId: string; label: string } | null {
+  const r = fixRoute(p, gateId); const s = r && p.steps.find(x => x.id === r.edge.to);
+  return s ? { stepId: s.id, label: whoOf(s) } : null;
+}
+/** Une flèche du workflow, ou la route implicite d'une correction (__fix:<relecture>). */
+function edgeById(p: Pipeline, id: string): Edge | undefined {
+  if (id.startsWith(FIX_PREFIX)) { const r = fixRoute(p, id.slice(FIX_PREFIX.length)); return r && !r.explicit ? r.edge : undefined; }
+  return p.edges.find(e => e.id === id);
+}
 
 export interface TeamTask {
   pipeline_run_id: string; step_id: string; round: number; key: string; position: number; title: string; details: string | null; ref: string | null;
   state: 'todo' | 'running' | 'done' | 'failed' | 'cancelled'; agent: number | null; run_id: string | null; branch: string;
   ext_source: string | null; ext_id: string | null; ext_url: string | null; note: string | null; created_at: number; updated_at: number;
 }
-interface TeamRound { pipeline_run_id: string; step_id: string; round: number; mission: string | null; state: 'running' | 'merging' | 'done' | 'conflict'; merge_run: string | null; created_at: number }
+interface TeamRound { pipeline_run_id: string; step_id: string; round: number; mission: string | null; state: 'running' | 'merging' | 'done' | 'conflict'; merge_run: string | null; created_at: number;
+  /** Images de l'humain (correction envoyée à l'équipe): jointes à chaque dev de la manche. JSON d'identifiants d'uploads. */
+  images?: string | null }
 interface ParsedTask { key: string; title: string; details: string; ref?: string }
 const TASK_STATE: Record<string, string> = { todo: 'à faire', running: 'en cours', done: 'faite', failed: 'en échec', cancelled: 'annulée' };
 
@@ -251,23 +309,56 @@ export function parseTeamTasks(txt: string): ParsedTask[] {
 const ACTIVE_RUN = ['pending', 'starting', 'running'];
 const TERMINAL = ['done', 'failed', 'lost', 'cancelled'];
 
-export interface EngineOptions { db: Db; runs: RunManager; nodes: () => NodeConf[]; ctx: () => ValidationCtx; log?: (m: string) => void }
+/** Réglages du projet (page « Réglages du projet ») que le moteur respecte: serveurs d'une équipe, taille de l'équipe de devs,
+ *  contexte du projet (Brains) ajouté aux missions. Absent: comportement d'avant (capacités seules, agents: N de l'étape). */
+export interface EngineHooks {
+  servers?: (repo: string, step: Step) => string[] | null;
+  teamSize?: (repo: string, step: Step) => number | null;
+  context?: (repo: string) => string;
+  /** Où lancer l'application d'une relecture (porte sans bloc « preview »): la VM Docker « Test et hébergement » du projet,
+   *  la machine qui a le code et l'accès à cette VM, le nom de l'application. Sinon ce qui manque dans les réglages du projet. */
+  previewTarget?: (repo: string) => PreviewTarget | 'no-host' | 'no-node';
+}
+export interface PreviewTarget { host: string; node: string; app: string }
+const PREVIEW_WHY = {
+  disabled: 'cette relecture n\'a pas d\'application de test (preview: false dans le workflow)',
+  'no-repo': 'ce workflow n\'a pas de projet : pas d\'application à lancer',
+  'no-host': 'aucun serveur « Test et hébergement » dans les réglages du projet',
+  'no-node': 'aucun serveur de test ou de dev dans les réglages du projet pour lancer l\'application',
+  'no-script': 'le script « preview » n\'est pas autorisé par le hub (hub.yml : scripts)',
+};
+/** Ce que fait une relecture pour son application: bloc « preview » du workflow, serveur de test du projet, ou rien (et pourquoi). */
+export type PreviewPlan =
+  | { mode: 'explicit'; project: string }
+  | { mode: 'auto'; project: string; target: PreviewTarget }
+  | { mode: 'none'; project: string; reason: 'disabled' | 'no-repo' | 'no-host' | 'no-node' | 'no-script' };
+export interface EngineOptions { db: Db; runs: RunManager; nodes: () => NodeConf[]; ctx: () => ValidationCtx; log?: (m: string) => void; hooks?: EngineHooks }
 
 /** Une entrée de la session d'une étape, pour la console: ce qui a lancé le run (prompt plafonné) et où il en est. */
 const modelOf = (x: RunRow): string | null => { try { return (JSON.parse(x.task) as TaskSpec).model ?? null; } catch { return null; } };
 export function chainEntry(x: RunRow) {
   let t: Partial<TaskSpec> = {}; try { t = JSON.parse(x.task); } catch { /* tâche illisible */ }
-  return { id: x.id, state: x.state, parent: x.parent_run_id, chat: x.purpose === 'chat' || undefined, at: x.created_at, node: x.node_id, kind: t.kind ?? 'agent', prompt: String(t.prompt ?? '').slice(0, 1500) };
+  return { id: x.id, state: x.state, parent: x.parent_run_id, chat: x.purpose === 'chat' || undefined, at: x.created_at, node: x.node_id, kind: t.kind ?? 'agent', prompt: String(t.prompt ?? '').slice(0, 1500),
+    attachments: runAttachments(t) };   // les images du message humain qui a lancé ce run
 }
 
 export class PipelineEngine extends EventEmitter {
   private db: Db; private runs: RunManager; private getNodes: () => NodeConf[]; private ctx: () => ValidationCtx;
-  private q: Promise<unknown> = Promise.resolve(); log: (m: string) => void;
+  private q: Promise<unknown> = Promise.resolve(); log: (m: string) => void; hooks: EngineHooks;
   constructor(o: EngineOptions) {
-    super(); this.db = o.db; this.runs = o.runs; this.getNodes = o.nodes; this.ctx = o.ctx; this.log = o.log ?? (() => {});
+    super(); this.db = o.db; this.runs = o.runs; this.getNodes = o.nodes; this.ctx = o.ctx; this.log = o.log ?? (() => {}); this.hooks = o.hooks ?? {};
     this.runs.on('run:finished', (r: RunRow) => this.enqueue(() => this.onFinished(r)));
     this.runs.on('run:resolved', ({ parent, child }: { parent: RunRow; child?: RunRow }) => this.enqueue(async () => {
-      if (parent.pipeline_run_id && child?.purpose !== 'chat') { this.db.run('UPDATE pipeline_runs SET stuck_reason=NULL, stuck_step=NULL WHERE id=?', parent.pipeline_run_id); this.refresh(parent.pipeline_run_id); }
+      if (!parent.pipeline_run_id || child?.purpose === 'chat') return;
+      const pr = this.row(parent.pipeline_run_id); if (!pr) return;
+      // ne lève que l'arrêt de cette étape; pour une tâche d'équipe, seulement si aucune autre tâche de sa manche n'est en échec
+      const t = this.taskOfRun(parent);
+      // tâche d'équipe relancée depuis sa console (en échec, ou qui attendait une place): elle tourne, elle prend une place
+      const c = child ? this.runs.get(child.id) : undefined;
+      if (t && c && !TERMINAL.includes(c.state) && ['failed', 'cancelled', 'todo'].includes(t.state)) this.adopt(t);
+      const others = !!t && this.teamTasks(t.pipeline_run_id, t.step_id, t.round).some(x => x.key !== t.key && (x.state === 'failed' || x.state === 'cancelled'));
+      if ((!pr.stuck_step || pr.stuck_step === parent.step_id) && !others) this.unstick(pr.id);
+      this.refresh(pr.id);
     }));
     this.runs.on('run:interrupted', (r: RunRow) => this.enqueue(async () => { if (r.pipeline_run_id) this.refresh(r.pipeline_run_id); }));
     this.runs.on('run:state', (r: RunRow) => { if (r?.pipeline_run_id) this.enqueue(async () => this.refresh(r.pipeline_run_id!)); });
@@ -287,7 +378,10 @@ export class PipelineEngine extends EventEmitter {
   }
 
   // ---- démarrage ----
-  async start(yamlText: string, task: string, opts: { repo?: string; skip?: string[]; external?: ExtItem[] } = {}): Promise<string> {
+  /** opts.branch: travailler dans une branche qui existe déjà (créée pour la tâche depuis le hub), au lieu de hub/<id>. */
+  /** opts.images: identifiants d'uploads (pièces jointes et images des commentaires d'une tâche), donnés aux premiers agents. */
+  async start(yamlText: string, task: string, opts: { repo?: string; skip?: string[]; external?: ExtItem[]; branch?: string; images?: string[] } = {}): Promise<string> {
+    const images = this.imageIds(opts.images, RUN_IMAGES);
     const v = parsePipelineText(yamlText, this.ctx());
     if (!v.pipeline) throw new Error(`pipeline invalide: ${v.errors.join(' ; ')}`);
     const ext = opts.external ?? [];
@@ -295,18 +389,52 @@ export class PipelineEngine extends EventEmitter {
     if (ext.length) task = `${task.trim() || 'Réalise les tâches ci-dessous.'}\n\n${extBlock(ext)}`;
     if (!task.trim()) throw new Error('tâche vide');
     if (opts.repo !== undefined && opts.repo !== '' && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(String(opts.repo))) throw new Error('projet: nom invalide');
+    if (opts.branch !== undefined && (!okBranch(String(opts.branch)) || /^(main|master|HEAD)$/.test(String(opts.branch)))) throw new Error('branche invalide');
     const p = v.pipeline; if (opts.repo) p.repo = String(opts.repo);
     const skip = this.checkSkip(p, opts.skip);
     const id = `p_${randomBytes(6).toString('hex')}`;
     const repo = p.repo ?? '';
     this.db.run(`INSERT INTO pipeline_runs(id,pipeline,spec,task,repo,branch,state,created_at,skip) VALUES(?,?,?,?,?,?,?,?,?)`,
-      id, p.name, JSON.stringify(p), task.trim().slice(0, 20_000), repo, `hub/${id.slice(2, 10)}`, 'running', Date.now(), JSON.stringify(skip));
+      id, p.name, JSON.stringify(p), task.trim().slice(0, TASK_MAX), repo, opts.branch ?? `hub/${id.slice(2, 10)}`, 'running', Date.now(), JSON.stringify(skip));
     for (const e of ext) this.db.run('INSERT OR IGNORE INTO pipeline_ext(pipeline_run_id,source,ext_id,ext_key,ext_url,title) VALUES(?,?,?,?,?,?)', id, e.source, e.id, e.key, e.url, e.title);
     await this.enqueue(async () => {
-      for (const s of p.steps.filter(x => x.type === 'input')) await this.fire(id, s.id, 'always', null);
+      for (const s of p.steps.filter(x => x.type === 'input')) await this.fire(id, s.id, 'always', null, undefined, images);
       this.refresh(id);
     });
     return id;
+  }
+
+  /** Images d'une requête (identifiants d'uploads): vérifiées (connues, `max` au plus), erreur en français sinon. */
+  private imageIds(v: unknown, max?: number): string[] {
+    if (v === undefined || v === null || (Array.isArray(v) && !v.length)) return [];
+    return this.runs.attachmentsOf(v, max).map(a => a.id);
+  }
+  /** Les pièces jointes d'un run à partir d'images déjà vérifiées: une image disparue depuis est ignorée, jamais une erreur. */
+  private attachmentsFor(ids?: string[]): TaskSpec['attachments'] {
+    const u = this.runs.uploads; if (!u || !ids?.length) return undefined;
+    const rows = ids.map(id => u.get(id)).filter((r): r is UploadRow => !!r && !!u.file(r.id));
+    return rows.length ? u.attachments(rows) : undefined;
+  }
+  /** Images arrivées à une étape qui ne les regarde pas (script, relecture): elles attendent sa fin ou ta décision
+   *  (pipeline_runs.carry), puis partent avec les flèches qu'elle tire, jusqu'au premier agent. Sans cela, celles d'un
+   *  lancement dont la 1re étape est un script ou une relecture n'arrivaient jamais. ref: ce qui les garde sur le disque d'ici là. */
+  private carryIn(prId: string, stepId: string, images: string[] | undefined, ref: { kind: 'gate' | 'run'; id: string }) {
+    if (!images?.length) return;
+    const c = this.carried(prId); c[stepId] = [...new Set([...(c[stepId] ?? []), ...images])].slice(0, RUN_IMAGES);
+    this.save(prId, { carry: c });
+    this.runs.uploads?.link(images, ref.kind, ref.id);
+  }
+  private carried(prId: string): Record<string, string[]> {
+    try { const c = JSON.parse(this.row(prId)?.carry ?? '{}'); return c && typeof c === 'object' && !Array.isArray(c) ? c : {}; } catch { return {}; }
+  }
+  /** Les images qui attendent à cette étape. Lues sans les retirer: carryDone, une fois les flèches tirées (une reprise après
+   *  un redémarrage les retrouve, et les flèches déjà tirées ne repartent pas). */
+  private carryOf(prId: string, stepId: string): string[] | undefined {
+    const v = this.carried(prId)[stepId]; return Array.isArray(v) && v.length ? v.map(String) : undefined;
+  }
+  private carryDone(prId: string, stepId: string) {
+    const c = this.carried(prId); if (!(stepId in c)) return;
+    delete c[stepId]; this.save(prId, { carry: c });
   }
 
   // ---- réaction à la fin d'un run ----
@@ -323,6 +451,7 @@ export class PipelineEngine extends EventEmitter {
   /** Après un redémarrage: rejoue la réaction aux runs terminés pas encore traités (les flèches déjà tirées sont ignorées). */
   recover() {
     for (const pr of this.db.all<{ id: string }>(`SELECT id FROM pipeline_runs WHERE state NOT IN ('done','cancelled')`)) {
+      this.healValidated(pr.id);
       for (const r of this.db.all<RunRow>(`SELECT * FROM runs WHERE pipeline_run_id=? AND handled=0 AND state IN ('done','failed','lost','cancelled') ORDER BY created_at`, pr.id)) {
         this.enqueue(() => this.onFinished(r));
       }
@@ -332,9 +461,24 @@ export class PipelineEngine extends EventEmitter {
       this.enqueue(async () => this.refresh(pr.id));
     }
   }
+  /** Arrêté par un moteur d'avant le correctif de fire(): « Valider » une relecture dont les seules flèches sont des corrections
+   *  disait « aucune flèche pour le résultat "ok" ». Une relecture sautée à ta demande (au lancement, ou en cours de route)
+   *  valait aussi « ok » et s'arrêtait pareil, sans porte en base: son dernier passage est « skip ». Ta validation (ou ton
+   *  choix de la sauter) est notée: l'arrêt est levé, et le workflow se termine (refresh) s'il n'a plus rien en cours. Rien
+   *  d'autre n'est touché. */
+  private healValidated(prId: string) {
+    const pr = this.row(prId); if (!pr?.stuck_step || pr.stuck_reason !== `aucune flèche pour le résultat "ok" depuis ${pr.stuck_step}`) return;
+    const p = this.spec(pr); const out = p.edges.filter(e => e.from === pr.stuck_step);
+    if (p.steps.find(s => s.id === pr.stuck_step)?.type !== 'gate' || !out.length || !out.every(e => e.when === 'fix')) return;
+    const skipped = (JSON.parse(pr.step_runs) as Record<string, string[]>)[pr.stuck_step]?.at(-1) === 'skip';
+    const g = this.db.get<{ decision: string | null }>('SELECT decision FROM gates WHERE pipeline_run_id=? AND step_id=? ORDER BY created_at DESC LIMIT 1', prId, pr.stuck_step);
+    if (!skipped && g?.decision !== 'ok') return;
+    this.unstick(prId); this.log(`${prId} : relecture ${pr.stuck_step} ${skipped ? 'sautée' : 'validée'}, le workflow se termine (arrêt d'un moteur précédent levé)`);
+  }
 
   private async onFinishedInner(r: RunRow) {
-    if (r.purpose === 'chat' || r.purpose === 'preview') return;   // discussion depuis la console, aperçu de relecture: hors du déroulé
+    if (r.purpose === 'chat') { await this.afterChat(r); return; }   // discussion depuis la console: hors du déroulé
+    if (r.purpose === 'preview') return;                              // aperçu de relecture: hors du déroulé
     const pr = this.row(r.pipeline_run_id!); if (!pr || ['cancelled', 'done'].includes(pr.state)) return;
     const step = this.spec(pr).steps.find(s => s.id === r.step_id); if (!step) return;
     if (step.type === 'team') { await this.onTeamRun(pr.id, step, r); return; }
@@ -355,23 +499,41 @@ export class PipelineEngine extends EventEmitter {
         outcome = j.verdict;
       } catch (e) { this.stuck(pr.id, `verdict illisible à l'étape ${step.id}: ${(e as Error).message}`, step.id); return; }
     }
-    await this.fire(pr.id, step.id, outcome, r.id);
+    // les images qui attendaient la fin du script partent avec ses flèches
+    const carry = step.type === 'script' ? this.carryOf(pr.id, step.id) : undefined;
+    await this.fire(pr.id, step.id, outcome, r.id, undefined, carry);
+    if (carry) this.carryDone(pr.id, step.id);
     this.refresh(pr.id);
   }
 
   // ---- flèches ----
-  private async fire(prId: string, fromStep: string, outcome: string, fromRun: string | null, human?: string) {
+  /** images: celles de l'humain (décision de relecture, lancement), données aux agents que ces flèches lancent. */
+  private async fire(prId: string, fromStep: string, outcome: string, fromRun: string | null, human?: string, images?: string[]) {
     const pr = this.row(prId)!; const p = this.spec(pr);
-    const out = p.edges.filter(e => e.from === fromStep);
-    const match = out.filter(e => (e.when ?? 'always') === 'always' || e.when === outcome);
-    if (out.length === 0) return;                                  // étape terminale
+    let out = p.edges.filter(e => e.from === fromStep);
+    let match = out.filter(e => (e.when ?? 'always') === 'always' || e.when === outcome);
+    // correction demandée à une relecture sans flèche « fix » (relecture finale comprise): elle repart toujours vers un agent
+    const step = p.steps.find(s => s.id === fromStep);
+    if (outcome === 'fix' && step?.type === 'gate' && !out.some(e => e.when === 'fix')) {
+      const r = fixRoute(p, fromStep);
+      if (!r) { this.stuck(prId, `relecture ${fromStep} : aucune étape ne peut recevoir la correction (aucun agent avant elle)`, fromStep); return; }
+      out = match = [r.edge];
+    }
+    // étape terminale. Une relecture dont les seules flèches sont des corrections (« fix »: des retours en arrière, comme la
+    // démo d'équipe) est aussi la dernière étape une fois validée: « Valider » termine le workflow, jamais un arrêt
+    if (out.length === 0 || (outcome === 'ok' && step?.type === 'gate' && out.every(e => e.when === 'fix'))) return;
     if (match.length === 0) { this.stuck(prId, `aucune flèche pour le résultat "${outcome}" depuis ${fromStep}`, fromStep); return; }
     for (const e of match) {
       if (fromRun && this.db.get('SELECT 1 FROM edge_events WHERE pipeline_run_id=? AND edge_id=? AND from_run=?', prId, e.id, fromRun)) continue;   // déjà tirée (reprise)
-      const it = JSON.parse(pr.iterations) as Record<string, number>;
+      const it = JSON.parse(this.row(prId)!.iterations) as Record<string, number>;
       if (e.max !== undefined) {
         it[e.id] = (it[e.id] ?? 0) + 1; this.save(prId, { iterations: it });
-        if (it[e.id]! > e.max) { this.stuck(prId, `flèche ${e.id} (${e.from} → ${e.to}) bloquée: ${e.max} tentative(s) épuisée(s)`, e.from); continue; }
+        if (it[e.id]! > e.max) {
+          this.stuck(prId, e.id.startsWith(FIX_PREFIX)
+            ? `relecture ${fromStep} : ${e.max} corrections déjà demandées, le workflow s'arrête ici. Annule-le puis relance la tâche avec tes consignes, ou termine le travail à la main.`
+            : `flèche ${e.id} (${e.from} → ${e.to}) bloquée: ${e.max} tentative(s) épuisée(s)`, e.from);
+          continue;
+        }
       }
       const target = p.steps.find(s => s.id === e.to)!;
       if (target.join === 'all') {
@@ -382,7 +544,7 @@ export class PipelineEngine extends EventEmitter {
         fired[target.id] = []; this.save(prId, { fired });
       }
       this.emit('edge:fired', { prId, edge: e.id });
-      await this.enter(prId, target, e, fromRun, human);
+      await this.enter(prId, target, e, fromRun, human, undefined, images);
     }
   }
 
@@ -426,31 +588,46 @@ export class PipelineEngine extends EventEmitter {
 
   private chooseNode(prId: string, step: Step, repo: string): { nodeId: string; wtOf?: string } {
     const pr = this.row(prId)!; const wts = JSON.parse(pr.worktrees) as Record<string, string>;
-    const cands = this.getNodes().filter(n => n.caps.includes(step.node_cap!));
+    let cands = this.getNodes().filter(n => n.caps.includes(step.node_cap!));
+    // réglages du projet: l'équipe de l'étape ne travaille que sur ses serveurs (si l'un d'eux a la capacité demandée)
+    // réglages du projet: l'équipe de l'étape ne travaille que sur ses serveurs. Aucun n'a la capacité: l'étape s'arrête
+    // (pas de repli sur d'autres serveurs, où le code et la session tourneraient avec d'autres accès)
+    const allowed = this.hooks.servers?.(repo, step);
+    if (allowed && allowed.length) {
+      cands = cands.filter(n => allowed.includes(n.id));
+      if (!cands.length) throw Object.assign(new Error(`aucun serveur de l'équipe (${allowed.join(', ')}) n'a la capacité « ${step.node_cap} » : ajoute-en un dans Réglages du projet`), { noNode: true });
+    }
+    if (!cands.length) throw Object.assign(new Error(`aucun serveur n'a la capacité « ${step.node_cap} »`), { noNode: true });
     if (!step.detach) for (const n of cands) if (wts[`${repo}@${n.id}`]) return { nodeId: n.id, wtOf: wts[`${repo}@${n.id}`] };
     const load = (n: NodeConf) => this.db.get<{ c: number }>(`SELECT COUNT(*) c FROM runs WHERE node_id=? AND state IN ('pending','starting','running')`, n.id)!.c;
     cands.sort((a, b) => load(a) - load(b));
     return { nodeId: cands[0]!.id };
   }
 
-  private async enter(prId: string, step: Step, via: Edge, fromRun: string | null, human?: string) {
+  /** note: consigne de l'utilisateur ajoutée à la mission d'un agent (relance d'une entrée gardée, depuis sa console).
+   *  images: celles de l'humain, jointes au run de l'agent (déposées dans son worktree, citées à la fin de sa consigne). */
+  private async enter(prId: string, step: Step, via: Edge, fromRun: string | null, human?: string, note?: string, images?: string[]) {
     const pr = this.row(prId)!; const p = this.spec(pr);
     if ((JSON.parse(pr.skip ?? '[]') as string[]).includes(step.id)) {
       this.db.run('INSERT INTO edge_events(pipeline_run_id,edge_id,ts,from_run,to_run,prompt) VALUES(?,?,?,?,?,?)', prId, via.id, Date.now(), fromRun, null, '(étape sautée à ta demande)');
       this.addVisit(prId, step.id, 'skip'); this.log(`${step.id} sautée (choix de l'utilisateur)`);
-      await this.fire(prId, step.id, step.type === 'gate' ? 'ok' : 'pass', fromRun, human);
+      await this.fire(prId, step.id, step.type === 'gate' ? 'ok' : 'pass', fromRun, human, images);   // les images vont à l'étape suivante
       return;
     }
     if (step.type === 'gate' || step.type === 'command') {          // la flèche s'allume aussi vers une porte ou une commande
       this.db.run('INSERT INTO edge_events(pipeline_run_id,edge_id,ts,from_run,to_run,prompt) VALUES(?,?,?,?,?,?)', prId, via.id, Date.now(), fromRun, null, via.label ?? '');
     }
     if (step.type === 'gate') {
-      const open = this.db.get(`SELECT id FROM gates WHERE pipeline_run_id=? AND step_id=? AND state='pending'`, prId, step.id);
+      const open = this.db.get<{ id: string }>(`SELECT id FROM gates WHERE pipeline_run_id=? AND step_id=? AND state='pending'`, prId, step.id);
+      const id = open?.id ?? `g_${randomBytes(5).toString('hex')}`;
+      // images qu'aucun agent n'a encore vues (lancement d'une tâche, décision d'une relecture d'avant): elles attendent ta
+      // décision, puis partent avec elle vers l'étape suivante
+      this.carryIn(prId, step.id, images, { kind: 'gate', id });
       if (!open) {
-        const id = `g_${randomBytes(5).toString('hex')}`;
         this.db.run('INSERT INTO gates(id,pipeline_run_id,step_id,state,created_at) VALUES(?,?,?,?,?)', id, prId, step.id, 'pending', Date.now());
         this.addVisit(prId, step.id, id);
-        if (step.preview) { try { this.launchPreview(prId, step, id); } catch (e) { this.log(`aperçu ${step.id}: ${(e as Error).message}`); } }
+        // l'application de la branche, pour toute relecture (sauf preview: false): lancée en même temps que la porte s'ouvre
+        try { this.launchPreview(prId, step, id); } catch (e) { this.log(`aperçu ${step.id}: ${(e as Error).message}`); }
         this.emit('gate:opened', { prId, gateId: id });
       }
       return;
@@ -461,35 +638,62 @@ export class PipelineEngine extends EventEmitter {
       for (const r of pushed) { try { await this.runs.push(r.id); } catch (e) { this.stuck(prId, `ship: push impossible: ${(e as Error).message}`, step.id); return; } }
       return;
     }
-    if (step.type === 'team') { await this.enterTeam(prId, step, via, fromRun, human); return; }
+    if (step.type === 'team') { await this.enterTeam(prId, step, via, fromRun, human, images); return; }
     // agent | script
     const repo = step.repo ?? p.repo ?? pr.repo;
+    // l'équipe qui suit n'a aucun agent dans les réglages: s'arrêter avant de faire travailler (et payer) le manager.
+    // L'entrée est gardée avec l'arrêt: une fois les réglages corrigés, « Relancer » repart d'elle.
+    const entry: Entry = { step: step.id, edge: via.id, fromRun, ...(human !== undefined ? { human } : {}), ...(images?.length ? { images } : {}) };
+    const next = step.type === 'agent' ? this.nextTeam(p, step) : undefined;
+    if (next && this.agentsOf(next, this.repoOf(next, pr)) === 0) { this.stuck(prId, this.noAgents(next), step.id, entry); return; }
     let nodeId: string; let wtOf: string | undefined; let resume: string | undefined;
     const prior = this.lastRunOf(prId, step.id);
     if (prior && prior.node_id && step.type === 'agent' && !step.detach && step.resume_on_loop !== false && prior.session_id) {
       nodeId = prior.node_id; wtOf = prior.wt_owner ?? prior.id; resume = prior.session_id;
-    } else ({ nodeId, wtOf } = this.chooseNode(prId, step, repo));
+    } else {
+      try { ({ nodeId, wtOf } = this.chooseNode(prId, step, repo)); }
+      catch (e) { if (!(e as { noNode?: boolean }).noNode) throw e; this.stuck(prId, `${step.id} : ${(e as Error).message}`, step.id, entry); return; }
+    }
     const mission = [via.label, step.prompt].filter((x): x is string => !!x).join('\n\n');
     let prompt = await this.render(prId, mission || 'Exécute ton rôle sur la tâche ci-dessous.', human);
     const h = via.handoff ?? {};
-    if (h.task || step.type === 'agent' && !mission) prompt += `\n\n## Tâche\n${pr.task}`;
+    // correction par la route implicite vers une session neuve: la demande d'origine, sinon l'agent ne saurait pas de quoi il s'agit
+    if (h.task || step.type === 'agent' && (!mission || (via.id.startsWith(FIX_PREFIX) && !resume))) prompt += `\n\n## Tâche\n${pr.task}`;
     if (h.summary && fromRun) { const fr = this.runs.get(fromRun); const src = p.steps.find(x => x.id === via.from); prompt += `\n\n## Résumé de l'étape précédente (${via.from})\n${src?.type === 'team' ? this.teamReport(prId, src.id) : fr?.result_text ?? '(aucun)'}`; }
-    if (step.type === 'agent') prompt += this.teamBrief(p, step);
+    if (step.type === 'agent') prompt += this.teamBrief(p, step, pr) + this.contextBlock(repo);
     for (const f of h.files ?? []) {
       const src = fromRun ? await this.runs.artifact(fromRun, f) : null;
       prompt += `\n\n## Fichier ${f} (étape ${via.from})\n${src === null ? '(absent)' : src.slice(0, FILE_CAP)}`;
     }
+    if (step.type === 'agent' && note?.trim()) prompt += `\n\nConsigne de l'utilisateur:\n${note.trim().slice(0, 4000)}`;
     const model = step.model === 'auto' ? await this.autoModel(prId, step) : step.model;
+    const attachments = step.type === 'agent' ? this.attachmentsFor(images) : undefined;
     const task: TaskSpec = step.type === 'script'
       ? { kind: 'script', script: step.script, repo, branch: pr.branch, base: 'main', wt_of: wtOf, detach: !!step.detach, prompt: '' }
-      : { kind: 'agent', role: step.role, repo, branch: pr.branch, base: 'main', prompt, allowedTools: step.tools ?? [], resume, wt_of: wtOf, detach: !!step.detach, ...(model ? { model } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}), ...(step.browser ? { browser: true } : {}) };
-    const runId = this.runs.launch({ task, nodeId, pipelineRunId: prId, stepId: step.id, onDenied: step.on_denied ?? 'pause' });
-    this.addVisit(prId, step.id, runId);
-    if (!wtOf && !step.detach) { const cur = this.row(prId)!; const w = JSON.parse(cur.worktrees); w[`${repo}@${nodeId}`] = runId; this.save(prId, { worktrees: w }); }
+      : { kind: 'agent', role: step.role, repo, branch: pr.branch, base: 'main', prompt, allowedTools: step.tools ?? [], resume, wt_of: wtOf, detach: !!step.detach, ...(model ? { model } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}), ...(step.browser ? { browser: true } : {}), ...(attachments ? { attachments } : {}) };
+    // le run est noté à son étape (et son worktree au workflow) AVANT que son « run:state » parte: le suivi des tâches voit
+    // tout de suite l'étape qui repart (une correction remet la carte « En cours » sans attendre le démarrage de l'agent)
+    const runId = this.runs.launch({ task, nodeId, pipelineRunId: prId, stepId: step.id, onDenied: step.on_denied ?? 'pause' }, id => {
+      this.addVisit(prId, step.id, id);
+      if (!wtOf && !step.detach) { const cur = this.row(prId)!; const w = JSON.parse(cur.worktrees); w[`${repo}@${nodeId}`] = id; this.save(prId, { worktrees: w }); }
+      // un script ne regarde pas les images: elles attendent sa fin, puis partent avec ses flèches (onFinishedInner)
+      if (step.type === 'script') this.carryIn(prId, step.id, images, { kind: 'run', id });
+    });
     this.db.run('INSERT INTO edge_events(pipeline_run_id,edge_id,ts,from_run,to_run,prompt) VALUES(?,?,?,?,?,?)', prId, via.id, Date.now(), fromRun, runId, prompt.slice(0, 100_000));
   }
 
   // ───────────── équipe: un manager découpe, plusieurs agents dev en parallèle, le hub fusionne ─────────────
+  /** Nombre de devs d'une équipe: celui des réglages du projet, sinon celui de l'étape (3 par défaut). */
+  agentsOf(step: Step, repo: string): number { const n = this.hooks.teamSize?.(repo, step); return typeof n === 'number' && n >= 0 ? n : step.agents ?? 3; }
+  private noAgents(step: Step) { return `${step.id} : les réglages du projet ne prévoient aucun agent pour cette équipe (0) : mets-en au moins un dans Réglages du projet`; }
+  /** Le dépôt d'une étape: le sien, sinon celui du workflow, sinon celui du lancement (partout le même calcul). */
+  private repoOf(step: Step, pr: PRow): string { return step.repo ?? this.spec(pr).repo ?? pr.repo; }
+  /** Contexte du projet (Brains: tes notes, les tâches en cours), ajouté à la fin de la mission de chaque agent. */
+  private contextBlock(repo: string): string {
+    let c = ''; try { c = this.hooks.context?.(repo) ?? ''; } catch { /* contexte illisible: la mission part sans */ }
+    return c.trim() ? `\n\n## Contexte du projet (Brains, tenu à jour par le hub)\n${c.trim().slice(0, 6000)}` : '';
+  }
+
   private teamMeta(prId: string, stepId: string, round?: number) {
     return round === undefined
       ? this.db.get<TeamRound>('SELECT * FROM team_rounds WHERE pipeline_run_id=? AND step_id=? ORDER BY round DESC LIMIT 1', prId, stepId)
@@ -520,17 +724,39 @@ export class PipelineEngine extends EventEmitter {
     for (let k = 0; r && r.resolved_by && k < 100; k++) { const n = this.runs.get(r.resolved_by); if (!n) break; r = n; }
     return r;
   }
-  /** Les devs partent de la branche du workflow si une étape l'a déjà poussée (le manager a pu y préparer le terrain), sinon de main. */
-  private teamBase(prId: string, p: Pipeline): string {
+  /** Dernière reprise du déroulé d'une tâche: les discussions depuis sa console n'en font pas partie. */
+  private flowRun(id: string | null): RunRow | undefined {
+    let r = id ? this.runs.get(id) : undefined;
+    for (let k = 0; r && r.resolved_by && k < 100; k++) { const n = this.runs.get(r.resolved_by); if (!n || n.purpose === 'chat') break; r = n; }
+    return r;
+  }
+  /** Tâche d'équipe relancée depuis sa console (hors file d'attente): elle tourne, sous le premier numéro de dev libre. */
+  private adopt(t: TeamTask, used = new Set(this.teamTasks(t.pipeline_run_id, t.step_id, t.round).filter(x => x.state === 'running' && x.key !== t.key).map(x => x.agent))) {
+    let slot = 1; while (used.has(slot)) slot++; used.add(slot);
+    this.setTask(t, { state: 'running', agent: slot, note: null });
+  }
+  /** Fin d'une discussion avec un dev qui attendait sa relance: il peut repartir. */
+  private async afterChat(r: RunRow) {
+    const pr = this.row(r.pipeline_run_id!); if (!pr || ['cancelled', 'done'].includes(pr.state)) return;
+    const step = this.spec(pr).steps.find(s => s.id === r.step_id); if (step?.type !== 'team') return;
+    const t = this.taskOfRun(r); if (t?.state === 'todo') await this.dispatchTeam(pr.id, step, t.round);
+  }
+  /** Les devs partent de la branche du workflow si elle est déjà sur origin: la branche de la tâche (le workflow a été lancé
+   *  dessus, elle peut porter du travail), ou une branche qu'une étape a poussée (le manager a pu y préparer le terrain); sinon de main. */
+  private teamBase(prId: string, p: Pipeline, repo: string): string {
     const pr = this.row(prId)!;
-    return p.steps.some(s => s.push && this.lastRunOf(prId, s.id)?.state === 'done') ? pr.branch : 'main';
+    const own = !pr.branch.startsWith('hub/') && repo === pr.repo;      // branche de la tâche: elle n'existe que dans son projet
+    return own || p.steps.some(s => s.push && this.lastRunOf(prId, s.id)?.state === 'done') ? pr.branch : 'main';
   }
 
   /** Ce que le manager doit savoir quand la suite est une équipe: combien de devs, et le format du fichier des tâches. */
-  private teamBrief(p: Pipeline, step: Step): string {
-    const team = p.edges.filter(e => e.from === step.id).map(e => p.steps.find(s => s.id === e.to)).find(s => s?.type === 'team');
+  private nextTeam(p: Pipeline, step: Step): Step | undefined {
+    return p.edges.filter(e => e.from === step.id).map(e => p.steps.find(s => s.id === e.to)).find((s): s is Step => s?.type === 'team');
+  }
+  private teamBrief(p: Pipeline, step: Step, pr: PRow): string {
+    const team = this.nextTeam(p, step);
     if (!team) return '';
-    const n = team.agents ?? 3; const file = team.tasks ?? '.hub/tasks.json';
+    const n = this.agentsOf(team, this.repoOf(team, pr)); const file = team.tasks ?? '.hub/tasks.json';
     return `\n\n## Ton équipe\nL'étape suivante (« ${team.id} ») confie chaque tâche à un agent dev (rôle « ${team.role} »), jusqu'à ${n} en même temps, chacun dans sa propre branche ; le hub fusionne ensuite leurs branches.\n` +
       `Découpe le travail et écris ce découpage dans ${file} (jamais commité), au format :\n` +
       `{"tasks":[{"id":"t1","title":"titre court","details":"ce qu'il faut faire, fichiers concernés, critère de fin"}]}\n` +
@@ -538,10 +764,22 @@ export class PipelineEngine extends EventEmitter {
       `chaque « details » se suffit à lui-même (un dev ne voit que sa tâche et le titre des autres). Si une tâche vient d'un outil externe (Plane…), recopie son identifiant dans "ref".`;
   }
 
-  private async enterTeam(prId: string, step: Step, via: Edge, fromRun: string | null, human?: string) {
+  private async enterTeam(prId: string, step: Step, via: Edge, fromRun: string | null, human?: string, images?: string[]) {
     const pr = this.row(prId)!;
+    // aucun agent dans les réglages: l'équipe attend (le travail du manager est gardé), « Relancer » repart de cette entrée
+    if (this.agentsOf(step, this.repoOf(step, pr)) === 0) { this.stuck(prId, this.noAgents(step), step.id, { step: step.id, edge: via.id, fromRun, ...(human !== undefined ? { human } : {}), ...(images?.length ? { images } : {}) }); return; }
     const file = (step.tasks ?? '.hub/tasks.json').replace(/^\.hub\//, '');
-    const txt = fromRun ? await this.runs.artifact(fromRun, file) : null;
+    // correction envoyée tout droit à l'équipe (depuis une relecture): le découpage de l'agent qui l'a nourrie la dernière fois,
+    // sinon les tâches de sa dernière manche (chaque dev reprend la sienne, avec la correction en mission commune)
+    const sp = this.spec(pr);
+    let txt: string | null = fromRun ? await this.runs.artifact(fromRun, file) : null;
+    if (txt === null && !fromRun && sp.steps.find(s => s.id === via.from)?.type === 'gate') {
+      const feeder = sp.edges.filter(e => e.to === step.id).map(e => sp.steps.find(s => s.id === e.from)).find((s): s is Step => s?.type === 'agent');
+      const fr = feeder ? this.lastRunOf(prId, feeder.id) : undefined;
+      txt = fr ? await this.runs.artifact(fr.id, file) : null;
+      const prev = txt === null ? this.teamMeta(prId, step.id) : undefined;
+      if (prev) txt = JSON.stringify({ tasks: this.teamTasks(prId, step.id, prev.round).map(t => ({ id: t.key, title: t.title, details: t.details ?? '', ...(t.ref ? { ref: t.ref } : {}) })) });
+    }
     if (txt === null) { this.stuck(prId, `${via.from} n'a pas écrit .hub/${file} (la liste des tâches de l'équipe ${step.id})`, via.from); return; }
     let tasks: ParsedTask[];
     try { tasks = parseTeamTasks(txt); } catch (e) { this.stuck(prId, `liste des tâches illisible (.hub/${file}) : ${(e as Error).message}`, via.from); return; }
@@ -550,7 +788,7 @@ export class PipelineEngine extends EventEmitter {
     const rendered = mission ? await this.render(prId, mission, human) : '';
     const suffix = round > 1 ? `-r${round}` : '';
     this.db.tx(() => {
-      this.db.run('INSERT INTO team_rounds(pipeline_run_id,step_id,round,mission,state,created_at) VALUES(?,?,?,?,?,?)', prId, step.id, round, rendered, 'running', now);
+      this.db.run('INSERT INTO team_rounds(pipeline_run_id,step_id,round,mission,state,created_at,images) VALUES(?,?,?,?,?,?,?)', prId, step.id, round, rendered, 'running', now, images?.length ? JSON.stringify(images) : null);
       tasks.forEach((t, i) => this.db.run(`INSERT INTO team_tasks(pipeline_run_id,step_id,round,key,position,title,details,ref,state,branch,created_at,updated_at)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, prId, step.id, round, t.key, i, t.title, t.details, t.ref ?? null, 'todo', `${pr.branch}${suffix}-${t.key}`, now, now));
       // une tâche qui cite une tâche externe choisie au lancement (« ref »: WEB-12 ou son identifiant) y est reliée
@@ -563,7 +801,7 @@ export class PipelineEngine extends EventEmitter {
     this.addVisit(prId, step.id, `team:${round}`);
     this.db.run('INSERT INTO edge_events(pipeline_run_id,edge_id,ts,from_run,to_run,prompt) VALUES(?,?,?,?,?,?)', prId, via.id, now, fromRun, null,
       `${tasks.length} tâche(s) pour l'équipe ${step.id} :\n${tasks.map(t => `- ${t.key} : ${t.title}`).join('\n')}${rendered ? `\n\nMission commune :\n${rendered}` : ''}`);
-    this.log(`${step.id}: ${tasks.length} tâche(s) reçues de ${via.from}, jusqu'à ${step.agents ?? 3} dev(s) en parallèle`);
+    this.log(`${step.id}: ${tasks.length} tâche(s) reçues de ${via.from}, jusqu'à ${this.agentsOf(step, this.repoOf(step, pr))} agent(s) en parallèle`);
     this.emit('team:round', { prId, stepId: step.id, round, tasks: this.teamTasks(prId, step.id, round) });
     await this.dispatchTeam(prId, step, round);
   }
@@ -571,7 +809,7 @@ export class PipelineEngine extends EventEmitter {
   private teamPrompt(pr: PRow, step: Step, t: TeamTask, all: TeamTask[], mission: string, slot: number): string {
     const others = all.filter(x => x.key !== t.key);
     return [mission || null,
-      `## Ta tâche (${t.key}, tu es le dev ${slot} d'une équipe de ${Math.min(step.agents ?? 3, all.length)})\n**${t.title}**${t.details ? `\n\n${t.details}` : ''}${t.ref ? `\n\nRéférence externe : ${t.ref}` : ''}`,
+      `## Ta tâche (${t.key}, tu es le dev ${slot} d'une équipe de ${Math.min(this.agentsOf(step, this.repoOf(step, pr)), all.length)})\n**${t.title}**${t.details ? `\n\n${t.details}` : ''}${t.ref ? `\n\nRéférence externe : ${t.ref}` : ''}`,
       `## Contexte\nDemande d'origine :\n${pr.task.slice(0, 4000)}` + (others.length ? `\n\nLes autres devs travaillent en même temps sur :\n${others.map(x => `- ${x.key} : ${x.title}`).join('\n')}` : ''),
       `Ne fais que ta tâche. Tu es dans ta propre branche (${t.branch}) : commit ton travail, le hub pousse ta branche puis fusionne celles de l'équipe. Termine par un court résumé de ce que tu as changé.`,
     ].filter(Boolean).join('\n\n');
@@ -581,36 +819,74 @@ export class PipelineEngine extends EventEmitter {
   private async dispatchTeam(prId: string, step: Step, round: number) {
     const pr = this.row(prId); if (!pr || ['cancelled', 'done'].includes(pr.state)) return;
     const meta = this.teamMeta(prId, step.id, round); if (!meta || meta.state !== 'running') return;
-    const p = this.spec(pr); const repo = step.repo ?? p.repo ?? pr.repo; const max = step.agents ?? 3;
+    const p = this.spec(pr); const repo = this.repoOf(step, pr); const max = this.agentsOf(step, repo);
     let tasks = this.teamTasks(prId, step.id, round);
+    // aucun agent dans les réglages: la manche attend, arrêtée sur l'équipe (« Relancer » la reprend une fois corrigé)
+    if (max === 0 && tasks.some(t => t.state === 'todo')) { if (!tasks.some(t => t.state === 'running')) this.stuck(prId, this.noAgents(step), step.id); return; }
     const used = new Set(tasks.filter(t => t.state === 'running').map(t => t.agent));
-    const base = this.teamBase(prId, p);
+    const base = this.teamBase(prId, p, repo); let launched = false;
     for (const t of tasks.filter(x => x.state === 'todo')) {
-      if (used.size >= max) break;
-      let slot = 1; while (used.has(slot)) slot++; used.add(slot);
+      const last = this.latestRun(t.run_id); const prev = this.flowRun(t.run_id);
+      // relancée, ou en discussion, depuis sa console pendant qu'elle attendait sa place
+      if (last && !TERMINAL.includes(last.state)) {
+        if (last.purpose !== 'chat') { this.adopt(t, used); launched = true; }   // elle tourne déjà: elle prend une place, onTeamRun la finira
+        continue;                                                                 // discussion en cours: elle repart à sa fin (afterChat)
+      }
+      if (prev?.state === 'done') {
+        if (prev.handled) { this.setTask(t, { state: 'running', note: null }); void this.enqueue(() => this.onTeamRun(prId, step, prev)); }   // push refait
+        continue;                                                                 // finie depuis sa console: onTeamRun (en file) la termine
+      }
+      if (used.size >= max) continue;
+      let slot = 1; while (used.has(slot)) slot++; used.add(slot); launched = true;
+      // tâche déjà commencée (relancée, en attente d'une place): elle reprend son worktree et sa branche
+      if (prev && ['failed', 'lost', 'cancelled'].includes(prev.state)) {
+        let again = '';
+        try { again = this.runs.retry(prev.id); } catch (e) { this.log(`${step.id}: reprise de la tâche ${t.key} impossible (${(e as Error).message}), elle repart de zéro`); }
+        if (again) { this.setTask(t, { state: 'running', agent: slot, note: null }); continue; }
+      }
       const model = step.model === 'auto' ? await this.autoModel(prId, step) : step.model;
-      const task: TaskSpec = { kind: 'agent', role: step.role, repo, branch: t.branch, base, prompt: this.teamPrompt(pr, step, t, tasks, meta.mission ?? '', slot),
-        allowedTools: step.tools ?? [], detach: false, ...(model ? { model } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}), ...(step.browser ? { browser: true } : {}) };
-      const { nodeId } = this.chooseNode(prId, { ...step, detach: true }, repo);     // une branche par dev: jamais le worktree d'un autre
-      const runId = this.runs.launch({ task, nodeId, pipelineRunId: prId, stepId: step.id, onDenied: step.on_denied ?? 'pause' });
-      this.setTask(t, { state: 'running', agent: slot, run_id: runId, note: null });
-      this.addVisit(prId, step.id, runId);
+      let ids: string[] = []; try { ids = JSON.parse(meta.images ?? '[]'); } catch { /* images illisibles: la manche part sans */ }
+      const attachments = this.attachmentsFor(Array.isArray(ids) ? ids.map(String) : []);
+      const task: TaskSpec = { kind: 'agent', role: step.role, repo, branch: t.branch, base, prompt: this.teamPrompt(pr, step, t, tasks, meta.mission ?? '', slot) + this.contextBlock(repo),
+        allowedTools: step.tools ?? [], detach: false, ...(model ? { model } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}), ...(step.browser ? { browser: true } : {}), ...(attachments ? { attachments } : {}) };
+      let nodeId: string;
+      try { ({ nodeId } = this.chooseNode(prId, { ...step, detach: true }, repo)); }     // une branche par dev: jamais le worktree d'un autre
+      catch (e) { if (!(e as { noNode?: boolean }).noNode) throw e; this.stuck(prId, `${step.id} : ${(e as Error).message}`, step.id); return; }
+      // la tâche et l'étape connaissent le run avant son « run:state » (suivi des tâches, carte « En cours »)
+      this.runs.launch({ task, nodeId, pipelineRunId: prId, stepId: step.id, onDenied: step.on_denied ?? 'pause' }, id => {
+        this.setTask(t, { state: 'running', agent: slot, run_id: id, note: null });
+        this.addVisit(prId, step.id, id);
+      });
     }
+    if (launched) this.resumed(prId, step, round);
     tasks = this.teamTasks(prId, step.id, round);
     if (!tasks.every(t => t.state === 'done')) return;
     if (step.merge === false) {
       this.db.run(`UPDATE team_rounds SET state='done' WHERE pipeline_run_id=? AND step_id=? AND round=?`, prId, step.id, round);
+      this.resumed(prId, step, round);
       await this.fire(prId, step.id, 'pass', tasks.at(-1)?.run_id ?? null);
       return;
     }
     // fusion: dans le worktree de la branche du workflow s'il existe sur la machine choisie (celui du manager), sinon un neuf
-    const { nodeId, wtOf } = this.chooseNode(prId, { ...step, detach: false }, repo);
+    let nodeId: string; let wtOf: string | undefined;
+    try { ({ nodeId, wtOf } = this.chooseNode(prId, { ...step, detach: false }, repo)); }
+    catch (e) { if (!(e as { noNode?: boolean }).noNode) throw e; this.stuck(prId, `${step.id} : ${(e as Error).message}`, step.id); return; }
     const task: TaskSpec = { kind: 'script', script: 'merge', repo, branch: pr.branch, base: 'main', wt_of: wtOf, detach: false, prompt: '', args: tasks.map(t => t.branch) };
     const runId = this.runs.launch({ task, nodeId, pipelineRunId: prId, stepId: step.id, purpose: 'merge', onDenied: 'ignore' });
     this.db.run(`UPDATE team_rounds SET state='merging', merge_run=? WHERE pipeline_run_id=? AND step_id=? AND round=?`, runId, prId, step.id, round);
     if (!wtOf) { const w = JSON.parse(this.row(prId)!.worktrees); w[`${repo}@${nodeId}`] = runId; this.save(prId, { worktrees: w }); }
     this.addVisit(prId, step.id, runId);
+    this.resumed(prId, step, round);
     this.log(`${step.id}: les ${tasks.length} tâche(s) sont faites, fusion des branches dans ${pr.branch}`);
+  }
+
+  /** La manche repart (une tâche ou la fusion lancée): l'arrêt de cette équipe qui n'a plus lieu d'être (aucun agent, aucun
+   *  serveur) est levé, sinon la manche finirait sans que le workflow se termine. Jamais tant qu'une tâche reste en échec. */
+  private resumed(prId: string, step: Step, round: number) {
+    const pr = this.row(prId)!;
+    const mine = pr.stuck_step === step.id || (!pr.stuck_step && pr.stuck_reason === this.noAgents(step));   // arrêt noté sans étape (avant)
+    if (!pr.stuck_reason || !mine || this.teamTasks(prId, step.id, round).some(t => t.state === 'failed' || t.state === 'cancelled')) return;
+    this.unstick(prId); this.refresh(prId);
   }
 
   private async onTeamRun(prId: string, step: Step, r: RunRow) {
@@ -642,23 +918,33 @@ export class PipelineEngine extends EventEmitter {
     await this.dispatchTeam(prId, step, t.round);
   }
 
-  /** Relance d'une équipe bloquée: chaque tâche en échec repart dans son worktree (même branche), un push raté est refait,
-   *  une fusion en échec est rejouée. Les tâches déjà faites ne bougent pas. */
+  /** Relance d'une équipe bloquée: les tâches en échec repartent chacune dans son worktree (même branche), dans la limite de
+   *  devs des réglages (les autres attendent leur tour); les tâches jamais lancées (aucun agent, aucun serveur) partent; un push
+   *  raté est refait; une fusion en échec (ou jamais lancée) est rejouée. Les tâches déjà faites ne bougent pas. */
   private retryTeam(prId: string, step: Step): string {
     const meta = this.teamMeta(prId, step.id); if (!meta) throw new Error(`l'équipe « ${step.id} » n'a pas encore reçu de tâches`);
-    const failed = this.teamTasks(prId, step.id, meta.round).filter(t => t.state === 'failed' || t.state === 'cancelled');
-    if (!failed.length && meta.state !== 'merging' && meta.state !== 'conflict') throw new Error('rien à relancer dans cette équipe');
-    this.db.run('UPDATE pipeline_runs SET stuck_reason=NULL, stuck_step=NULL WHERE id=?', prId);
-    if (meta.state !== 'running') this.db.run(`UPDATE team_rounds SET state='running', merge_run=NULL WHERE pipeline_run_id=? AND step_id=? AND round=?`, prId, step.id, meta.round);
-    let first = '';
-    for (const t of failed) {
-      const last = this.latestRun(t.run_id);
-      if (last && ['failed', 'lost', 'cancelled'].includes(last.state)) { const nid = this.runs.retry(last.id); first ||= nid; this.setTask(t, { state: 'running', note: null }); }
-      else if (last?.state === 'done') { this.setTask(t, { state: 'running', note: null }); void this.enqueue(() => this.onTeamRun(prId, step, last)); }   // push raté: refait
-      else this.setTask(t, { state: 'todo', run_id: null, agent: null, note: null });
-    }
-    void this.enqueue(async () => { await this.dispatchTeam(prId, step, meta.round); this.refresh(prId); });
-    return first || `team:${meta.round}`;
+    const pr = this.row(prId)!; const tasks = this.teamTasks(prId, step.id, meta.round);
+    const failed = tasks.filter(t => t.state === 'failed' || t.state === 'cancelled'); const todo = tasks.some(t => t.state === 'todo');
+    const merge = meta.state === 'merging' || meta.state === 'conflict' || (meta.state === 'running' && tasks.every(t => t.state === 'done'));
+    if (!failed.length && !todo && !merge) throw new Error('rien à relancer dans cette équipe');
+    // aucun agent dans les réglages: aucun dev ne repart (un push ou une fusion, sans agent, peuvent être refaits)
+    if (this.agentsOf(step, this.repoOf(step, pr)) === 0 && (todo || failed.some(t => this.flowRun(t.run_id)?.state !== 'done'))) throw new Error(this.noAgents(step));
+    const reason = pr.stuck_reason;
+    // dans la file du moteur: le workflow ne paraît jamais « terminé » entre la levée de l'arrêt et les lancements
+    void this.enqueue(async () => {
+      const cur = this.row(prId); if (!cur || cur.state === 'cancelled' || cur.stuck_reason !== reason) return;   // annulé, ou déjà relancée (double clic)
+      this.unstick(prId);
+      if (meta.state !== 'running') this.db.run(`UPDATE team_rounds SET state='running', merge_run=NULL WHERE pipeline_run_id=? AND step_id=? AND round=?`, prId, step.id, meta.round);
+      for (const t of this.teamTasks(prId, step.id, meta.round).filter(x => x.state === 'failed' || x.state === 'cancelled')) {
+        const last = this.latestRun(t.run_id); const flow = this.flowRun(t.run_id);
+        if (last && !TERMINAL.includes(last.state) && last.purpose !== 'chat') this.setTask(t, { state: 'running', note: null });   // déjà relancée depuis sa console
+        else if (flow?.state === 'done' && last && TERMINAL.includes(last.state)) { this.setTask(t, { state: 'running', note: null }); void this.enqueue(() => this.onTeamRun(prId, step, flow)); }   // push raté: refait
+        else this.setTask(t, { state: 'todo', agent: null, note: null, ...(last ? {} : { run_id: null }) });            // dispatchTeam la relance (après une discussion en cours)
+      }
+      await this.dispatchTeam(prId, step, meta.round);
+      this.refresh(prId);
+    });
+    return `team:${meta.round}`;
   }
 
   /** Compte rendu de l'équipe, pour la suite du workflow ({{from.<équipe>.summary}}, handoff.summary). */
@@ -675,7 +961,8 @@ export class PipelineEngine extends EventEmitter {
 
   /** Vue de l'équipe pour l'interface: la manche en cours, ses tâches, qui fait quoi. */
   teamView(prId: string, step: Step) {
-    const meta = this.teamMeta(prId, step.id); if (!meta) return { round: 0, agents: step.agents ?? 3, state: 'idle', tasks: [], mergeRun: null };
+    const row = this.row(prId); const repo = row ? this.repoOf(step, row) : '';
+    const meta = this.teamMeta(prId, step.id); if (!meta) return { round: 0, agents: this.agentsOf(step, repo), state: 'idle', tasks: [], mergeRun: null };
     const tasks = this.teamTasks(prId, step.id, meta.round).map(t => {
       const r = this.latestRun(t.run_id);
       return { key: t.key, title: t.title, details: (t.details ?? '').slice(0, 800), ref: t.ref, state: r?.state === 'waiting_human' ? 'waiting_human' : t.state === 'running' && r?.state === 'pending' ? 'queued' : t.state,
@@ -683,7 +970,7 @@ export class PipelineEngine extends EventEmitter {
         waitingFor: r?.state === 'waiting_human' ? r.waiting_for ?? null : null, question: r?.question ? JSON.parse(r.question) : null, ext: t.ext_id ? { source: t.ext_source, id: t.ext_id, url: t.ext_url, key: this.db.get<{ ext_key: string }>('SELECT ext_key FROM pipeline_ext WHERE pipeline_run_id=? AND source=? AND ext_id=?', prId, t.ext_source, t.ext_id)?.ext_key ?? null } : null };
     });
     const m = meta.merge_run ? this.runs.get(meta.merge_run) : undefined;
-    return { round: meta.round, agents: step.agents ?? 3, state: meta.state, tasks, mergeRun: m ? { id: m.id, state: m.state, result: m.result_text } : null };
+    return { round: meta.round, agents: this.agentsOf(step, repo), state: meta.state, tasks, mergeRun: m ? { id: m.id, state: m.state, result: m.result_text } : null };
   }
   private teamState(prId: string, step: Step): string {
     const v = this.teamView(prId, step);
@@ -712,37 +999,99 @@ export class PipelineEngine extends EventEmitter {
     return 'sonnet';
   }
 
-  /** L'application de la branche, démarrée pour la relecture humaine: un run « preview » hors du déroulé du workflow. */
-  private launchPreview(prId: string, step: Step, gateId: string) {
-    const pr = this.row(prId)!; const p = this.spec(pr); const pv = step.preview!;
-    const task: TaskSpec = { kind: 'script', script: pv.script ?? 'preview', repo: pv.repo ?? p.repo ?? pr.repo, branch: pr.branch, base: 'main', detach: true, prompt: '' };
-    const runId = this.runs.launch({ task, cap: pv.node_cap, pipelineRunId: prId, stepId: step.id, purpose: 'preview', onDenied: 'ignore' });
+  /** L'application d'une relecture: bloc « preview » du workflow (comme avant), sinon le serveur « Test et hébergement » du
+   *  projet (réglages du projet), sinon rien, avec la raison (affichée dans le tiroir de la relecture). */
+  private planOf(pr: PRow, step: Step): PreviewPlan {
+    const p = this.spec(pr); const pv = step.preview;
+    if (pv && typeof pv === 'object') return { mode: 'explicit', project: pv.repo ?? p.repo ?? pr.repo };
+    const project = p.repo ?? pr.repo ?? '';
+    if (pv === false) return { mode: 'none', project, reason: 'disabled' };
+    if (!project || !pr.branch) return { mode: 'none', project, reason: 'no-repo' };
+    const scripts = this.ctx().scripts; if (scripts && !scripts.has('preview')) return { mode: 'none', project, reason: 'no-script' };
+    let t: PreviewTarget | 'no-host' | 'no-node' = 'no-host';
+    try { t = this.hooks.previewTarget?.(project) ?? 'no-host'; } catch (e) { this.log(`aperçu ${step.id}: réglages du projet illisibles (${(e as Error).message})`); }
+    return typeof t === 'object' ? { mode: 'auto', project, target: t } : { mode: 'none', project, reason: t };
+  }
+  /** Pour l'interface: ce que la relecture fait (ou ne peut pas faire) de son application. */
+  previewPlan(gateId: string): PreviewPlan | null {
+    const g = this.db.get<{ pipeline_run_id: string; step_id: string }>('SELECT pipeline_run_id, step_id FROM gates WHERE id=?', gateId); if (!g) return null;
+    const pr = this.row(g.pipeline_run_id); const step = pr && this.spec(pr).steps.find(s => s.id === g.step_id);
+    return pr && step ? this.planOf(pr, step) : null;
+  }
+
+  /** L'application de la branche, démarrée pour la relecture humaine: un run « preview » hors du déroulé du workflow. Par
+   *  défaut, sur la machine du projet qui a l'accès à la VM Docker: elle y construit et lance le conteneur (au nom de ce run). */
+  private launchPreview(prId: string, step: Step, gateId: string): boolean {
+    const pr = this.row(prId)!; const plan = this.planOf(pr, step); const pv = step.preview;
+    const base = { kind: 'script' as const, branch: pr.branch, base: 'main', detach: true, prompt: '' };
+    let runId: string;
+    if (plan.mode === 'explicit' && pv && typeof pv === 'object') {
+      runId = this.runs.launch({ task: { ...base, script: pv.script ?? 'preview', repo: plan.project }, cap: pv.node_cap, pipelineRunId: prId, stepId: step.id, purpose: 'preview', onDenied: 'ignore' });
+    } else if (plan.mode === 'auto') {
+      const t = plan.target;
+      runId = this.runs.launch({ task: { ...base, script: 'preview', repo: plan.project, app: t.app, docker_host: t.host }, nodeId: t.node, pipelineRunId: prId, stepId: step.id, purpose: 'preview', onDenied: 'ignore' });
+    } else return false;
     this.db.run('UPDATE gates SET preview_run=? WHERE id=?', runId, gateId);
+    return true;
   }
 
   /** Workflow bloqué: relance l'étape où il s'est arrêté. Run en échec/perdu/annulé → relancé tel quel; agent terminé sans
-   *  ce qu'on attendait (verdict…) → même session reprise avec la raison du blocage (et ta consigne). La suite du workflow repart. */
-  retryStep(prId: string, stepId: string, note = ''): string {
+   *  ce qu'on attendait (verdict…) → même session reprise avec la raison du blocage (et ta consigne); étape qui n'a pas pu
+   *  partir (aucun agent, aucun serveur) → elle repart de son entrée gardée. La suite du workflow repart. */
+  retryStep(prId: string, stepId: string, note = '', images?: unknown): string {
     const pr = this.row(prId); if (!pr) throw new Error('lancement inconnu');
     if (!pr.stuck_reason) throw new Error('ce workflow n\'est pas bloqué');
-    const tstep = this.spec(pr).steps.find(s => s.id === stepId); if (tstep?.type === 'team') return this.retryTeam(prId, tstep);
+    const extraImages = this.imageIds(images);
+    const spec = this.spec(pr); const tstep = spec.steps.find(s => s.id === stepId);
+    // l'étape n'a pas pu partir (aucun agent, aucun serveur): elle repart de l'entrée gardée avec l'arrêt
+    const entry = pr.stuck_entry ? JSON.parse(pr.stuck_entry) as Entry : null;
+    const via = entry?.step === stepId ? edgeById(spec, entry.edge) : undefined;
+    if (tstep && entry && via) {
+      const team = tstep.type === 'team' ? tstep : tstep.type === 'agent' ? this.nextTeam(spec, tstep) : undefined;
+      if (team && this.agentsOf(team, this.repoOf(team, pr)) === 0) throw new Error(this.noAgents(team));   // réglages pas encore corrigés
+      const raw = pr.stuck_entry;
+      void this.enqueue(async () => {
+        const cur = this.row(prId); if (!cur || cur.state === 'cancelled' || cur.stuck_entry !== raw) return;   // annulé, ou déjà relancée (double clic)
+        this.unstick(prId);
+        const imgs = [...new Set([...(entry.images ?? []), ...extraImages])].slice(0, RUN_IMAGES);
+        try { await this.enter(prId, tstep, via, entry.fromRun, entry.human, note, imgs); }
+        catch (e) { this.stuck(prId, `${stepId} : ${(e as Error).message}`, stepId, entry); }   // reste arrêté, toujours relançable
+        this.refresh(prId);
+      });
+      return `entry:${stepId}`;
+    }
+    if (tstep?.type === 'team') return this.retryTeam(prId, tstep);
     const r = this.lastRunOf(prId, stepId); if (!r) throw new Error(`l'étape « ${stepId} » n'a pas encore tourné`);
     if (['failed', 'lost', 'cancelled'].includes(r.state)) return this.runs.retry(r.id);
     if (r.state !== 'done') throw new Error(`l'étape « ${stepId} » n'est pas terminée`);
     if (((JSON.parse(r.task) as TaskSpec).kind ?? 'agent') !== 'agent' || !r.session_id) throw new Error('seule une étape agent terminée peut être reprise');
     const extra = note.trim() ? `\n\nConsigne de l'utilisateur:\n${note.trim().slice(0, 4000)}` : '';
-    return this.runs.resumeRun(r.id, { purpose: null, prompt: `Le workflow s'est arrêté après ton passage: ${pr.stuck_reason}.\nCorrige ce point (par exemple en écrivant le fichier attendu), puis termine.${extra}` });
+    return this.runs.resumeRun(r.id, { purpose: null, prompt: `Le workflow s'est arrêté après ton passage: ${pr.stuck_reason}.\nCorrige ce point (par exemple en écrivant le fichier attendu), puis termine.${extra}`,
+      attachments: this.attachmentsFor(extraImages) });
   }
 
-  /** Ton message à l'agent de l'étape où le workflow est bloqué: au lieu d'une simple discussion (qui ne relance rien), l'étape
-   *  reprend avec ta consigne et, quand elle se termine, la suite du workflow repart (verdict relu, flèches, ta relecture…). */
-  messageIfStuck(runId: string, text: string): { id: string; mode: 'resume' } | null {
+  /** L'étape bloquée qu'un message à ce run ferait reprendre (messageIfStuck), sinon null: le workflow est arrêté sur l'étape
+   *  du run, dont le dernier passage est un agent terminé avec sa session. Un dev d'une équipe se discute (« Relancer »
+   *  reprend l'équipe); un run en échec, perdu ou annulé aussi (« Relancer » refait l'étape): le workflow reste arrêté. */
+  private stuckResume(runId: string): { prId: string; stepId: string } | null {
     const r = this.runs.get(runId); if (!r?.pipeline_run_id || !r.step_id) return null;
     const pr = this.row(r.pipeline_run_id); if (!pr || !pr.stuck_reason || pr.stuck_step !== r.step_id || ['done', 'cancelled'].includes(pr.state)) return null;
+    if (this.spec(pr).steps.find(s => s.id === r.step_id)?.type === 'team') return null;
     const last = this.lastRunOf(pr.id, r.step_id); if (!last || last.state !== 'done' || !last.session_id) return null;
     if (((JSON.parse(last.task) as TaskSpec).kind ?? 'agent') !== 'agent') return null;
-    const t = String(text ?? '').trim(); if (!t) return null;
-    return { id: this.retryStep(pr.id, r.step_id, t), mode: 'resume' };
+    return { prId: pr.id, stepId: r.step_id };
+  }
+  /** Un message à ce run fait-il repartir le workflow arrêté? Le même test que messageIfStuck (libellé du bouton d'envoi). */
+  resumesOnMessage(runId: string): boolean { try { return !!this.stuckResume(runId); } catch { return false; } }
+
+  /** Ton message à l'agent de l'étape où le workflow est bloqué: au lieu d'une simple discussion (qui ne relance rien), l'étape
+   *  reprend avec ta consigne et, quand elle se termine, la suite du workflow repart (verdict relu, flèches, ta relecture…).
+   *  images: identifiants d'uploads (vérifiés), jointes à la reprise. */
+  messageIfStuck(runId: string, text: string, images?: unknown): { id: string; mode: 'resume' } | null {
+    const s = this.stuckResume(runId); if (!s) return null;
+    const ids = this.imageIds(images);
+    const t = String(text ?? '').trim() || (ids.length ? IMAGES_ONLY : ''); if (!t) return null;
+    return { id: this.retryStep(s.prId, s.stepId, t, ids), mode: 'resume' };
   }
 
   /** Étapes à sauter: au lancement, ou en cours de route pour celles qui n'ont pas encore démarré. */
@@ -770,31 +1119,60 @@ export class PipelineEngine extends EventEmitter {
     const g = this.db.get<{ pipeline_run_id: string; step_id: string; state: string; preview_run: string | null }>('SELECT * FROM gates WHERE id=?', gateId);
     if (!g) throw new Error('porte inconnue'); if (g.state !== 'pending') throw new Error('relecture déjà décidée');
     const pr = this.row(g.pipeline_run_id)!; const step = this.spec(pr).steps.find(s => s.id === g.step_id);
-    if (!step?.preview) throw new Error('cette relecture n\'a pas d\'application de test (preview)');
-    if (g.preview_run) await this.runs.cancel(g.preview_run).catch(() => {});
+    if (!step) throw new Error('étape inconnue');
+    const plan = this.planOf(pr, step);
+    if (plan.mode === 'none') throw new Error(PREVIEW_WHY[plan.reason]);
+    // la nouvelle d'abord, liée à la relecture sans attente entre les deux, puis l'ancienne s'arrête: un double clic ou une
+    // décision pendant cet arrêt (plusieurs secondes) ne laisse jamais une application lancée que plus rien n'arrêterait
     this.launchPreview(g.pipeline_run_id, step, gateId);
-    return this.db.get<{ preview_run: string }>('SELECT preview_run FROM gates WHERE id=?', gateId)!.preview_run;
+    const now = this.db.get<{ preview_run: string }>('SELECT preview_run FROM gates WHERE id=?', gateId)!.preview_run;
+    if (g.preview_run && g.preview_run !== now) await this.runs.cancel(g.preview_run).catch(() => {});
+    return now;
   }
 
   // ---- portes, état, annulation ----
-  async decideGate(gateId: string, decision: string, comment = ''): Promise<void> {
+  /** images: identifiants d'uploads (6 au plus), gardés avec la décision et joints aux agents qui reçoivent la correction. */
+  async decideGate(gateId: string, decision: string, comment = '', images?: unknown): Promise<void> {
     if (decision !== 'ok' && decision !== 'fix') throw new Error('décision: ok ou fix');
     const g = this.db.get<{ id: string; pipeline_run_id: string; step_id: string; state: string }>('SELECT * FROM gates WHERE id=?', gateId);
     if (!g) throw new Error('porte inconnue'); if (g.state !== 'pending') throw new Error('porte déjà décidée');
-    this.db.run(`UPDATE gates SET state='decided', decision=?, comment=?, decided_at=? WHERE id=?`, decision, comment.slice(0, 20_000), Date.now(), gateId);
+    const ids = this.imageIds(images);
+    // une correction que personne ne peut recevoir est refusée tout de suite (la relecture reste ouverte)
+    const pr = this.row(g.pipeline_run_id);
+    if (decision === 'fix' && pr && !fixRoute(this.spec(pr), g.step_id)) throw new Error(NO_FIX_WHY);
+    const r = this.db.run(`UPDATE gates SET state='decided', decision=?, comment=?, decided_at=?, images=? WHERE id=? AND state='pending'`, decision, String(comment ?? '').slice(0, 20_000), Date.now(), ids.length ? JSON.stringify(ids) : null, gateId);
+    if (!Number(r.changes)) throw new Error('porte déjà décidée');                                  // double clic
+    if (ids.length) this.runs.uploads?.link(ids, 'gate', gateId);
     const pv = this.db.get<{ preview_run: string | null }>('SELECT preview_run FROM gates WHERE id=?', gateId)?.preview_run;
     if (pv) void this.runs.cancel(pv).catch(() => {});      // l'aperçu n'a plus de raison de tourner
+    this.emit('gate:decided', { prId: g.pipeline_run_id, gateId, decision });
     await this.enqueue(async () => {
-      this.db.run('UPDATE pipeline_runs SET stuck_reason=NULL, stuck_step=NULL WHERE id=?', g.pipeline_run_id);
-      await this.fire(g.pipeline_run_id, g.step_id, decision, null, comment);
+      this.unstick(g.pipeline_run_id);
+      // les images de ta décision, puis celles qui attendaient à cette relecture (lancement d'une tâche…): vers l'étape suivante
+      const carry = this.carryOf(g.pipeline_run_id, g.step_id);
+      const imgs = carry ? [...new Set([...ids, ...carry])].slice(0, RUN_IMAGES) : ids;
+      await this.fire(g.pipeline_run_id, g.step_id, decision, null, String(comment ?? ''), imgs);
+      if (carry) this.carryDone(g.pipeline_run_id, g.step_id);
       this.refresh(g.pipeline_run_id);
     });
   }
+  /** La correction d'une relecture: vers quelle étape elle repartirait (pour l'interface). */
+  fixTarget(gateId: string): { stepId: string; label: string } | null {
+    const g = this.db.get<{ pipeline_run_id: string; step_id: string }>('SELECT pipeline_run_id, step_id FROM gates WHERE id=?', gateId); if (!g) return null;
+    const pr = this.row(g.pipeline_run_id); return pr ? fixTargetOf(this.spec(pr), g.step_id) : null;
+  }
+  /** Pour l'interface (relecture, « À traiter », activité d'une tâche): où repartirait une correction et, si personne ne peut
+   *  la recevoir, pourquoi (la phrase du refus). */
+  fixInfo(gateId: string): { fixTarget: { stepId: string; label: string } | null; fixWhy: string | null } {
+    const fixTarget = this.fixTarget(gateId); return { fixTarget, fixWhy: fixTarget ? null : NO_FIX_WHY };
+  }
 
-  private stuck(prId: string, reason: string, stepId?: string) {
-    this.db.run('UPDATE pipeline_runs SET stuck_reason=?, stuck_step=? WHERE id=? AND stuck_reason IS NULL', reason, stepId ?? null, prId);
+  /** entry: l'entrée de l'étape qui n'a pas pu partir, gardée avec l'arrêt (et levée avec lui) pour « Relancer ». */
+  private stuck(prId: string, reason: string, stepId?: string, entry?: Entry) {
+    this.db.run('UPDATE pipeline_runs SET stuck_reason=?, stuck_step=?, stuck_entry=? WHERE id=? AND stuck_reason IS NULL', reason, stepId ?? null, entry ? JSON.stringify(entry) : null, prId);
     this.refresh(prId);
   }
+  private unstick(prId: string) { this.db.run('UPDATE pipeline_runs SET stuck_reason=NULL, stuck_step=NULL, stuck_entry=NULL WHERE id=?', prId); }
 
   refresh(prId: string) {
     const pr = this.row(prId); if (!pr || pr.state === 'cancelled') return;
@@ -833,6 +1211,10 @@ export class PipelineEngine extends EventEmitter {
       else if (s.type === 'gate') {
         gate = this.db.get('SELECT * FROM gates WHERE pipeline_run_id=? AND step_id=? ORDER BY created_at DESC LIMIT 1', prId, s.id);
         state = !gate ? 'idle' : gate.state === 'pending' ? 'waiting_gate' : 'done';
+        // où repartirait une correction (null: « Demander une correction » est refusée, fixWhy dit pourquoi), et les images
+        // de la décision
+        const fixTarget = gate ? fixTargetOf(p, s.id) : null;
+        if (gate) gate = { ...gate, fixTarget, fixWhy: fixTarget ? null : NO_FIX_WHY, images: this.gateImages(gate.images) };
       } else if (s.type === 'command') state = (sr[s.id] ?? []).length ? 'done' : 'idle';
       else if (s.type === 'team') state = this.teamState(prId, s);
       else if (last) state = last.state;
@@ -852,6 +1234,11 @@ export class PipelineEngine extends EventEmitter {
       spec: { ...p, steps: undefined, edges: p.edges }, steps,
       edgeEvents: this.db.all('SELECT edge_id, ts, from_run, to_run FROM edge_events WHERE pipeline_run_id=? ORDER BY ts', prId),
     };
+  }
+  /** Les images d'une décision de relecture (colonne gates.images), pour l'interface: [{id,url,name}]. */
+  gateImages(raw: unknown): { id: string; url: string; name: string }[] {
+    let ids: unknown = []; try { ids = JSON.parse(String(raw ?? '[]')); } catch { /* illisible: aucune */ }
+    return Array.isArray(ids) && this.runs.uploads ? this.runs.uploads.refs(ids.map(String)) : [];
   }
   list(limit = 50) { return this.db.all<PRow>('SELECT id, pipeline, task, repo, branch, state, stuck_reason, created_at FROM pipeline_runs ORDER BY created_at DESC LIMIT ?', limit); }
   edgePrompt(prId: string, edgeId: string) {

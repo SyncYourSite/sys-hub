@@ -152,11 +152,24 @@ export function toFeed(p: ParsedLine): FeedItem[] {
 
 export interface Meta {
   sessionId?: string; costUsd?: number; resultText?: string; denials: Denial[]; rateLimited: boolean;
+  /** Taille du contexte du fil principal au dernier message de l'agent du lot (sous-agents exclus). */
+  ctxTokens?: number;
+}
+
+/** Contexte du fil principal d'après l'usage d'un message assistant: entrée + cache (créé et lu) + sortie, en jetons.
+ *  null pour un sous-agent (parent_tool_use_id), un message sans usage ou un usage vide (message synthétique). */
+export function ctxTokensOf(j: any): number | null {
+  if (j?.type !== 'assistant' || j.parent_tool_use_id) return null;
+  const u = j.message?.usage; if (!u || typeof u !== 'object') return null;
+  const n = (k: string) => (typeof u[k] === 'number' && Number.isFinite(u[k]) && u[k] > 0 ? u[k] : 0);
+  const total = Math.round(n('input_tokens') + n('cache_creation_input_tokens') + n('cache_read_input_tokens') + n('output_tokens'));
+  return total > 0 ? total : null;
 }
 
 export function metaFrom(p: ParsedLine, acc: Meta): void {
   const j = p.json;
   if (!j) return;
+  const ctx = ctxTokensOf(j); if (ctx !== null) acc.ctxTokens = ctx;      // le dernier du lot l'emporte
   if (j.type === 'system' && j.subtype === 'init' && j.session_id) acc.sessionId = j.session_id;
   if (j.type === 'system' && j.subtype === 'permission_denied') {
     const d = denialFrom(j); if (d) acc.denials.push(d);

@@ -8,7 +8,11 @@ import { makeHub, settle, stubCalls, waitFor, type TestHub } from './helpers.ts'
 import { createServerFor } from '../src/server.ts';
 import { pipelineToYaml, headerOf } from '../src/pipefile.ts';
 import { parsePipelineText } from '../src/pipeline.ts';
-import { loginUrl } from '../src/claudelogin.ts';
+import { ClaudeLogins, loginUrl } from '../src/claudelogin.ts';
+import type { Transport } from '../src/transport.ts';
+import type { NodeConf } from '../src/types.ts';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 
 const J = { 'content-type': 'application/json' };
 const DRAFT = {
@@ -48,6 +52,19 @@ describe('workflows: écriture YAML depuis l\'éditeur', () => {
     assert.match(bad('sonnet; rm -rf /'), /model/);
     assert.match(bad('opus', 'script'), /model/);
     assert.equal(bad('claude-sonnet-5-5'), '');
+  });
+
+  it('connexion Claude: une fois que claude a répondu au code, aucun minuteur ne reste (le hub, ou un test, ne vit pas 90 s de plus)', async () => {
+    // un faux « claude auth login »: il affiche le lien, puis se termine dès qu'il reçoit le code
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null as number | null,
+      stdin: { write: () => { setImmediate(() => { child.exitCode = 0; child.emit('close', 0); }); return true; } }, kill: () => true });
+    const transport = { spawn: () => { setImmediate(() => child.stdout.write('Ouvre https://claude.ai/oauth/authorize?code=true\n')); return child; } } as unknown as Transport;
+    const logins = new ClaudeLogins({ transport, node: id => ({ id }) as NodeConf, refresh: async () => null, log: () => {} });
+    const timers = () => process.getActiveResourcesInfo().filter(x => x === 'Timeout').length;
+    const before = timers();
+    assert.equal((await logins.start('m1')).phase, 'url');
+    assert.equal((await logins.code('m1', 'bon-123#456')).phase, 'done');
+    assert.equal(timers(), before, 'le délai d\'attente du code (90 s) et la surveillance de la sortie sont arrêtés');
   });
 
   it('lien de connexion trouvé dans la sortie de claude (hyperlien OSC 8, couleurs)', () => {

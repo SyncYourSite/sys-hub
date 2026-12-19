@@ -245,6 +245,26 @@ describe('MCP — application sur une machine (mcp-apply.sh via entry.sh)', () =
     for (const body of ['', 'pas du json', '{}', '{"hash":"x"}', '{"hash":"x","servers":[]}']) { const r = ssh('mcp-apply', body); assert.equal(r.code, 65, body); }
     assert.equal(state(ssh('mcp-status')).hash, 'avant');
   });
+  it('charge vide avec jq 1.6 (Debian 12, Ubuntu 22.04, image du hub) → code 65 aussi: la config n\'est jamais vidée', () => {
+    apply({ brains: { preset: 'brains' } }, 'avant-jq16');
+    // faux jq 1.6 en tête du PATH: le vrai jq, sauf qu'avec -e (sans -n) une entrée sans aucune valeur JSON sort avec 0
+    // (jq 1.7 sort avec 4). C'est ce qui laissait passer une charge vide sur ces machines.
+    const real = spawnSync('bash', ['-c', 'command -v jq'], { env, encoding: 'utf8' }).stdout.trim();
+    assert.ok(real, 'jq installé');
+    const dir = mkdtempSync(join(tmpdir(), 'jq16-'));
+    try {
+      writeFileSync(join(dir, 'jq'), ['#!/usr/bin/env bash', 'e=0; n=0',
+        'for a in "$@"; do [[ $a =~ ^-[a-zA-Z]+$ ]] || continue; [[ $a == *e* ]] && e=1; [[ $a == *n* ]] && n=1; done',
+        `if (( e && !n )); then in=$(cat); [[ -z \${in//[[:space:]]/} ]] && exit 0; exec '${real}' "$@" <<<"$in"; fi`,
+        `exec '${real}' "$@"`, ''].join('\n'), { mode: 0o755 });
+      const jq16 = (stdin: string) => spawnSync('bash', [join(hubHome, 'bin', 'entry.sh')], { env: { ...env, PATH: `${dir}:${env.PATH}`, SSH_ORIGINAL_COMMAND: 'mcp-apply' }, input: stdin, encoding: 'utf8' });
+      assert.equal(spawnSync('bash', ['-c', 'printf "" | jq -e .hash; echo " $?"'], { env: { ...env, PATH: `${dir}:${env.PATH}` }, encoding: 'utf8' }).stdout.trim(), '0', 'le faux jq se comporte comme jq 1.6');
+      for (const body of ['', '\n', '  \n ', 'pas du json', '{}', '{"hash":"x","servers":[]}']) assert.equal(jq16(body).status, 65, JSON.stringify(body));
+      assert.equal(state(ssh('mcp-status')).hash, 'avant-jq16', 'rien n\'est modifié');
+      const ok = jq16(JSON.stringify({ hash: 'apres-jq16', servers: { brains: { preset: 'brains' } } }));
+      assert.equal(ok.status, 0, ok.stderr); assert.equal(state({ out: ok.stdout.trim() }).hash, 'apres-jq16', 'une vraie charge passe toujours');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   it('mcp-status: variables manquantes rapportées par NOM, jamais de valeurs', () => {
     allow('docs host mcp.exemple.com\nctx cmd npx\n');
     const srv = { docs: { type: 'http', url: 'https://mcp.exemple.com', headers: { Authorization: 'Bearer ${DOCS_TOKEN}' } }, ctx: { type: 'stdio', command: 'npx', env: { CTX_KEY: '${CTX_KEY}', LANG: 'fr' } } };

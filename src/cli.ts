@@ -1,11 +1,15 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, mkdirSync, writeFileSync, readFileSync, chmodSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { createHub, loadConfig, type Hub } from './hub.ts';
 import { createServerFor } from './server.ts';
 import { installNodeScripts } from './install.ts';
 import { buildSandbox } from './sandbox.ts';
-import { DEMO_PIPELINE } from './demo-pipeline.ts';
+import { DEMO_PIPELINE, DEMO_TEAM_PIPELINE } from './demo-pipeline.ts';
+import { seedDemoApps } from './apps.ts';
+import { seedObserverDemo } from './observer-demo.ts';
+import { validateProjectConf, writeProjectConf } from './projectconf.ts';
 import { listRoles, loadNodes } from './brains.ts';
 import { parsePipelineText } from './pipeline.ts';
 import { parse as parseYaml } from 'yaml';
@@ -24,6 +28,9 @@ const HELP = `hubctl — hub d'orchestration d'agents Claude Code
 
   serve [--config hub.yml]          démarre le hub (API + interface sur http://127.0.0.1:8787)
   demo [--dir <dossier>] [--port N] démo complète sans compte ni réseau: faux agents, vrais Git/SSH-less, interface en direct
+       [--host H] [--insecure-no-token]  écoute ailleurs que sur 127.0.0.1 avec HUB_TOKEN, ou sans jeton seulement dans un
+                                    conteneur publié sur le 127.0.0.1 de l'hôte (compose.demo.yaml)
+  backup <fichier>                  copie cohérente de la base SQLite (hub en marche ou non), vérifiée; n'écrase jamais un fichier
   validate <pipeline.yml>           valide un pipeline avec les nœuds, rôles et scripts de Brains
   install-node <dossier>            installe les scripts de nœud (bin/, scripts/) dans <dossier> (nœud local ou à copier)
   mcp validate [fichier]            valide infra/mcp.yml (la config MCP faite une fois sur le hub)
@@ -85,21 +92,60 @@ async function serve() {
 
 
 async function demo() {
+  // --host: où écouter (127.0.0.1 par défaut). Ailleurs, même règle que serve: un jeton (HUB_TOKEN), sauf --insecure-no-token,
+  // réservé au conteneur de démo (compose.demo.yaml) dont le port n'est publié que sur le 127.0.0.1 de l'hôte.
+  const host = flag('host', '127.0.0.1')!;
+  const loopback = ['127.0.0.1', 'localhost', '::1'].includes(host);
+  const token = loopback ? undefined : process.env.HUB_TOKEN || undefined;
+  if (!loopback && !token && !has('insecure-no-token')) {
+    console.error(`Refus: la démo écouterait sur ${host} sans HUB_TOKEN. Garde 127.0.0.1, définis HUB_TOKEN, ou ajoute --insecure-no-token si elle tourne dans un conteneur publié seulement sur le 127.0.0.1 de l'hôte.`);
+    process.exit(2);
+  }
   const dir = resolve(flag('dir') ?? join(process.env.TMPDIR ?? '/tmp', `syshub-demo-${Date.now().toString(36)}`));
   mkdirSync(dir, { recursive: true });
   const sb = buildSandbox({
     root: dir, repos: ['demo'], pollMs: 400,
+    env: { STUB_ECHO: '0' },   // pas d'écho « reçu: <consigne> » du faux claude: les terminaux ressemblent au vrai
     nodes: [{ id: 'dev-hub', caps: ['build', 'architect'], max_parallel: 2 }, { id: 'qa-hub', caps: ['qa'], max_parallel: 3 }, { id: 'docker-vm', caps: ['docker'], max_parallel: 1 }],
   });
   writeFileSync(join(sb.brains, 'projects', 'demo', 'pipelines', 'demo-live.yml'), DEMO_PIPELINE);
-  const hub = createHub({ ...sb.cfg, port: Number(flag('port', '8787')), healthMs: 20_000 }, { logger: m => console.error(`[hub] ${m}`) });
+  writeFileSync(join(sb.brains, 'projects', 'demo', 'pipelines', 'demo-team.yml'), DEMO_TEAM_PIPELINE);
+  const hub = createHub({ ...sb.cfg, port: Number(flag('port', '8787')), healthMs: 20_000, token }, { logger: m => console.error(`[hub] ${m}`) });
   hub.reload(); hub.start();
-  const l = await listen(hub, '127.0.0.1', hub.cfg.port);
+  // la première relecture de la démo: l'agent observateur y montre ce qu'il a vu pendant un test (erreurs, requête en échec, captures)
+  let observed = false;
+  hub.engine.on('gate:opened', (e: { gateId: string }) => { if (observed) return; observed = true; void seedObserverDemo(hub, e.gateId).catch(err => console.error(`[hub] observateur de démo: ${(err as Error).message}`)); });
+  // l'équipe du projet de démo (Réglages du projet): manager + 3 devs sur dev-hub, testeur et sécurité sur qa-hub, conteneurs sur docker-vm
+  const team = validateProjectConf({
+    workflow: 'demo/demo-team.yml',
+    dev: { servers: ['dev-hub'], manager: true, managerRole: 'manager', workers: 3, role: 'build' },
+    test: { servers: ['qa-hub'], testers: 1, role: 'qa' },
+    security: { enabled: true, servers: ['qa-hub'], role: 'security' },
+    hosts: [{ node: 'docker-vm', mode: 'test-host' }], apps: [{ name: 'site', server: 'docker-vm' }, { name: 'api', server: 'docker-vm' }],
+  }, 'demo', { nodes: hub.nodes(), roles: listRoles(sb.brains), mcp: new Set(Object.keys(hub.mcp.cur.servers)), pipelines: hub.pipelinesOf('demo') });
+  if (team.conf) writeProjectConf(sb.brains, team.conf); else console.error(`réglages de démo refusés: ${team.errors.join(' ; ')}`);
+  // qa-hub a l'accès à la VM Docker partagée (« Donner l'accès » dans Infrastructure): chaque relecture y lance l'application
+  // de la branche dans un conteneur de docker-vm (faux docker: un vrai petit serveur, joint par docker-http comme sur une VM)
+  const qaDocker = join(dir, 'nodes', 'qa-hub', 'hub', 'docker'); mkdirSync(qaDocker, { recursive: true });
+  writeFileSync(join(qaDocker, 'env'), 'DOCKER_HOST=ssh://syshub-docker\nHUB_DOCKER_ADDR=docker-vm\n');
+  await hub.memory.setNotes('demo', 'Site vitrine en HTML et CSS simples, sans framework.\nToujours vérifier le menu sur mobile.').catch(() => {});
+  const l = await listen(hub, host, hub.cfg.port);
   for (const n of hub.nodes()) void hub.runs.health(n.id).catch(() => {});
-  console.log(`Démo prête: ${l.url}\nDossier de travail: ${dir}\nOuvre l'adresse, choisis le pipeline « demo-live » et lance-le: l'agent build te posera une question.`);
+  const where = host === '0.0.0.0' || host === '::' ? ` (toutes les interfaces : ouvre le port publié, par ex. http://127.0.0.1:${l.url.slice(l.url.lastIndexOf(':') + 1)})` : '';
+  const access = loopback ? '' : token ? '\nJeton exigé: celui de HUB_TOKEN.' : '\nSans jeton (--insecure-no-token): ce port ne doit être publié que sur le 127.0.0.1 de l\'hôte.';
+  console.log(`Démo prête: ${l.url}${where}${access}\nDossier de travail: ${dir}\nLe cockpit montre l'équipe au travail : un dev te pose une question, un manager et deux devs construisent l'espace client.`);
+  // quelques tâches au tableau; deux sont confiées aux agents (faux agents: aucun appel à l'API Anthropic)
+  const t = (title: string, o: { priority?: string; status?: string; description?: string } = {}) => hub.tasks.create('demo', { title, ...o });
+  t('Page « À propos »', { status: 'done', priority: 'low' });
+  t('Newsletter : formulaire d\'inscription', { priority: 'low' });
+  t('Corriger le menu sur mobile', { priority: 'urgent', description: 'Le menu ne se referme pas après un clic sur iPhone.' });
+  const contact = t('Ajoute une page contact au site.', { priority: 'high' });
+  const space = t('Espace client : connexion et tableau de bord', { priority: 'high', description: 'Une page de connexion, puis un tableau de bord avec les commandes et les factures du client.' });
   if (!has('no-demo')) {
-    const yaml = readFileSync(join(sb.brains, 'projects', 'demo', 'pipelines', 'demo-live.yml'), 'utf8');
-    await hub.engine.start(yaml, 'Ajoute une page contact au site.', { repo: 'demo' });
+    await hub.tasks.launch(contact.id, 'demo/demo-live.yml');
+    const crew = await hub.tasks.launch(space.id, 'demo/demo-team.yml');
+    // HÉBERGEMENT: les applications site et api tournent déjà sur docker-vm pour cette équipe (faux docker, mesures comprises)
+    seedDemoApps(sb.stubState, crew.pipelineRunId);
   }
   onSignals(async () => { await l.close(); await hub.stop(); });
 }
@@ -113,6 +159,29 @@ function validate() {
   for (const e of v.errors) console.error(`erreur: ${e}`);
   if (v.errors.length) process.exit(1);
   console.log(`OK: ${v.pipeline!.steps.length} étapes, ${v.pipeline!.edges.length} flèches`);
+}
+
+/** Copie cohérente de la base du hub, en marche ou non: VACUUM INTO depuis une connexion en lecture seule (un instantané,
+ *  sans bloquer le hub). Jamais un fichier existant écrasé; la copie est vérifiée et privée (600): elle contient tout l'historique. */
+function backup() {
+  const out = positional[0];
+  if (!out) { console.error('usage: hubctl backup <fichier>   (ex. hubctl backup /data/backups/hub.sqlite)'); process.exit(2); }
+  const cfg = loadConfig(flag('config') ?? (existsSync('hub.yml') ? 'hub.yml' : undefined));
+  const src = join(cfg.data, 'hub.sqlite'); const dest = resolve(out);
+  if (!existsSync(src)) { console.error(`Aucune base à sauvegarder: ${src} (vérifie HUB_DATA ou --config).`); process.exit(1); }
+  if (existsSync(dest)) { console.error(`${dest} existe déjà: rien n'est écrasé.`); process.exit(1); }
+  mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(src, { readOnly: true });
+  try { db.exec('PRAGMA busy_timeout=10000'); db.prepare('VACUUM INTO ?').run(dest); } finally { db.close(); }
+  chmodSync(dest, 0o600);
+  const copy = new DatabaseSync(dest, { readOnly: true });
+  let check = ''; let tables = 0;
+  try {
+    check = String(Object.values(copy.prepare('PRAGMA integrity_check').get() ?? {})[0] ?? '');
+    tables = Number((copy.prepare(`SELECT count(*) AS n FROM sqlite_master WHERE type='table'`).get() as { n: number }).n);
+  } finally { copy.close(); }
+  if (check !== 'ok') { console.error(`La copie ne passe pas la vérification (${check}): ${dest}`); process.exit(1); }
+  console.log(`Sauvegarde: ${dest} (${statSync(dest).size} octets, ${tables} tables, intégrité ok)`);
 }
 
 const ICON: Record<string, string> = { ok: '[ok]', skipped: '[--]', manual: '[à toi]', failed: '[échec]', running: '[...]', pending: '[ ]' };
@@ -206,6 +275,7 @@ async function main() {
   switch (cmd) {
     case 'serve': return serve();
     case 'demo': return demo();
+    case 'backup': return backup();
     case 'validate': return validate();
     case 'install-node': { const d = positional[0]; if (!d) { console.error('usage: hubctl install-node <dossier>'); process.exit(2); } installNodeScripts(resolve(d)); console.log(`Scripts installés dans ${resolve(d)}/bin et /scripts`); return; }
     case 'mcp': return mcpCommand();

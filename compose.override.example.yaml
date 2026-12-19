@@ -1,0 +1,65 @@
+# Optional additions to compose.yaml. Copy this file to compose.override.yaml: Git ignores that name and Docker Compose
+# reads it automatically. Keep the parts you need and delete the others. Guide: docs/deploy.md · docs/deploy.fr.md.
+#
+#   cp compose.override.example.yaml compose.override.yaml
+#   docker compose up -d
+
+services:
+  # ── 1. HTTPS, to reach the hub from another computer ──────────────────────────────────────────────────────────────
+  # Caddy gets a free Let's Encrypt certificate and renews it. Needs: a domain name that points to this server,
+  # ports 80 and 443 open to the Internet, and HUB_DOMAIN in .env (for example HUB_DOMAIN=hub.example.com).
+  # Only Caddy is reachable from outside, and only over HTTPS; the hub's own port stays on 127.0.0.1.
+  # The API still needs HUB_TOKEN: HTTPS protects it on the way, the token decides who gets in.
+  caddy:
+    image: caddy:2
+    command:
+      - caddy
+      - reverse-proxy
+      - --from
+      - "${HUB_DOMAIN:?set it in .env (for example HUB_DOMAIN=hub.example.com), or delete the caddy service from compose.override.yaml}"
+      - --to
+      - hub:8790
+      - --header-down
+      - "Strict-Transport-Security: max-age=31536000"
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - caddy-data:/data        # certificates and their keys
+      - caddy-config:/config
+    depends_on:
+      hub:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # ── 2. Your ssh-agent inside the hub, to add machines with the setup wizard ───────────────────────────────────────
+  # The wizard logs in to a new machine with YOUR identity, through your ssh-agent; the hub never stores your admin key.
+  # You only need it while you add machines. Uncomment the hub block below and keep the one line that fits your
+  # system, then run "docker compose up -d". Comment it out again afterwards and run "docker compose up -d" once more.
+  #
+  # hub:
+  #   environment:
+  #     SSH_AUTH_SOCK: /run/ssh-agent.sock
+  #   volumes:
+  #     # Docker Desktop or OrbStack on a Mac: your Mac's own agent (add your key to it with ssh-add; an agent started
+  #     # in a terminal with "eval $(ssh-agent -s)" is not shared)
+  #     - /run/host-services/ssh-auth.sock:/run/ssh-agent.sock
+  #     # Linux: the agent of the shell that runs docker compose (with "ssh -A" to a server: your laptop's agent)
+  #     # - ${SSH_AUTH_SOCK:?no ssh-agent in this shell}:/run/ssh-agent.sock
+
+volumes:
+  caddy-data:
+  caddy-config:

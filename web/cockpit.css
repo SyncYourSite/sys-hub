@@ -1,0 +1,737 @@
+/* SyS Hub — cockpit, tâches, réglages du projet, arbre Git (étape 2 de la refonte).
+   Chargé après ui.css: mêmes jetons (couleurs, rayons), mêmes couleurs d'équipe (--tc: DEV vert, TEST bleu, SÉCURITÉ rose,
+   HÉBERGEMENT violet). Ambre pointillé = « t'attend », rouge = échec. Les terminaux Claude Code restent sombres dans les
+   deux thèmes, comme le vrai terminal. */
+
+/* ───────────── tâches en parallèle: une couleur par tâche ───────────── */
+/* Ni vert, ni ambre, ni rouge (au travail, t'attend, échec), ni les couleurs des équipes (TEST bleu, SÉCURITÉ rose,
+   HÉBERGEMENT violet): des teintes froides (cyan, magenta, indigo, mauve, bleu ciel) qui diffèrent aussi par leur clarté, pour
+   rester distinctes avec un daltonisme rouge-vert (ΔE2000 ≥ 11 entre deux tâches, deutéranopie et protanopie simulées;
+   ≥ 17 avec les états). La clé de la tâche est toujours écrite à côté. --tg-0: « Sessions » (lancées à la main, sans tâche).
+   Une tâche a la même couleur partout, terminaux compris (toujours sombres): en thème clair, des teintes moyennes, lisibles sur
+   la page (≥ 3:1 sur le blanc, la barre latérale et --panel2, là où sont ses liserés et ses points) comme sur le fond du
+   terminal (≥ 3:1); ΔE2000 ≥ 12 entre deux tâches et ≥ 17 avec les états de la page comme du terminal, deutéranopie et
+   protanopie comprises; ΔE2000 ≥ 12 des couleurs des équipes en vision normale (moins avec un daltonisme: la tâche se lit à
+   sa clé, l'équipe à son nom). Sur la rangée survolée ou choisie de la barre latérale (fond un peu plus sombre), --tg-4 et
+   --tg-5 descendent à 2.8:1: plus sombres, elles se confondraient avec les autres tâches. Le texte des pastilles mêle la
+   teinte à l'encre (≥ 4.5:1 sur la page comme dans la barre de titre d'un terminal, fond teinté compris); dans un terminal,
+   leur point a un liseré clair de sa teinte (≥ 3:1 sur la barre, où il reste parfois seul). test/cockpit.test.ts le vérifie. */
+:root, [data-theme=dark] { --tg-0: #a3a3a3; --tg-1: #52f1f9; --tg-2: #d94ab3; --tg-3: #667efe; --tg-4: #d0a0bf; --tg-5: #08baf8; }
+[data-theme=light] { --tg-0: #737373; --tg-1: #336a74; --tg-2: #a172ac; --tg-3: #5f55a9; --tg-4: #9f8392; --tg-5: #1387fe; }
+.tg0 { --tg: var(--tg-0); } .tg1 { --tg: var(--tg-1); } .tg2 { --tg: var(--tg-2); } .tg3 { --tg: var(--tg-3); } .tg4 { --tg: var(--tg-4); } .tg5 { --tg: var(--tg-5); }
+/* la pastille d'une tâche: un point de sa couleur et sa clé (« ● DEMO-5 »), le titre en info-bulle */
+.tg-chip { display: inline-flex; align-items: center; gap: 5px; flex: none; min-width: 0; max-width: 140px; height: 20px; padding: 0 7px 0 6px; border-radius: 6px;
+  font: 600 10.5px/1 var(--mono); letter-spacing: .02em; white-space: nowrap; cursor: default;
+  color: color-mix(in oklab, var(--tg) 62%, var(--ink)); background: color-mix(in oklab, var(--tg) 13%, transparent); border: 1px solid color-mix(in oklab, var(--tg) 48%, transparent); }
+.tg-chip > i { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--tg); }
+.tw .tg-chip > i { box-shadow: 0 0 0 1px color-mix(in oklab, var(--tg) 55%, var(--ink)); }
+.tg-chip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+/* ───────────── cockpit: grille plein écran ───────────── */
+#app[data-tab=cockpit] #main { overflow: hidden; }
+.ck { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; padding: 14px 18px 16px; }
+.ck-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-height: 34px; }
+.ck-title { display: flex; align-items: baseline; gap: 10px; }
+.ck-title h2 { font-size: 19px; font-weight: 650; letter-spacing: -.02em; }
+.ck-title .sub { color: var(--muted); font-size: 13px; }
+.ck-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+.ck-pills button.bdg { border: 0; cursor: pointer; box-shadow: none !important; }
+.ck-head > button { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; }
+/* --ck-split: la part de hauteur des panneaux du bas (la poignée entre les deux rangées l'écrit; 1 contre 1,25 par défaut).
+   × 100: une rangée seule à grandir (l'autre réduite à ses barres) prend toute la place (une somme de facteurs < 1 n'en
+   prendrait qu'une part) */
+.ck-top { flex: calc((1 - var(--ck-split, .4444)) * 100) 1 0; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 400px); gap: 12px; }
+.ck-bottom { flex: calc(var(--ck-split, .4444) * 100) 1 0; min-height: 0; display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+.ck-panel { min-height: 0; min-width: 0; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); box-shadow: var(--xs-shadow); overflow: hidden; }
+.ck-panel:focus { outline: none; }
+.ck-panel:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+/* l'en-tête d'un panneau: comme la barre de titre d'un terminal (mêmes boutons, mêmes espacements): boutons de fenêtre, icône,
+   titre, sous-titre, puis ses actions à droite. Pas de sélection de texte: le double clic l'agrandit, sans surligner son titre */
+.ck-ph { flex: none; display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 8px 0 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; min-width: 0; user-select: none; }
+/* le focus y va (rouvert, pastille « Panneaux masqués »): la page défile jusqu'à eux avec un peu d'air (petits écrans) */
+.ck-panel, .ck-hid-b { scroll-margin: 12px; }
+.ck-ph > .ico { flex: none; color: var(--muted); }
+.ck-pt { flex: none; font-weight: 650; white-space: nowrap; }
+.ck-ps { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--muted); }
+.ck-pa { flex: none; display: inline-flex; align-items: center; gap: 2px; }
+.ck-ph button.ghost { height: 26px; padding: 0 8px; font-size: 12px; color: var(--muted); }
+.ck-ph button.ghost:hover { color: var(--ink); }
+.ck-pb { flex: 1; min-height: 0; overflow: auto; padding: 10px 12px; }
+.ck-who { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; min-width: 0; overflow: hidden; white-space: nowrap; }
+.ck-ps.ck-who { color: var(--ink); }
+/* les boutons de fenêtre (terminaux et panneaux): toujours en couleur; petits, mais la zone cliquable fait 24 × 24 (WCAG 2.5.8);
+   leur signe (× − +) au survol et au clavier */
+:is(.tw, .ck-ph) .lights { gap: 12px; margin-right: 4px; }
+:is(.tw, .ck-ph) .lights button.lt { position: relative; cursor: pointer; }
+:is(.tw, .ck-ph) .lights button.lt::before { content: ""; position: absolute; inset: -6px; border-radius: 50%; }
+:is(.tw, .ck-ph) .lights .lt { background: var(--c); }
+:is(.tw, .ck-ph) .lights button.lt::after { position: absolute; inset: 0; display: grid; place-items: center; font: 700 9px/1 var(--sans); color: rgb(40 0 0 / 75%); opacity: 0; }
+:is(.tw, .ck-ph) .lights button.lt.r::after { content: "×"; font-size: 11px; }
+:is(.tw, .ck-ph) .lights button.lt.y::after { content: "−"; color: rgb(80 50 0 / 80%); }
+:is(.tw, .ck-ph) .lights button.lt.g::after { content: "+"; color: rgb(0 60 0 / 80%); }
+:is(.tw, .ck-ph) .lights:hover button.lt::after, :is(.tw, .ck-ph) .lights button.lt:focus-visible::after { opacity: 1; }
+/* panneau réduit: sa barre seule (« bar », la rangée rend sa hauteur), ou une colonne étroite à côté d'un voisin ouvert
+   (« rail »: le voisin prend la place); un clic sur la barre le rétablit. Masqué (« hide ») ou caché par un agrandi (« off »): rien */
+.ck-panel:is([data-form=hide], [data-form=off]) { display: none; }
+.ck-panel:is([data-form=rail], [data-form=bar]) > .ck-pb { display: none; }
+.ck-panel:is([data-form=rail], [data-form=bar]) > .ck-ph { cursor: pointer; border-bottom: 0; }
+.ck-panel:is([data-form=rail], [data-form=bar]) > .ck-ph:hover { background: var(--hover); }
+.ck .ck-panel[data-form=bar] { align-self: start; height: auto; min-height: 0; }
+.ck-panel[data-form=rail] > .ck-ph { flex: 1 1 auto; height: auto; flex-direction: column; align-items: center; gap: 10px; padding: 12px 0; }
+.ck-panel[data-form=rail] > .ck-ph .lights { flex-direction: column; margin: 0 0 4px; }
+.ck-panel[data-form=rail] > .ck-ph .ck-pt { writing-mode: vertical-rl; letter-spacing: .02em; }
+.ck-panel[data-form=rail] > .ck-ph :is(.ck-ps, .ck-pa) { display: none; }
+/* agrandi: seul, toute la zone sous l'en-tête du cockpit (Échap, vert ou double clic sur sa barre: rétablir) */
+.ck[data-pmax] { flex: 1 1 0; min-height: 0; }
+.ck[data-pmax=flow] > .ck-bottom, .ck[data-pmax=flow] .ck-terms, .ck[data-pmax]:not([data-pmax=flow]) > .ck-top { display: none; }
+.ck[data-pmax] > :is(.ck-top, .ck-bottom) { flex: 1 1 0; height: auto; min-height: 0; }
+.ck .ck-panel[data-form=max] { height: auto; min-height: 0; grid-column: 1 / -1; animation: ckGrow .16s ease-out; }
+@keyframes ckGrow { from { opacity: .5; transform: scale(.985); } }
+/* tous les panneaux du bas réduits: la rangée ne garde que leurs barres; tous masqués: plus de rangée */
+.ck-bottom.flat { flex: none; }
+.ck-bottom.empty { display: none; }
+/* « Panneaux masqués : Code · Git », dans l'en-tête du cockpit: un clic rouvre le panneau */
+.ck-hid { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+.ck-hid-l { white-space: nowrap; margin-right: 1px; }
+.ck-hid button.ck-hid-b { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px 0 8px; border: 1px dashed var(--line2); border-radius: 999px; font-size: 12px; color: var(--ink); }
+.ck-hid button.ck-hid-b:hover { border-style: solid; border-color: var(--muted); }
+.ck-hid-b .ico { width: 13px; height: 13px; color: var(--muted); }
+/* la poignée entre la rangée du haut (terminaux, Workflow) et celle du bas: dans l'espace de 12 px qui les sépare */
+.ck-split { flex: none; position: relative; z-index: 2; height: 12px; margin: -12px 0; cursor: row-resize; touch-action: none; border-radius: 6px; }
+.ck-split::before { content: ""; position: absolute; left: 50%; top: 50%; width: 44px; height: 4px; margin: -2px 0 0 -22px; border-radius: 4px; background: var(--line2); transition: background-color .15s, width .15s, margin .15s; }
+.ck-split:hover::before, .ck-split:focus-visible::before, .ck.resizing .ck-split::before { width: 72px; margin-left: -36px; background: var(--muted); }
+.ck.resizing, .ck.resizing * { cursor: row-resize !important; user-select: none; }
+.ck-empty { padding: 14px 4px; }
+.ck-tick { flex: 1 1 0; display: flex; gap: 6px; align-items: center; min-width: 0; overflow: hidden; }      /* se coupe au lieu de faire sauter l'en-tête */
+.tick { display: inline-flex; align-items: center; gap: 6px; height: 26px; max-width: 280px; padding: 0 9px; border-radius: 999px; font-size: 11.5px; white-space: nowrap;
+  border: 1px solid color-mix(in oklab, var(--tc, var(--line2)) 45%, transparent); background: color-mix(in oklab, var(--tc, var(--panel2)) 10%, var(--panel)); animation: tickIn .35s ease-out; }
+.tick b { font-family: var(--mono); font-size: 11px; color: color-mix(in oklab, var(--tc, var(--ink)) 72%, var(--ink)); }
+.tick span { overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+.tick .ico { color: var(--tc, var(--muted)); }
+@keyframes tickIn { from { opacity: 0; transform: translateY(-6px) scale(.97); } }
+
+/* ───────────── terminaux Claude Code ───────────── */
+/* --tw-row: la hauteur d'une rangée de terminaux. Avec des lignes pleine largeur (en-têtes de tâche, « + N autres », terminaux
+   fermés), cockpit.js écrit les rangées une à une (grid-template-rows): ces lignes-là prennent leur hauteur, pas celle d'un terminal.
+   --tw-min: la largeur minimale d'un terminal; cockpit.js en déduit le nombre de colonnes et écrit les pistes (grid-template-columns)
+   pour que la dernière rangée d'une tâche se partage à parts égales. */
+.ck-terms { --tw-row: minmax(250px, 1fr); --tw-min: 300px; container: terms / inline-size; min-height: 0; min-width: 0; overflow: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(var(--tw-min), 1fr)); grid-auto-rows: var(--tw-row); gap: 12px; align-content: stretch; padding: 3px; margin: -3px; }
+.ck-terms.has-max .tw:not(.max), .ck-terms.has-max .tw-more, .ck-terms.has-max .tw-closed, .ck-terms.has-max .tw-gh { display: none; }
+/* agrandi: le terminal prend toute la zone, pas plus (l'invite reste visible); il défile à l'intérieur */
+.ck-terms.has-max { grid-auto-rows: minmax(0, 1fr); }
+.tw.max { grid-column: 1 / -1; }
+.tw {
+  /* toujours sombre: un vrai terminal */
+  --bg: #0f0f10; --panel: #18181a; --panel2: #222225; --field: #0c0c0d; --feed: #0f0f10; --ink: #ecebe8; --muted: #9b9a97;
+  --line: rgb(255 255 255 / 8%); --line2: rgb(255 255 255 / 14%); --ok: #34d399; --bad: #f87171; --wait: #fbbf24; --volt: #a78bfa; --hover: rgb(255 255 255 / 6%);
+  --hover2: rgb(255 255 255 / 9%); --win: var(--bg); --ring: #6b6b6b; --focus: #a3a3a3; --accent: #ecebe8; --accent-ink: #18181a; --wait-ink: #1d1300; color-scheme: dark; color: var(--ink);
+  position: relative; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+  background: var(--bg); border: 1px solid #2a2a2d; border-radius: 11px; box-shadow: 0 1px 0 rgb(255 255 255 / 4%) inset, 0 10px 28px rgb(0 0 0 / 28%);
+  transition: box-shadow .2s, border-color .2s;
+}
+[data-theme=light] .tw { border-color: #d8d8dc; box-shadow: 0 10px 30px rgb(20 20 30 / 16%); }
+/* les teintes des tâches (--tg-*) ne changent pas dans le terminal: celles du thème, comme sur la page */
+/* sa tâche: un liseré de sa couleur sur le bord gauche (au-dessus du cadre « t'attend » ou « échec », qui restent) */
+.tw.has-tg::after { content: ""; position: absolute; z-index: 3; left: 0; top: 0; bottom: 0; width: 3px; background: var(--tg); pointer-events: none; }
+.tw-tg { flex: none; display: flex; min-width: 0; }
+/* « ↻ contexte »: la session continue la précédente de cet agent (détails en info-bulle) */
+.tw-ctx { flex: none; display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border-radius: 6px; font-size: 11px; color: var(--muted); border: 1px dashed var(--line2); cursor: help; white-space: nowrap; }
+/* fermeture automatique: il s'efface, les autres terminaux se replacent */
+.tw.closing { opacity: 0; transform: scale(.97); transition: opacity .2s ease, transform .2s ease; pointer-events: none; }
+.tw-bar { flex: none; height: 36px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 12px; background: linear-gradient(#1f1f22, #19191b); border-bottom: 1px solid #2a2a2d; font-size: 12px; user-select: none; min-width: 0; overflow: hidden; }
+.tw .lights .lt.off { background: #3a3a3d; }
+.tw-av { flex: none; width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center; color: var(--tc, var(--ink)); background: color-mix(in oklab, var(--tc, #888) 22%, transparent); }
+.tw-av .ico { width: 12px; height: 12px; }
+/* le nom de l'agent n'est jamais coupé: la sous-ligne prend la place libre et se coupe la première (l'espaceur ne grandit plus),
+   puis les pastilles se resserrent (data-fit, plus bas) */
+.tw-name { flex: none; font-family: var(--mono); font-size: 12px; font-weight: 700; letter-spacing: .04em; color: var(--ink); white-space: nowrap; }
+.tw-sub { min-width: 0; flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-family: var(--mono); font-size: 11px; }
+.tw-sub + .grow { flex: none; }
+/* barre trop étroite (cockpit.js mesure, data-fit): 1 « ↻ contexte » → « ↻ »; 2 espacements serrés; 3 la tâche → son point et sa
+   clé courte (« #8 »); 4 sans l'icône de l'agent; 5 la tâche → son point seul (sa clé: info-bulle, liseré et en-tête du groupe);
+   6 espacements au plus serré; 7 sans « ↻ » (info-bulle du nom, nom du terminal); 8 sans la pastille (la couleur de la tâche:
+   le liseré du terminal; sa clé: l'en-tête du groupe, l'info-bulle du nom, le nom du terminal). L'état garde son mot jusque-là;
+   9, en dernier recours (nom très long): son point (au travail, t'attend) ou son signe (✓ ■ ✗), le mot restant pour les
+   lecteurs d'écran et en info-bulle */
+.tw[data-fit~="1"] .tw-ctx { padding: 0 6px; }
+.tw[data-fit~="1"] .tw-ctx .lb { display: none; }
+.tw[data-fit~="2"] .tw-bar { gap: 6px; padding: 0 6px 0 10px; }
+.tw[data-fit~="2"] .tw-bar .lights { gap: 9px; margin-right: 2px; }
+/* la clé entière reste lue par les lecteurs d'écran (cachée à l'œil seulement); « #8 » n'est que pour l'œil (texte de
+   remplacement vide; sans cette syntaxe, la première déclaration vaut) */
+.tw[data-fit~="3"] .tw-tg .tg-chip { position: relative; padding: 0 6px 0 5px; gap: 4px; }
+.tw[data-fit~="3"] .tw-tg .tg-chip > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.tw[data-fit~="3"] .tw-tg .tg-chip::after { content: attr(data-short); content: attr(data-short) / ""; }
+.tw[data-fit~="4"] .tw-av { display: none; }
+.tw[data-fit~="5"] .tw-tg .tg-chip { padding: 0 5px; }
+.tw[data-fit~="5"] .tw-tg .tg-chip::after { content: none; }
+.tw[data-fit~="6"] .tw-bar { gap: 4px; padding-right: 4px; }
+.tw[data-fit~="6"] .tw-st .bdg { padding: 0 5px; gap: 4px; }
+.tw[data-fit~="7"] .tw-ctx { display: none; }
+.tw[data-fit~="8"] .tw-tg { display: none; }
+.tw[data-fit~="9"] .tw-st .bdg { padding: 0 5px; gap: 0; }
+.tw[data-fit~="9"] .tw-st .bdg .bt { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.tw[data-fit~="9"] .tw-st .bdg[data-mark]::before { content: attr(data-mark); font-weight: 700; }
+/* la sous-tâche d'un dev d'équipe, sur sa ligne sous la barre de titre: seulement dans un terminal étroit (voir @container tw),
+   où la barre n'a plus la place de l'écrire */
+.tw-part { display: none; flex: none; align-items: center; min-width: 0; height: 22px; padding: 0 12px 0 14px; font: 11px/1 var(--mono); white-space: nowrap; overflow: hidden;
+  color: color-mix(in oklab, var(--ink) 85%, var(--muted)); background: #161618; border-bottom: 1px solid #2a2a2d; }
+.tw-part::before { content: "↳"; flex: none; margin-right: 6px; color: var(--muted); }
+.tw-part .pt { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tw-part .pn { flex: none; color: var(--muted); white-space: pre; }    /* « · dev-hub »: l'espace du début reste */
+.tw-res { flex: none; display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 6px; font-size: 11px; color: var(--ink);
+  background: color-mix(in oklab, var(--tc, #888) 16%, transparent); border: 1px solid color-mix(in oklab, var(--tc, #888) 40%, transparent); max-width: 150px; }
+.tw-res span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tw-res .ico { width: 12px; height: 12px; color: var(--tc, var(--ink)); }
+.tw-res.bump { animation: resBump .7s ease-out; }
+@keyframes resBump { 0% { transform: scale(1); box-shadow: 0 0 0 0 color-mix(in oklab, var(--tc, #888) 60%, transparent); } 30% { transform: scale(1.08); } 100% { transform: scale(1); box-shadow: 0 0 0 8px transparent; } }
+.tw-st { flex: none; display: flex; }
+.tw { container: tw / inline-size; }
+.tw-name .nm-s { display: none; }
+/* terminal étroit: un nom long se raccourcit (« APP. TEST »), la sous-tâche d'un dev d'équipe passe sur sa propre ligne (rôle et
+   serveur: info-bulle et nom du terminal); les pastilles de la barre se resserrent selon la place mesurée (data-fit, plus haut) */
+@container tw (max-width: 400px) {
+  .tw-sub { display: none; } .tw-sub + .grow { flex: 1; }
+  .tw:not(.min) > .tw-part:not(.hidden) { display: flex; }
+  .tw-name .nm-l { display: none; } .tw-name .nm-s { display: inline; }
+  .tw-status:has(.tw-auto:not(.hidden)) .what .tw-x { display: none; }   /* « se ferme dans … » à la place du coût et du contexte */
+}
+.tw-status .tw-res { margin-left: auto; height: 20px; font-family: var(--sans); max-width: 45%; }
+.tw-btn { flex: none; width: 26px; height: 26px; padding: 0; display: grid; place-items: center; color: var(--muted); border-radius: 6px; }
+.tw-btn:hover { color: var(--ink); background: var(--hover); }
+.tw-body.feed.cc { flex: 1; min-height: 0; overflow: auto; padding: 10px 14px 6px; background: var(--bg); font-size: 12px; }
+.tw-body .cc-turn { border-left: 2px solid color-mix(in oklab, var(--tc, #888) 60%, transparent); padding-left: 10px; margin-bottom: 8px; }
+/* --win: le fond de la zone, repris par la barre collante des boutons d'autorisation (.apr-btns) */
+.tw-acts { flex: none; padding: 10px 14px; border-top: 1px dashed color-mix(in oklab, var(--wait) 60%, transparent); --win: color-mix(in oklab, var(--wait) 7%, var(--bg)); background: var(--win); max-height: 45%; overflow: auto; }
+.tw-acts .q { font-weight: 600; margin-bottom: 4px; }
+.tw-acts button { font-size: 12px; }
+.tw-in { flex: none; }
+.tw-status { flex: none; display: flex; align-items: center; gap: 7px; padding: 5px 14px 3px; font: 12px/1.4 var(--mono); color: var(--muted); background: var(--bg); min-width: 0; }
+.tw-status .what { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tw-status.work .what { color: var(--claude); }
+.tw-status .el { flex: none; color: var(--muted); }
+.tw-status .el::before { content: "("; } .tw-status .el::after { content: ")"; }
+.tw-status .spin { flex: none; color: var(--claude); display: inline-block; animation: ccSpin 1.6s ease-in-out infinite; }
+@keyframes ccSpin { 0% { transform: rotate(0) scale(1); opacity: 1; } 50% { transform: rotate(90deg) scale(.82); opacity: .65; } 100% { transform: rotate(180deg) scale(1); opacity: 1; } }
+.tw-status.wait { color: #fcd34d; } .tw-status .dotw { color: var(--wait); animation: pulse 1s ease-in-out infinite; }
+.tw-status .ok { color: var(--ok); } .tw-status .bad { color: var(--bad); } .tw-status .stopped { color: var(--muted); font-size: 10px; }
+/* agent fini: « se ferme dans 5 s » et « Garder », discrets, au bout de la ligne d'état */
+.tw-auto { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 8px; font: 11px/1 var(--sans); color: var(--muted); }
+.tw-cd { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tw-cd:empty { display: none; }
+button.tw-keep { height: 20px; padding: 0 8px; font: 500 11px/1 var(--sans); color: var(--ink); border: 1px solid var(--line2); border-radius: 6px; }
+button.tw-keep:hover { border-color: var(--muted); }
+.tw .act-q > .row:last-child { display: none; }          /* la réponse s'écrit dans l'invite du terminal */
+.tw .act-q .row button { height: 28px; }
+.tw .composer { padding: 8px 10px 10px; gap: 0; background: #131315; border-top: 1px solid #26262a; }
+.tw .cmp-top, .tw .cmp-how { display: none; }
+.tw .cmp-row { background: var(--field); border-color: #2c2c30; border-radius: 8px; }
+.tw .cmp-row:focus-within { border-color: color-mix(in oklab, var(--tc, #888) 70%, #fff 0%); box-shadow: 0 0 0 3px color-mix(in oklab, var(--tc, #888) 22%, transparent); }
+.tw .cmp-gt { color: var(--claude); font-weight: 700; }
+.tw .composer[data-mode=answer] .cmp-row { border-color: var(--wait); }
+.tw .composer[data-mode=none] .cmp-row, .tw .composer[data-mode=approval] .cmp-row { opacity: .55; }
+.tw .composer.cmp-off .cmp-row { display: none; }
+.tw .cmp-go { height: 28px; padding: 0 12px; font-size: 12px; }
+/* états: au travail = liseré animé; t'attend = cadre ambre pointillé (le cadre pointillé du croquis); échec = bord rouge */
+.tw.s-work::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 2px; z-index: 2; background: linear-gradient(90deg, transparent, var(--tc, var(--ok)), transparent); background-size: 50% 100%; background-repeat: no-repeat; animation: twScan 1.8s linear infinite; }
+@keyframes twScan { from { background-position: -50% 0; } to { background-position: 150% 0; } }
+.tw.s-wait { border: 2px dashed #fbbf24; animation: twAttn 1.6s ease-in-out infinite; }
+@keyframes twAttn { 50% { box-shadow: 0 0 0 4px rgb(245 158 11 / 24%), 0 10px 28px rgb(0 0 0 / 28%); } }
+.tw.s-fail { border-color: #7f1d1d; }
+.tw.s-done .tw-name { color: var(--muted); }
+.tw.focus { box-shadow: 0 0 0 2px color-mix(in oklab, var(--tc, #888) 75%, transparent), 0 10px 28px rgb(0 0 0 / 28%); }
+.tw.flash { animation: twFlash 1.1s ease-out 1; }
+@keyframes twFlash { 0% { box-shadow: 0 0 0 0 color-mix(in oklab, var(--tc, #fff) 85%, transparent); } 100% { box-shadow: 0 0 0 14px transparent; } }
+.tw.min { align-self: start; }
+.tw.min .tw-body, .tw.min .tw-acts, .tw.min .tw-in { display: none; }
+.tw.min .tw-bar { border-bottom: 0; }
+/* terminal vide: accueil façon Claude Code */
+.tw.empty { grid-column: 1 / -1; padding: 0; }
+.tw-hello { display: flex; flex-direction: column; gap: 14px; padding: 18px 18px 10px; }
+.hello-box { border: 1px solid color-mix(in oklab, var(--claude) 70%, transparent); border-radius: 8px; padding: 12px 14px; display: flex; flex-direction: column; gap: 4px; max-width: 640px; }
+.hello-t { font-size: 13px; }
+.claude-c { color: var(--claude); font-weight: 700; }
+.hello-tips { display: flex; flex-direction: column; gap: 6px; color: var(--muted); }
+.hello-tips b { color: var(--ink); }
+.hello-tips .cc-gt { color: var(--claude); }
+.tw-more, .tw-closed { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+/* terminaux fermés, à rouvrir: « Terminés : ✓ DEV-1 ● DEMO-5 » puis « Fermés : » (l'agent continue); la pastille de sa tâche */
+.tw-tray { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-right: 10px; }
+.tw-closed button, .tw-more button { display: inline-flex; align-items: center; gap: 6px; }
+.tw-closed button { color: var(--ink); }
+.tw-closed .tg-chip, .tw-more .tg-chip { height: 17px; padding: 0 5px; font-size: 10px; }
+.tw-mk { font-size: 11px; line-height: 1; } .tw-mk.ok { color: var(--ok); } .tw-mk.bad { color: var(--bad); } .tw-mk.work { color: var(--ok); } .tw-mk.stopped { color: var(--muted); font-size: 9px; }
+/* en-tête d'une tâche (dès deux tâches dans la grille): sa couleur, sa clé, son titre, son workflow, ses agents; un clic l'ouvre */
+button.tw-gh { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; min-width: 0; height: 30px; margin-top: 2px; padding: 0 10px 0 0; border-radius: 8px;
+  font-size: 12.5px; text-align: left; color: var(--ink); }
+button.tw-gh:first-child { margin-top: 0; }
+button.tw-gh:hover { color: var(--ink); background: var(--hover); }
+.tw-gh-bar { flex: none; align-self: stretch; width: 4px; margin: 4px 2px 4px 0; border-radius: 4px; background: var(--tg); }
+.tw-gh-k { flex: none; font: 700 12px/1 var(--mono); letter-spacing: .02em; color: color-mix(in oklab, var(--tg) 75%, var(--ink)); }
+.tw-gh-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.tw-gh-k.long { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 12.5px/1.2 var(--sans); letter-spacing: 0; }
+.tw-gh-t.muted { font-weight: 400; }
+.tw-gh .grow { min-width: 8px; }
+.tw-gh-wf { flex: 0 1 auto; min-width: 0; display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--muted); }
+.tw-gh-wf span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 11px; }
+.tw-gh-n { flex: none; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.tw-gh .bdg { flex: none; }
+.tw-gh > .ico:last-child { flex: none; width: 13px; height: 13px; color: var(--muted); }
+@container terms (max-width: 560px) { .tw-gh-wf { display: none; } }
+@container terms (max-width: 420px) { .tw-gh-n { display: none; } }
+
+/* ───────────── carte du workflow ───────────── */
+.fl { display: flex; align-items: stretch; gap: 0; min-width: 0; overflow-x: auto; padding-bottom: 2px; }
+.fl-col { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.fl-t { font-size: 10px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fl-link { flex: none; width: 16px; display: flex; align-items: center; justify-content: center; }
+.fl-link span { position: relative; display: block; width: 100%; height: 2px; border-radius: 2px; background: var(--line2); }
+.fl-link span::after { content: ""; position: absolute; right: -1px; top: -3px; border: 4px solid transparent; border-left: 5px solid var(--line2); border-right: 0; }
+.fl-link.on span { background: repeating-linear-gradient(90deg, var(--wait) 0 6px, transparent 6px 10px); background-size: 20px 2px; animation: flFlow .8s linear infinite; }
+.fl-link.on span::after { border-left-color: var(--wait); }
+@keyframes flFlow { to { background-position: 20px 0; } }
+.fs { position: relative; display: flex; flex-direction: column; gap: 6px; padding: 8px 9px; border: 1px solid var(--line2); border-radius: 9px; background: color-mix(in oklab, var(--panel2) 45%, var(--panel)); min-width: 0; }
+.fs.busy { border-color: color-mix(in oklab, var(--ok) 45%, var(--line2)); }
+.fs.attn { border: 1.5px dashed var(--wait); }
+.fs-h { display: flex; align-items: center; gap: 6px; font-size: 12px; min-width: 0; }
+.fs-h b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fs-attn { margin-left: auto; color: var(--wait); font-size: 13px; line-height: 1; animation: pulse 1.2s ease-in-out infinite; }
+.fs-roles { display: flex; gap: 4px; flex-wrap: wrap; }
+.fr { font-size: 10.5px; font-weight: 700; letter-spacing: .02em; padding: 1px 5px; border-radius: 4px; color: var(--muted); background: var(--panel2); white-space: nowrap; }
+.fr.dev { color: color-mix(in oklab, var(--t-dev) 72%, var(--ink)); background: color-mix(in oklab, var(--t-dev) 14%, transparent); }
+.fr.test { color: color-mix(in oklab, var(--t-test) 72%, var(--ink)); background: color-mix(in oklab, var(--t-test) 14%, transparent); }
+.fr.sec { color: color-mix(in oklab, var(--t-sec) 72%, var(--ink)); background: color-mix(in oklab, var(--t-sec) 14%, transparent); }
+.fr.host { color: color-mix(in oklab, var(--t-host) 72%, var(--ink)); background: color-mix(in oklab, var(--t-host) 14%, transparent); }
+.fs-bots { display: flex; gap: 4px; flex-wrap: wrap; }
+.fs-idle { font-size: 11px; color: var(--muted); }
+button.fb { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 7px 0 5px; border-radius: 999px; font: 600 10.5px/1 var(--mono); letter-spacing: .02em;
+  color: color-mix(in oklab, var(--tc, var(--ink)) 72%, var(--ink)); background: color-mix(in oklab, var(--tc, #888) 14%, var(--panel)) !important; border: 1px solid color-mix(in oklab, var(--tc, #888) 45%, transparent); box-shadow: none !important; }
+button.fb .ico { width: 11px; height: 11px; }
+button.fb.s-work { animation: ring 1.6s ease-out infinite; }
+button.fb.s-work .ico { animation: botBob 1.2s ease-in-out infinite; }
+button.fb.s-wait { color: color-mix(in oklab, var(--wait) 75%, var(--ink)); border: 1px dashed var(--wait); animation: twAttn 1.6s ease-in-out infinite; }
+button.fb.s-done, button.fb.s-idle { opacity: .6; }
+button.fb .fb-tg { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--tg); margin-right: 1px; }   /* sa tâche (plusieurs en même temps) */
+.wf-h .tk-key.wf-tg { display: inline-flex; align-items: center; gap: 5px; color: color-mix(in oklab, var(--tg) 72%, var(--ink)); font-weight: 600; }
+.wf-h .tk-key.wf-tg::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--tg); }
+.fapp { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 7px; border-radius: 6px; font-size: 11px; color: var(--t-host); border: 1px solid color-mix(in oklab, var(--t-host) 40%, transparent); }
+.wf-list { margin-top: 12px; padding-top: 4px; border-top: 1px solid var(--line); display: flex; flex-direction: column; }
+.wf-strip { padding: 8px 0; display: flex; flex-direction: column; gap: 7px; }
+.wf-strip + .wf-strip { border-top: 1px dashed var(--line); }
+.wf-h { display: flex; align-items: center; gap: 7px; font-size: 12.5px; min-width: 0; }
+.wf-h b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.wf-h .tk-key { flex: none; }
+.wf-steps { display: flex; gap: 3px; flex-wrap: wrap; align-items: center; }
+.wst-arrow { width: 10px; height: 1px; background: var(--line2); position: relative; flex: none; }
+.wst-arrow::after { content: ""; position: absolute; right: -1px; top: -3px; border: 3.5px solid transparent; border-left: 4px solid var(--line2); border-right: 0; }
+.wst-arrow.on { background: var(--ok); } .wst-arrow.on::after { border-left-color: var(--ok); }
+.wst .wst-n { font-variant-numeric: tabular-nums; color: var(--muted); margin-left: 1px; }
+.wst { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 6px; font-size: 11px; background: var(--panel2); color: var(--muted); }
+.wst i { width: 7px; height: 7px; border-radius: 50%; background: var(--line2); }
+.wst.done i { background: var(--ok); } .wst.done { color: var(--ink); }
+.wst.running i, .wst.starting i, .wst.pending i, .wst.merging i { background: var(--ok); animation: pulse 1.2s ease-in-out infinite; }
+.wst.running, .wst.starting, .wst.merging { color: var(--ink); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--ok) 50%, transparent); }
+.wst.waiting_human i, .wst.waiting_gate i, .wst.waiting i { background: var(--wait); animation: pulse 1.2s ease-in-out infinite; }
+.wst.waiting_human, .wst.waiting_gate { color: var(--ink); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--wait) 60%, transparent); }
+.wst.failed i, .wst.lost i { background: var(--bad); }
+.wst.skip { opacity: .55; text-decoration: line-through; }
+.fl-legend { margin-top: 10px; display: flex; gap: 12px; font-size: 11px; color: var(--muted); }
+.fl-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.fl-legend .lg { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }     /* .lg seul: la légende de la page Projets (style.css) */
+.fl-legend .lg.work { background: var(--ok); } .fl-legend .lg.wait { background: var(--wait); } .fl-legend .lg.done { background: var(--muted); }
+
+/* ───────────── tâches: cartes, tableau, mini-tableau du cockpit ───────────── */
+.tk { position: relative; display: flex; flex-direction: column; gap: 6px; padding: 9px 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--panel); box-shadow: var(--xs-shadow); cursor: pointer; min-width: 0; transition: border-color .15s, transform .15s; }
+.tk:hover { border-color: var(--line2); }
+.tk:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.tk.live { border-left: 3px solid var(--tc, var(--ok)); padding-left: 8px; }
+.tk.attn { border: 1.5px dashed var(--wait); }
+.tk.blocked { background: color-mix(in oklab, var(--bad) 6%, var(--panel)); }
+.tk.dragging { opacity: .4; border-style: dashed; box-shadow: none; }
+.tk-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.tk-key { font-family: var(--mono); font-size: 10.5px; color: var(--muted); letter-spacing: .02em; white-space: nowrap; }
+.tk-sub { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--muted); }
+.tk-title { font-size: 13px; font-weight: 550; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+.tk-blocked { display: flex; gap: 5px; align-items: flex-start; font-size: 11.5px; color: var(--bad); }
+.tk-blocked span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.tk-agent { display: flex; align-items: center; gap: 5px; font-size: 11.5px; min-width: 0; flex-wrap: wrap; }
+.tk-agent:not(:has(.tk-act)) { flex-wrap: nowrap; }      /* une seule ligne: les noms se coupent (…), le point d'état reste au bout */
+.tk-agent b { font-weight: 600; white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tk-avs { display: inline-flex; flex: none; }
+.tk-rev { display: flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; color: var(--t-review); }
+.tk-rev .ico { width: 12px; height: 12px; }
+.tk-avs .tk-av + .tk-av { margin-left: -5px; box-shadow: 0 0 0 2px var(--panel); }
+.gv-ag { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--ok); }
+.gv-ag.bad { background: var(--wait); animation: pulse .9s ease-in-out infinite; }
+.gv-more { font-size: 11px; color: var(--muted); padding: 0 4px; }
+.tk-agent .muted { white-space: nowrap; }
+/* nom du serveur trop long: c'est lui qui se coupe (…), jamais le nom du dev ni le point d'état */
+.tk-agent > .muted { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tk-agent:has(> .muted) b { flex: none; }
+.tk-av { flex: none; width: 18px; height: 18px; border-radius: 5px; display: inline-grid; place-items: center; color: var(--tc, var(--ink)); background: color-mix(in oklab, var(--tc, #888) 18%, transparent); }
+.tk-av .ico { width: 11px; height: 11px; }
+.tk-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+.tk-dot.work { background: var(--ok); animation: pulse 1.3s ease-in-out infinite; }
+.tk-dot.wait { background: var(--wait); animation: pulse .9s ease-in-out infinite; }
+.tk-act { flex-basis: 100%; color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tk-foot { display: flex; gap: 10px; min-width: 0; font-size: 11px; color: var(--muted); }
+.tk-br, .tk-wf { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.tk-br span, .tk-wf span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 10.5px; }
+.tk-br { flex: 1 1 auto; } .tk-wf { flex: 0 1 auto; }
+.kb-pill { width: 8px; height: 8px; border-radius: 50%; flex: none; display: inline-block; background: var(--muted); }
+.kb-pill.doing { background: var(--t-dev); } .kb-pill.test { background: var(--t-test); } .kb-pill.review { background: var(--t-host); } .kb-pill.done { background: var(--line2); }
+.kb-n { font-size: 11px; font-weight: 600; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; display: inline-grid; place-items: center; background: var(--panel2); color: var(--muted); }
+.tk-new-in { width: 100%; height: 34px; border: 1px dashed var(--line2); background: transparent; border-radius: 8px; padding: 0 10px; font-size: 12.5px; }
+.tk-new-in:focus { border-style: solid; background: var(--field); }
+
+/* mini-tableau du cockpit */
+.mb { height: 100%; display: grid; grid-template-columns: repeat(3, minmax(128px, 1fr)) 40px; gap: 8px; min-width: 440px; }
+.mb .kb-empty { padding: 8px 4px; font-size: 11.5px; }
+.mb-col { min-height: 0; display: flex; flex-direction: column; gap: 6px; padding: 6px; border-radius: 9px; background: color-mix(in oklab, var(--panel2) 50%, transparent); }
+.mb-h { display: flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; padding: 2px 2px 0; }
+.mb-h .kb-n { margin-left: auto; }
+.mb-list { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 6px; padding: 4px; margin: -4px; }   /* 4 px d'air: le contour du focus n'est pas coupé */
+.mb-list .tk { padding: 7px 8px; gap: 4px; }
+.mb-list .tk-title { font-size: 12px; -webkit-line-clamp: 2; }
+.mb-list .tk-new-in { height: 30px; font-size: 12px; }
+button.mb-col.done, .kb-fold { display: flex; flex-direction: column; align-items: center; justify-content: flex-start; gap: 8px; padding: 10px 0; border: 1px solid var(--line) !important; border-radius: 9px; background: color-mix(in oklab, var(--panel2) 50%, transparent) !important; color: var(--muted); box-shadow: none !important; cursor: pointer; }
+.kb-vt { writing-mode: vertical-rl; font-size: 12px; font-weight: 600; letter-spacing: .04em; }
+button.mb-col.done:hover, .kb-fold:hover { color: var(--ink); border-color: var(--line2) !important; }
+.kb-fold:focus-visible { outline-offset: -2px; }      /* la colonne repliée touche le bord du tableau, qui défile: contour à l'intérieur */
+
+/* page Tâches */
+.tasks-page { padding-bottom: 16px; }
+.tasks-page .page-head .sub { order: 0; flex-basis: auto; margin: 2px 0 0; }
+.tk-search { width: 220px; height: 32px; }
+.tasks-page .page-head > button { display: inline-flex; align-items: center; gap: 6px; height: 32px; }
+.kanban { flex: 1; min-height: 420px; display: flex; gap: 12px; overflow-x: auto; padding-bottom: 6px; }
+.kb-col { flex: 1 1 260px; min-width: 240px; max-width: 380px; min-height: 0; display: flex; flex-direction: column; border-radius: 12px; background: color-mix(in oklab, var(--panel2) 45%, transparent); border: 1px solid var(--line); }
+.kb-col.collapsed { flex: 0 0 52px; min-width: 52px; background: transparent; border: 0; }
+.kb-col.collapsed .kb-fold { height: 100%; width: 100%; }
+.kb-h { display: flex; align-items: center; gap: 8px; padding: 10px 12px 8px; font-size: 13px; }
+.kb-list { flex: 1; min-height: 80px; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 4px 10px 12px; margin-top: -2px; border-radius: 0 0 12px 12px; transition: background .15s; }
+.kb-list.over { background: color-mix(in oklab, var(--volt) 7%, transparent); }
+.kb-empty { font-size: 12px; color: var(--muted); padding: 10px 4px; text-align: center; border: 1px dashed var(--line); border-radius: 8px; }
+.tk-drop { height: 3px; border-radius: 3px; background: var(--volt); margin: -2px 0; }
+
+/* panneau d'une tâche (tiroir) */
+.tp { display: flex; flex-direction: column; gap: 12px; padding: 4px 2px; }
+.tp-meta select { height: 30px; font-size: 12.5px; }
+.tp-meta .danger { color: var(--bad); }
+.tp-title { font-size: 17px; font-weight: 650; height: auto; padding: 6px 8px; border-color: transparent; background: transparent; }
+.tp-title:hover { border-color: var(--line2); }
+.tp-desc { min-height: 92px; font-size: 13px; }
+.tp-sec { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: color-mix(in oklab, var(--panel2) 30%, var(--panel)); }
+.tp-sec h4 { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; }
+.tp-sec .row select { flex: 1; min-width: 160px; height: 32px; }
+.tp-sec .row button, .tp-git button { display: inline-flex; align-items: center; gap: 6px; }
+.tp-agent { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; border-left: 3px solid var(--tc, var(--ok)); background: var(--panel); }
+.tp-agent.attn { border: 1.5px dashed var(--wait); }
+.tp-agent .muted { font-size: 12px; }
+.tp-br { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); font-size: 12.5px; }
+.tp-subs { display: flex; flex-direction: column; gap: 4px; }
+.tp-sub { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 7px; font-size: 12.5px; background: var(--panel); border: 1px solid var(--line); }
+.tp-sub.s-done .grow { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--line2); }
+
+/* ───────────── code en direct ───────────── */
+.cv { height: 100%; min-height: 0; display: grid; grid-template-columns: minmax(120px, 38%) minmax(0, 1fr); gap: 8px; }
+.cv-tree { min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 1px; font-size: 12px; }
+.cv-f { display: flex; align-items: center; gap: 5px; padding: 4px 6px; border-radius: 6px; min-width: 0; color: var(--muted); }
+.cv-f.on { background: var(--hover2); color: var(--ink); }
+.cv-f .ico { flex: none; width: 12px; height: 12px; }
+.cv-n { font-weight: 550; color: var(--ink); white-space: nowrap; }
+.cv-d { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; direction: rtl; text-align: left; }
+.cv-d bdi { direction: ltr; unicode-bidi: isolate; }      /* le début du chemin se coupe, « .hub » reste « .hub » */
+/* l'éditeur reste sombre comme les terminaux: ses jetons aussi (sinon le diff se mélange à l'encre du thème clair) */
+.cv-ed { min-height: 0; min-width: 0; display: flex; flex-direction: column; border: 1px solid #2a2a2d; border-radius: 8px; overflow: hidden; background: #0f0f10; color: #ecebe8; color-scheme: dark;
+  --ink: #ecebe8; --muted: #9b9a97; --line: rgb(255 255 255 / 8%); --line2: rgb(255 255 255 / 14%); }
+.cv-tab { flex: none; display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; font-size: 11.5px; background: #19191b; border-bottom: 1px solid #2a2a2d; min-width: 0; }
+.cv-tab span:not(.bdg) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); }
+.cv-tab .bdg.outline { color: #ecebe8; border-color: #3a3a3d; }
+.cv-ed .dv-patch { flex: 1; margin: 0; border: 0; border-radius: 0; background: transparent; }
+
+/* ───────────── arbre Git (comme le graphe de VS Code) ───────────── */
+/* teintes des lignes: gv-c0 la base (couloir 0, bleu), gv-c1 à gv-c5 les branches (sarcelle, violet, rose, vert, orange:
+   bien distinctes entre elles et du bleu); plus foncées en thème clair (contraste) */
+.gv-c0 { --gv: #60a5fa; } .gv-c1 { --gv: #2dd4bf; } .gv-c2 { --gv: #c084fc; } .gv-c3 { --gv: #f472b6; } .gv-c4 { --gv: #a3e635; } .gv-c5 { --gv: #fb923c; }
+[data-theme=light] .gv-c0 { --gv: #2563eb; } [data-theme=light] .gv-c1 { --gv: #0d9488; } [data-theme=light] .gv-c2 { --gv: #9333ea; } [data-theme=light] .gv-c3 { --gv: #db2777; }
+[data-theme=light] .gv-c4 { --gv: #4d7c0f; } [data-theme=light] .gv-c5 { --gv: #c2410c; }
+.gv-wrap { container: gv / inline-size; display: flex; flex-direction: column; gap: 6px; min-width: 0; --gv: var(--muted); }
+.gv-bar { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.gv-bar .gv-title { font-size: 13px; margin-right: 4px; }
+.gv-bar button { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; font-size: 12px; flex: none; white-space: nowrap; }
+select.gv-filter { height: 26px; padding: 0 6px; font-size: 12px; min-width: 0; flex: 0 1 210px; }
+.gv-legend { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 12px; font-size: 11px; color: var(--muted); }
+.gv-lg { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.gv-lg .ico { width: 13px; height: 13px; }
+svg.gv-mk { width: 10px; height: 10px; flex: none; overflow: visible; }
+.gv-src { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gv-warn { font-size: 11.5px; line-height: 1.4; white-space: pre-line; color: color-mix(in oklab, var(--wait) 80%, var(--ink)); }
+/* les branches pas encore poussées: un encadré ambré (« ça t'attend »), une ligne par branche avec son serveur et « Pousser » */
+.gv-unp { display: flex; flex-direction: column; gap: 2px; padding: 4px 6px 4px 8px; border-radius: var(--r-md); font-size: 12px;
+  background: color-mix(in oklab, var(--wait) 8%, transparent); border: 1px solid color-mix(in oklab, var(--wait) 30%, transparent); }
+.gv-unp-h { display: flex; align-items: center; gap: 5px; min-height: 22px; white-space: nowrap; }
+.gv-unp-h b { font-weight: 600; }
+.gv-unp-l { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.gv-unp-i { display: flex; align-items: center; gap: 6px; min-width: 0; height: 24px; }
+button.gv-unp-n { flex: 0 1 auto; border: 0; padding: 0; height: auto; min-width: 0; background: none !important; box-shadow: none !important; color: var(--ink); font: 500 11.5px var(--mono);
+  text-decoration: underline dotted color-mix(in oklab, var(--ink) 45%, transparent); text-underline-offset: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gv-unp-i > .gv-n, .gv-srv { flex: none; }
+.gv-srv { color: var(--muted); font-size: 11.5px; }
+button.gv-push { flex: none; display: inline-flex; align-items: center; gap: 4px; height: 21px; margin-left: auto; padding: 0 7px; font-size: 11.5px; }
+/* à la place de « Pousser » quand le hub ne le ferait pas (base, nom refusé, copie divergée): la raison, coupée si étroit */
+.gv-unp-i .gv-np { flex: 0 1 auto; min-width: 0; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; cursor: help; }
+button.gv-unp-more { height: 21px; margin-left: auto; padding: 0 6px; font-size: 11.5px; }
+.gv-n { font: 600 10.5px/1 var(--mono); color: var(--muted); }
+.gv-n.up, .gv-up { color: color-mix(in oklab, var(--wait) 85%, var(--ink)); }
+.gv-up { flex: none; font-weight: 700; }
+/* l'arbre: le dessin (posé sur les rangées, sans capter la souris), puis une rangée de 22 px par commit, décalée de --gw */
+.gv { position: relative; min-width: 0; }
+.gv-svg { position: absolute; left: 0; top: 0; z-index: 1; pointer-events: none; overflow: visible; }
+.gv-l { fill: none; stroke: var(--gv); stroke-width: 1.6; stroke-linecap: round; }
+.gv-l.more { stroke-dasharray: 1 3; opacity: .7; }
+.gv-dot { fill: var(--gv); stroke: var(--gv); stroke-width: 1; }
+.gv-dot.merge { fill: var(--panel); stroke-width: 1.6; }
+.gv-dot.unpushed { fill: var(--panel); stroke-width: 1.6; stroke-dasharray: 2.2 1.5; }
+/* couloirs resserrés (beaucoup de branches ouvertes dans un panneau étroit): lignes et anneaux plus fins, points plus petits */
+.gv-svg.dense .gv-l { stroke-width: 1.2; }
+.gv-svg.dense .gv-dot.merge, .gv-svg.dense .gv-dot.unpushed { stroke-width: 1.2; }
+.gv-svg.dense .gv-dot.unpushed { stroke-dasharray: 1.6 1.1; }
+.gv-rows { min-width: 0; }
+.gv-row { display: flex; align-items: center; gap: 6px; height: 22px; padding: 0 4px 0 var(--gw, 24px); border-radius: 4px; font-size: 12px; line-height: 22px; white-space: nowrap; min-width: 0; cursor: pointer; }
+.gv-row:hover { background: var(--hover); }
+.gv-row:has(.gv-c:focus-visible), .gv-row.sel { background: var(--hover2); }
+button.gv-c { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; height: 22px; padding: 0 0 0 3px; border: 0; border-radius: 3px;
+  background: transparent !important; box-shadow: none !important; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+button.gv-c:focus-visible { outline-offset: -2px; }
+.gv-msg { flex: 0 1 auto; min-width: 24px; overflow: hidden; text-overflow: ellipsis; }
+.gv-au { flex: 0 1000 auto; min-width: 0; max-width: 120px; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 11.5px; }
+/* les étiquettes gardent leur place (jusqu'à 60 % de la rangée): c'est le message qui se coupe d'abord */
+.gv-refs { flex: none; min-width: 0; max-width: 60%; display: flex; align-items: center; justify-content: flex-end; gap: 3px; overflow: hidden; padding: 2px; margin: -2px; }
+.gv-refs .gv-more { flex: none; padding: 0 2px; }
+.gv-when { flex: none; min-width: 34px; text-align: right; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+/* étiquettes de branche: ⑂ locale (teinte de sa ligne), ☁ origin (filet seul), les deux quand elles sont au même commit */
+.gv-ref { display: inline-flex; align-items: center; gap: 3px; flex: 0 1 auto; min-width: 0; height: 18px; padding: 0 7px 0 5px; border-radius: 9px; font: 500 11px/1 var(--sans);
+  white-space: nowrap; color: var(--ink); border: 1px solid color-mix(in oklab, var(--gv) 60%, transparent); background: color-mix(in oklab, var(--gv) 18%, var(--panel)); }
+button.gv-ref { background: color-mix(in oklab, var(--gv) 18%, var(--panel)) !important; box-shadow: none !important; cursor: pointer; }
+.gv-ref.org, button.gv-ref.org { background: var(--panel) !important; border-color: color-mix(in oklab, var(--gv) 45%, transparent); color: color-mix(in oklab, var(--gv) 50%, var(--ink)); }
+button.gv-ref:hover { border-color: var(--gv); }
+button.gv-ref.on { box-shadow: 0 0 0 2px color-mix(in oklab, var(--gv) 45%, transparent) !important; }
+.gv-ref .ico { width: 11px; height: 11px; stroke-width: 2; color: color-mix(in oklab, var(--gv) 75%, var(--ink)); }
+.gv-ref .n { min-width: 0; max-width: 150px; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }   /* coupé au début */
+.gv-ref .n bdi { direction: ltr; unicode-bidi: isolate; }
+.gv-ref.base .n { font-weight: 650; }
+.gv-ref .gv-ag { width: 6px; height: 6px; }
+/* panneau étroit (le cockpit à côté des terminaux): sans l'auteur (dans la bulle), noms de branche plus courts, une
+   étiquette par rangée (gitview.js) qui laisse plus de la moitié de la place au message, « + » seul */
+@container gv (max-width: 400px) { .gv-au, .gv-bt { display: none; } .gv-ref .n { max-width: 64px; } .gv-refs { max-width: 45%; } .gv-src { flex-basis: 100%; margin-left: 0; } }
+/* la bulle d'un commit ou d'une étiquette (survol, clavier): posée dans la page, sous les fenêtres modales */
+.gv-tip { position: fixed; z-index: 36; display: none; width: max-content; max-width: min(360px, calc(100vw - 16px)); padding: 9px 11px; border-radius: var(--r-md);
+  background: var(--panel); color: var(--ink); border: 1px solid var(--line2); box-shadow: var(--shadow); font-size: 12px; line-height: 1.45; pointer-events: none; --gv: var(--muted); }
+.gv-tip.on { display: block; }
+.gv-tip > b { display: block; font-weight: 600; margin-bottom: 2px; white-space: normal; overflow-wrap: anywhere; }
+.gv-tip .gv-tl { display: flex; align-items: center; flex-wrap: wrap; gap: 0 5px; color: var(--muted); }
+.gv-tip .gv-tl.dim { margin-top: 4px; font-size: 11px; }
+.gv-tip .gv-st { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
+.gv-tip .gv-st.unp { color: color-mix(in oklab, var(--wait) 85%, var(--ink)); }
+.gv-tip .gv-th { display: flex; align-items: center; gap: 8px; }
+.gv-tip .gv-tr { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.gv-tip .mono { font-size: 11.5px; }
+/* la bulle d'une étiquette dit le nom entier (l'étiquette de la rangée le coupe au début), sur deux lignes s'il le faut */
+.gv-tip .gv-ref { height: auto; min-height: 18px; padding-top: 2px; padding-bottom: 2px; white-space: normal; line-height: 1.3; }
+.gv-tip .gv-ref .n { max-width: none; overflow: visible; direction: ltr; overflow-wrap: anywhere; }
+.gv-empty { padding: 12px 2px; display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.warn-line { color: var(--wait); margin-bottom: 6px; }
+
+/* ───────────── fenêtres modales (diff, pull request, branche, tâche) ───────────── */
+.modal-card { width: min(520px, 94vw); max-height: 90vh; overflow: auto; background: var(--panel); border: 1px solid var(--line2); border-radius: 14px; box-shadow: var(--wshadow); padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+.modal-card h3 { display: flex; align-items: center; gap: 6px; font-size: 16px; font-weight: 650; }
+.modal-card .field { display: flex; flex-direction: column; gap: 5px; }
+.modal-card .field label { font-size: 12.5px; font-weight: 550; }
+.modal-card .row.end { justify-content: flex-end; }
+.modal-card .row.end button { display: inline-flex; align-items: center; gap: 6px; }
+.modal-card code { font-family: var(--mono); font-size: 12px; padding: 1px 5px; border-radius: 4px; background: var(--panel2); }
+.modal-card.dv { width: min(1080px, 95vw); height: min(86vh, 900px); padding: 0; gap: 0; overflow: hidden; }
+.dv-h { flex: none; display: flex; align-items: center; gap: 8px; padding: 12px 14px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.dv-h .row button { display: inline-flex; align-items: center; gap: 5px; }
+.dv-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.dv-sum { display: flex; gap: 12px; font-size: 12.5px; align-items: center; }
+.dv-sum .ok, .dv-f .ok { color: var(--ok); } .dv-sum .bad, .dv-f .bad { color: var(--bad); }
+.dv-files { display: flex; flex-direction: column; gap: 1px; border: 1px solid var(--line); border-radius: 8px; padding: 4px; max-height: 180px; overflow: auto; }
+.dv-f { display: flex; align-items: center; gap: 8px; padding: 3px 6px; font-size: 12px; }
+.dv-patch { margin: 0; padding: 8px 0; font: 11.5px/1.55 var(--mono); border: 1px solid var(--line); border-radius: 8px; background: var(--feed); overflow: auto; white-space: pre; }
+.dv-patch span { display: block; padding: 0 12px; }
+.dv-patch .a { background: color-mix(in oklab, #10b981 14%, transparent); color: color-mix(in oklab, #10b981 60%, var(--ink)); }
+.dv-patch .d { background: color-mix(in oklab, #ef4444 13%, transparent); color: color-mix(in oklab, #ef4444 75%, var(--ink)); }
+.dv-patch .hk { color: color-mix(in oklab, #60a5fa 60%, var(--ink)); }   /* mélangés à l'encre: lisibles sur le fond clair (Git) et sombre (Code) */
+.dv-patch .f { color: var(--muted); font-weight: 600; }
+.dv-patch .hd { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--line); color: var(--ink); }
+
+/* ───────────── réglages du projet ───────────── */
+.settings { padding-bottom: 0; }
+.settings .page-head .sub { order: 0; flex-basis: auto; margin: 2px 0 0; }
+.sgrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: start; }
+.sgrid .card.sc { padding: 16px 18px; gap: 12px; border-top: 1px solid var(--line); }
+.sc.wide { grid-column: 1 / -1; }
+.sc[data-team] { border-top: 3px solid var(--tc, var(--line2)) !important; }
+.sc-h { display: flex; align-items: flex-start; gap: 10px; }
+/* réglages: le titre prend la place libre (au moins 12rem); sur un petit écran, le choix et le bouton passent dessous au lieu d'être écrasés */
+.sc > .sc-h { flex-wrap: wrap; }
+.sc > .sc-h > div { flex: 1 1 12rem; min-width: 0; }
+.sc > .sc-h > .grow { display: none; }
+.sc-h h3 { font-size: 15px; }
+.sc-h .hint { margin-top: 2px; }
+.sc-h > button, .sc-h > select { align-self: center; }
+.sc-h > button { display: inline-flex; align-items: center; gap: 6px; }
+.sc-ic { flex: none; width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; color: var(--tc, var(--ink)); background: color-mix(in oklab, var(--tc, var(--muted)) 15%, transparent); }
+.sc h4 { font-size: 12.5px; font-weight: 600; margin-top: 4px; }
+.sf { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 6px 14px; align-items: start; padding-top: 10px; border-top: 1px solid var(--line); }
+.sf-l label { font-size: 12.5px; font-weight: 600; }
+.sf-l .hint { font-size: 11.5px; margin-top: 2px; }
+.sf-c { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.sf-c select { max-width: 280px; height: 32px; }
+.sf-c input { height: 32px; }
+.page.settings .chips, .modal-card .chips { display: flex; gap: 6px; flex-wrap: wrap; padding: 0; border: 0; background: transparent; overflow: visible; white-space: normal; font-size: 12px; }
+button.chipb { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 4px 10px 4px 8px; border-radius: 8px; font-size: 12px; text-align: left; border: 1px solid var(--line2); background: transparent !important; box-shadow: none !important; color: var(--muted); }
+button.chipb .ico { width: 12px; height: 12px; flex: none; }
+button.chipb.on { color: var(--ink); border-color: color-mix(in oklab, var(--tc, var(--ok)) 70%, transparent); background: color-mix(in oklab, var(--tc, var(--ok)) 10%, transparent) !important; }
+button.chipb.on > .ico { color: var(--tc, var(--ok)); }
+.nc { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.nc b { font-weight: 600; }
+.nc .bdg { height: 17px; font-size: 10.5px; }
+.cnt-l { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; margin-right: 14px; }
+label.sess-l { cursor: pointer; margin-right: 0; font-weight: 500; }
+.stp { display: inline-flex; align-items: center; border: 1px solid var(--line2); border-radius: 8px; overflow: hidden; height: 30px; flex: none; }   /* ne rétrécit pas: le « + » resterait coupé */
+.stp button.ghost { width: 28px; height: 28px; padding: 0; font-size: 15px; border-radius: 0; }
+.stp button:focus-visible { outline-offset: -2px; }      /* .stp coupe ce qui dépasse: contour à l'intérieur du bouton */
+.stp-v { min-width: 30px; text-align: center; font-weight: 650; font-variant-numeric: tabular-nums; border-left: 1px solid var(--line2); border-right: 1px solid var(--line2); line-height: 28px; }
+button.sw { position: relative; flex: none; width: 34px; height: 20px; padding: 0; border-radius: 999px; border: 0; background: var(--line3) !important; box-shadow: none !important; transition: background .15s; }
+button.sw .sw-k { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgb(0 0 0 / 30%); transition: transform .15s; }
+button.sw.on { background: var(--tc, var(--ok)) !important; }
+button.sw.on .sw-k { transform: translateX(14px); }
+.host-list, .app-list { display: flex; flex-direction: column; gap: 6px; }
+.host-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); flex-wrap: wrap; }
+.host-row.on { border-color: color-mix(in oklab, var(--t-host) 45%, var(--line)); }
+.host-row .seg button { height: 26px; padding: 0 10px; font-size: 12px; }
+.host-row .seg button:disabled { opacity: .45; }
+.app-row { display: flex; align-items: center; gap: 8px; }
+.app-row input { width: 180px; height: 30px; }
+.app-row select { height: 30px; flex: none; max-width: 50%; }      /* le serveur choisi reste lisible; c'est le nom qui rétrécit */
+.sc button.sm, .sc .row button { display: inline-flex; align-items: center; gap: 6px; }
+.mxt { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 12.5px; }
+.mxt th { text-align: center; font-weight: 600; font-size: 11.5px; color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.mxt th:first-child, .mxt td:first-child { text-align: left; }
+.mxt td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: center; vertical-align: middle; }
+.mxt tr:last-child td { border-bottom: 0; }
+button.mx { width: 24px; height: 24px; padding: 0; display: inline-grid; place-items: center; border-radius: 6px; border: 1px solid var(--line3); background: transparent !important; box-shadow: none !important; }
+button.mx.on { border-color: color-mix(in oklab, var(--ok) 60%, transparent); background: color-mix(in oklab, var(--ok) 14%, transparent) !important; color: var(--ok); }
+button.mx.on.warn { border-color: color-mix(in oklab, var(--wait) 60%, transparent); background: color-mix(in oklab, var(--wait) 14%, transparent) !important; color: var(--wait); }
+.cat { display: flex; flex-direction: column; gap: 8px; padding-top: 6px; }
+.cat-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 8px; }
+.cat-i { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; }
+.cat-i > .ico { color: var(--muted); }
+.steps { list-style: none; display: flex; flex-direction: column; gap: 10px; padding: 0; margin: 0; counter-reset: none; }
+.steps li { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; line-height: 1.45; }
+.steps li > div { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.steps code { font-family: var(--mono); font-size: 12px; padding: 2px 7px; border-radius: 5px; background: var(--panel2); }
+.stp-n { flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 11.5px; font-weight: 700; background: var(--panel2); color: var(--ink); }
+.mem { display: flex; flex-direction: column; gap: 8px; }
+.mem label { font-size: 12.5px; font-weight: 600; }
+.mem textarea { min-height: 110px; font-size: 13px; }
+.mem .ctx summary { cursor: pointer; font-size: 12.5px; color: var(--muted); }
+.mem .ctx pre { margin-top: 8px; max-height: 260px; overflow: auto; }
+.set-bar { position: sticky; bottom: 0; z-index: 5; display: flex; align-items: center; gap: 10px; margin: 4px -28px 0; padding: 12px 28px; font-size: 13px; background: color-mix(in oklab, var(--bg) 88%, transparent); backdrop-filter: blur(8px); border-top: 1px solid var(--line); }
+.set-bar.on { border-top-color: color-mix(in oklab, var(--wait) 60%, transparent); }
+.set-bar.on > span:first-child { color: var(--wait); font-weight: 600; }
+.settings .banner ul { margin: 6px 0 0 18px; }
+
+/* ───────────── écrans plus petits: tout s'empile, la page défile ───────────── */
+@media (max-width: 1280px) {
+  .ck-bottom { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .ck-bottom .ck-tasks { grid-column: 1 / -1; min-height: 220px; }
+  #app[data-tab=cockpit] #main { overflow: auto; }
+  .ck { flex: none; min-height: 100%; }
+  /* la rangée du haut grandit dans la place libre: panneaux du bas masqués ou réduits, la page ne s'arrête plus sous les
+     terminaux en laissant du vide (ouverts, la page est plus haute que la fenêtre: rien ne change) */
+  .ck-top { flex: 1 0 auto; height: 62vh; min-height: 420px; }
+  .ck-bottom { flex: none; }
+  .ck-bottom .ck-panel { height: 300px; }
+  .ck-split { display: none; }                     /* la page défile: pas de hauteur à partager */
+}
+@media (max-width: 980px) {
+  .ck-top { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); grid-auto-rows: auto; height: auto; }
+  /* des terminaux de hauteur fixe (ils défilent à l'intérieur), jamais toute la transcription d'un coup: leur contenu ne
+     compte pas dans leur hauteur (contain: size); place libre en bas de page (panneaux masqués ou réduits): leurs rangées
+     la prennent */
+  .ck-terms, .ck-terms.has-max { --tw-row: minmax(clamp(260px, 46vh, 420px), 1fr); overflow: visible; grid-auto-rows: var(--tw-row); }
+  .ck-terms > .tw:not(.min) { contain: size; }
+  .tw.max { grid-row: span 2; }
+  .ck-bottom { grid-template-columns: minmax(0, 1fr); }
+  .sgrid { grid-template-columns: minmax(0, 1fr); }
+  .sf { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tw.s-work::before, .tw.s-wait, .tw-status .spin, .tt-row.s-wait .tt-dot, .tt-row.s-work .tt-dot, .tw-status .dotw, button.fb.s-work, button.fb.s-work .ico, button.fb.s-wait, .fl-link.on span, .tk-dot, .gv-ag, .wst i, .fs-attn, .tick, .tw-res.bump, .tw.flash, .ck .ck-panel[data-form=max] { animation: none !important; }
+  .tw.closing, .ck-split::before { transition: none; }
+}
+/* barre latérale: un agent occupé par une tâche porte le liseré de sa couleur (sa clé: info-bulle, et devant ce qu'il fait
+   quand plusieurs tâches tournent) */
+button.tt-row.has-tg { box-shadow: inset 3px 0 0 var(--tg); }
+.tt-row .tt-tg { font: 600 10.5px var(--mono); letter-spacing: .02em; color: color-mix(in oklab, var(--tg) 75%, var(--ink)); }
+
+/* ---- Hébergement en direct ---- */
+/* colonne de gauche: une ligne par application (point d'état, mesures en petit, « en ligne · utilisée par Dev 2 ») */
+button.tt-row.tt-app { grid-template-columns: 18px minmax(0, 1fr) auto auto; }
+.tt-app .sub { grid-column: 2 / 5; }
+/* le point reste dans la dernière colonne même sans mesures (app arrêtée, pas lancée): aligné sur celui des agents */
+.tt-app .app-st { grid-column: 3; } .tt-app .tt-dot { grid-column: 4; }
+.tt-app .app-st { font-family: var(--mono); font-size: 10px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tt-app .app-st:empty { display: none; }
+.tt-app.app-online .tt-dot { background: var(--ok); box-shadow: 0 0 0 2px color-mix(in oklab, var(--ok) 22%, transparent); }
+.tt-app.app-online .sub { color: color-mix(in oklab, var(--ink) 78%, var(--side-bg)); }
+.tt-app.app-starting .tt-dot { background: var(--wait); animation: appStart 1.6s ease-in-out infinite; }
+.tt-app.app-starting .sub { color: color-mix(in oklab, var(--wait) 75%, var(--ink)); }
+.tt-app.app-stopped .tt-dot { background: var(--bad); }
+.tt-app.app-stopped .sub { color: color-mix(in oklab, var(--bad) 72%, var(--ink)); }
+.tt-app.app-absent .tt-dot { background: var(--muted); opacity: .5; }
+.tt-app.app-unknown .tt-dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--muted); }
+.tt-app.app-absent .nm, .tt-app.app-unknown .nm, .tt-app.app-loading .nm { color: color-mix(in oklab, var(--ink) 65%, var(--side-bg)); }
+@keyframes appStart { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .4; transform: scale(.75); } }
+
+/* tiroir « app »: état, actions, qui l'utilise, mesures en direct, conteneurs */
+.app-pane { display: flex; flex-direction: column; gap: 12px; padding: 4px 2px; }
+.app-pane .tp-sec h4 { margin: 0; }
+.app-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; font-size: 12.5px; }
+.app-meta > span:not(.bdg) { display: inline-flex; align-items: center; gap: 4px; }
+.app-meta .ico { width: 13px; height: 13px; color: var(--muted); }
+.app-pill { height: 22px; font-size: 12px; padding: 0 9px; }
+.app-pill[data-status=starting] .sd { animation: appStart 1.6s ease-in-out infinite; }
+.app-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.app-acts button, .app-acts a.btn { display: inline-flex; align-items: center; gap: 6px; height: 30px; }
+.app-err { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 10px 12px; font-size: 12.5px; }
+.app-user { display: flex; flex-direction: column; gap: 7px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); border-left: 3px solid var(--ok); background: var(--panel); }
+.app-user.idle { border-left-color: var(--line2); }
+.app-user-h { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.app-task { display: flex; align-items: baseline; gap: 8px; font-size: 12.5px; color: color-mix(in oklab, var(--ink) 85%, var(--muted)); }
+.app-ags { display: flex; flex-direction: column; gap: 4px; }
+button.app-ag { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 30px; padding: 4px 10px; border-radius: 7px; text-align: left; font-size: 12.5px; }
+button.app-ag .ico { color: var(--t-host); }
+button.app-ag .app-ag-n { flex: none; font-weight: 500; }
+button.app-ag .muted { font-size: 11.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+.app-stop-list { margin: 10px 0 0; padding: 8px 10px 8px 26px; border-radius: 8px; background: var(--panel2); font-size: 12px; }
+.app-stop-list li + li { margin-top: 2px; }
+.app-user-b:empty { display: none; }
+.app-user-b button { display: inline-flex; align-items: center; gap: 6px; }
+.app-tot { font-weight: 400; font-size: 12px; }
+.app-lv { display: flex; align-items: center; gap: 10px; font-size: 12px; }
+.app-lv .mono { font-size: 11.5px; }
+.app-lv .mono.grow { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.app-tbl { overflow-x: auto; }
+table.app-ctrs { font-size: 12px; }
+table.app-ctrs th, table.app-ctrs td { padding: 6px 12px 6px 0; vertical-align: top; }
+table.app-ctrs td.mono { font-size: 11.5px; }
+table.app-ctrs td.app-cn { word-break: break-all; min-width: 120px; }
+[data-docker] { scroll-margin-top: 12px; }                         /* « Voir la machine »: la carte de la VM, pas collée en haut */
+@media (prefers-reduced-motion: reduce) {
+  .tt-app.app-starting .tt-dot, .app-pill[data-status=starting] .sd { animation: none !important; }
+}

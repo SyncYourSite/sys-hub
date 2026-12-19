@@ -17,8 +17,9 @@
 
 **SyS Hub** is a self-hosted control room for [Claude Code](https://docs.anthropic.com/en/docs/claude-code) agents.
 You describe a task once. The hub sends it through a **workflow** you designed (build → test → security scan → your
-review → ship), across **your own machines**, over SSH. You watch every agent work live, answer their questions,
-approve or refuse what they ask to do, and review the result before anything ships.
+review → ship), across **your own machines**, over SSH. A **cockpit** shows your team of agents at work in their Claude
+Code terminals: you answer their questions, approve or refuse what they ask to do, follow each task on a board linked to
+its Git branch, and review the result before anything ships.
 
 The hub itself never holds a Claude account, a GitHub token or your admin SSH key.
 
@@ -28,8 +29,8 @@ The hub itself never holds a Claude account, a GitHub token or your admin SSH ke
 > currently in **French only**. Feedback and issues are welcome; please don't rely on it for critical work yet.
 
 <p align="center">
-  <img src="docs/screenshots/workflow-question.png" alt="A workflow running: the build agent asks a question and waits for your answer" width="100%">
-  <br><sub>A workflow running. The <code>build</code> agent needs a decision, so it asks and waits. The live activity feed is on the right.</sub>
+  <img src="docs/screenshots/cockpit.png" alt="The cockpit: the team on the left, Claude Code terminals in the middle, the servers and workflows on the right, tasks, code and Git tree at the bottom" width="100%">
+  <br><sub>The cockpit of a project. A manager split the request, two devs code in parallel, and Dev 1 asks a question: its terminal has an amber dashed border until you answer.</sub>
 </p>
 
 ---
@@ -49,6 +50,65 @@ forced command carries the orders, and a single journal records everything.
 
 ## Features
 
+### The cockpit: your team at work, on one screen
+
+- **One screen per project.** On the left, your team: the **DEV** team (a manager and N devs), **TEST**, **SECURITY** and
+  the **hosted apps**. In the middle, their Claude Code terminals. On the right, the servers and what runs on each, and
+  the steps of every workflow in progress. At the bottom, the tasks, the file an agent is editing, and the Git tree.
+- **Terminals that look like Claude Code**: the same tool lines (`Write(client/login.html)`, `Bash(git status)`), the
+  same red and green diffs, and the status line (`✻ Modifie login.html… (12 s)`). Answer a question or allow a command
+  right there, write to the agent, stop it, or close, minimize and maximize windows like on a Mac.
+- **Tidy by itself.** A finished agent's terminal closes a few seconds after it ends (*Keep* holds it open, and closed
+  windows stay one click away). When several tasks run at once, each task has its own colour and name, and its
+  terminals are grouped under it. Every panel (tasks, code, Git, workflow) can be minimized, maximized or hidden too,
+  and the layout is kept per project.
+- **You always know who uses what.** Each agent shows the file, command or tool it is using, live, in its terminal, in
+  the sidebar and on the server map. An agent that waits for you gets an **amber dashed border** everywhere; red
+  is kept for failures.
+- **Hosted apps, live.** Each app in the sidebar says whether it is online, starting or stopped, which agent or review
+  uses it, and its CPU and memory. Click it to see its containers, ports and owners, and to stop them.
+- **One context per project.** Switching project saves the project's context (open tasks, team, your notes) into the
+  Brains, by itself. The project's agents receive it in their prompt.
+- **Sessions reused within a project.** A new task in the same project continues a copy of a recent, still small Claude
+  session of the same role on the same machine (`--fork-session`), so the agent starts with the project in mind.
+  The terminal shows *↻ contexte*. Another project always gets its own sessions, and a project setting turns it off.
+
+### Tasks linked to workflows and Git
+
+- A board in the style of Plane or ClickUp: *To do → In progress → In test → To review → Done*. Each card shows which
+  agent works on it and on which server, its cover image, and how many attachments and comments it has.
+- **Drag and drop**, with the mouse, a finger or the keyboard, on the board and in the cockpit. Dropping a task in
+  *In progress* offers to launch its workflow, and a task whose workflow is running can't be moved against it.
+- **A task panel that says what to do**: one sentence at the top (« À toi de relire : l'équipe a fini… »), its
+  properties, the workflow's steps, its branch and whether it is pushed, its subtasks and its **attachments**
+  (drop, paste or browse images).
+- **Discussion**: comment on a task with text and screenshots (paste them with Cmd+V), and send a message to the agent
+  working on it, or ask for a correction, from the same place. The activity shows your comments, the agents' replies
+  and every status change.
+- **Launch a task with a workflow**: its card then moves by itself. It goes to *In test* during the test or security
+  step, to *To review* at your review gate, and to *Done* when the workflow ends. A team's tasks appear as subtasks.
+- **Git, simply**: each task has its branch. Create it, look at the changes, commit what an agent left, push, and open a
+  pull request with the machine's GitHub account. Nobody pushes directly to `main`.
+- **A Git graph like VS Code's**: compact lanes, branch labels, and what is **on origin** (☁) or **not pushed yet**
+  (↑, with the machine that holds it). A branch that only exists on an agent's machine can be pushed from there in one
+  click.
+
+<p align="center"><img src="docs/screenshots/task-detail.png" alt="A task: its properties, the workflow's steps, its attachments, and the discussion with a screenshot" width="100%"></p>
+<p align="center"><img src="docs/screenshots/git-graph.png" alt="The Git graph: what is on origin and what is not pushed yet" width="49%"> <img src="docs/screenshots/git-diff.png" alt="The changes of a branch, before the pull request" width="49%"></p>
+
+### Project settings: servers, skills, tools
+
+- Per project (`projects/<project>/team.yml` in the Brains): the servers of the DEV team and **how many devs work in
+  parallel**, the manager, the **skill** (role) of each team, and extra tools and MCP for each team. Then the TEST and
+  SECURITY teams, and the **hosting** servers, in *Test & Host* mode (testers and containers) or *Host only*, with one
+  server per app.
+- **MCP per server**: a table to install or remove each MCP on each machine, plus ready-made ones (Xcode, iOS Simulator,
+  Playwright, Context7). A team only gets an MCP on the servers where it is installed.
+- **Your Mac as an iOS worker**: a 5-step guide adds your Mac with the `build` and `ios` capabilities, so agents can build
+  with Xcode and drive the iOS Simulator.
+
+<p align="center"><img src="docs/screenshots/settings.png" alt="Project settings: DEV and TEST teams, servers, skills and tools" width="100%"></p>
+
 ### Workflows you can read
 
 - A workflow is a small YAML file: **steps** (`input`, `agent`, `script`, `gate`, `command`) linked by **arrows**
@@ -58,16 +118,20 @@ forced command carries the orders, and a single journal records everything.
   You review it, and nothing is written until you approve.
 - The test verdict comes from a file the agent writes (`.hub/verdict.json`), not from guessing its prose.
 
-<p align="center"><img src="docs/screenshots/workflow-editor.png" alt="The workflow editor" width="100%"></p>
+<p align="center"><img src="docs/screenshots/workflow-question.png" alt="A workflow running: the build agent asks a question and waits for your answer" width="49%"> <img src="docs/screenshots/workflow-editor.png" alt="The workflow editor" width="49%"></p>
 
 ### Humans stay in the loop
 
 - **Questions**: when an agent needs a decision, it asks you (`.hub/question.json`) and pauses. You answer from the UI, and its session resumes.
 - **Permissions**: a refused command becomes an approval request. *Allow and resume* adds the rule and continues the session.
-- **Review gates**: the hub starts the branch's app for you, with a checklist written by the agent. Then you approve or ask for changes.
-- **Inbox and alerts**: one place lists everything that is waiting for you.
+- **Screenshots in your feedback**: paste or drop images in a review comment, an answer or a message to an agent. The
+  agent receives them as files it can open. A correction always goes back to an agent (the manager, for a team), and the
+  task moves back to *In progress* at once.
+- **Review gates, with the app ready**: every review starts the branch's app in a container on the project's *Test & Host* Docker VM, with nothing to configure (`preview: false` turns it off). The review gives you its link, relayed by the hub to `127.0.0.1`, next to the checklist written by the agent. Then you approve or ask for changes.
+- **An observer while you test**: through that link, the hub notes JavaScript errors, failed requests and your clicks (never what you type), with screenshots of the tab once you allow them. Each problem becomes a task in one click, with the page, the steps that led to it, the error and the screenshots. *Analyze with an agent* sends a Claude agent to find the cause in the code and complete the task. It uses your Claude usage, so it only runs when you click.
+- **Inbox and alerts**: one place lists everything that is waiting for you, grouped by task, in plain words.
 
-<p align="center"><img src="docs/screenshots/workflow-review.png" alt="The human review gate at the end of a workflow" width="100%"></p>
+<p align="center"><img src="docs/screenshots/review-observer.png" alt="A review: the app to test, running on the Docker VM, and the observer's findings, each one ready to become a task with its screenshots" width="100%"></p>
 
 ### Live, everywhere
 
@@ -84,6 +148,9 @@ forced command carries the orders, and a single journal records everything.
   Run it again and it resumes where it stopped.
 - **MCP configured once, applied everywhere**: you set your MCP servers on the hub. Each machine receives them, keeps the final say (`mcp.allow`), and is flagged if it drifts.
 - **GitHub per machine**: connect a GitHub account on a machine with the device-code flow from the UI. The token stays on that machine.
+- **Delete a project, safely**: the hub lists what goes (tasks, workflows, settings, memory, hosted apps, the copies on
+  the servers) and warns about branches that are not pushed yet, server by server. You type the project's name to
+  confirm. The GitHub repository is never touched, and the Brains keep the history.
 
 ### Tools around the agents
 
@@ -95,6 +162,7 @@ forced command carries the orders, and a single journal records everything.
 ### Teams of agents
 
 - A `team` step: a **manager** agent splits the request into tasks (`.hub/tasks.json`), and up to N **dev** agents work on them at the same time, each on its own branch.
+  N comes from the project settings (*devs in parallel*), and the devs only run on the team's servers.
   When every task is done, the hub merges the branches into the workflow's branch. On a conflict, the workflow follows its `fail` arrow (for example back to the manager).
 - One card per task, with a robot per dev: who works on what, who waits for a free machine, who asks you a question.
 - **Plane** (optional): connect a [Plane](https://plane.so/open-source) project in *Connections*. When you launch a workflow, pick open work items: the manager receives them, the task cards link to them, and the hub moves them to *In progress* and *Done* and comments as the work advances.
@@ -107,7 +175,7 @@ forced command carries the orders, and a single journal records everything.
   Agents on the dev machines run `docker compose` there (`DOCKER_HOST=ssh://…`), each machine with its own key, limited to `docker system dial-stdio`.
 - Every container belongs to its workflow (`COMPOSE_PROJECT_NAME=hub-<workflow>`, or a `syshub.owner` label). Every minute the hub sends the list of workflows still running.
   A container that no agent uses anymore is stopped and removed after a grace period, with its networks and volumes. If the hub goes silent, only very old containers are removed.
-- *Infrastructure* shows the containers per workflow and the cleanup log, and lets you give or remove each machine's access.
+- *Infrastructure* shows the VM's containers live, grouped by workflow: they appear and disappear as agents start and stop them, with CPU and memory every second and the latest changes. It also shows the cleanup log, and lets you give or remove each machine's access (the hub installs the docker client if it is missing).
 
 ### A test browser you can watch live
 
@@ -159,6 +227,8 @@ flowchart TB
 | Secrets are masked | Detected secrets (API keys, tokens, private keys) are masked before anything is stored or displayed. |
 | Local by default | The hub refuses to listen outside `127.0.0.1` without `HUB_TOKEN`. VS Code and Obsidian are relayed with a per-session token. |
 | Narrow Docker access | A dev machine's key on the Docker VM can only run `docker system dial-stdio`, and the machine checks the VM fingerprint confirmed in the hub. The hub's key there only runs the whitelisted cleanup and browser commands. |
+| Review apps stay inside the VM | The branch's app runs in a container with no published port. The hub reaches it with a whitelisted `docker-http` command, only for containers it labelled. Compose files are cleaned first: no published port, bind mount, privileged mode, host network or other stack's container. |
+| The tested page is untrusted | Events and screenshots sent by the page under review are limited in size and rate, cleaned, kept as text or checked images, and never executed. What you type is never recorded. |
 | The live browser stays local | Its viewer listens only inside its container. The hub relays it to `127.0.0.1`, and each request carries a per-browser token. |
 | The Plane key stays on the hub | Stored with mode 600, never logged and never sent to the UI. Text coming from Plane is given to agents as quoted data, not as instructions. |
 
@@ -173,9 +243,14 @@ npm install        # yaml, typescript, playwright-core (no browser download)
 npm run demo       # simulated agents, real Git repos, live UI
 ```
 
-Open the printed address, go to **Projets → demo → demo-live** and launch it. The `build` agent asks you a question
-(« Quelle couleur pour le bouton d'envoi ? »). Answer it, and the work flows to `test` and `scan`, then stops at your review.
+Open the printed address. The **cockpit** shows the demo team at work: a dev asks you a question
+(« Quelle couleur pour le bouton d'envoi ? ») while a manager and two devs build a customer area. Answer it in the
+terminal, and the work flows to `test` and `scan`, then stops at your review. The **Tâches** page shows the same work as
+cards, and **Réglages du projet** the team and its servers.
 The demo uses a stub instead of Claude: it calls no API and costs nothing.
+
+**With Docker instead**, nothing to install but Docker: `docker compose -f compose.demo.yaml up --build`, then open
+http://127.0.0.1:8799.
 
 ## Using it for real
 
@@ -185,6 +260,9 @@ The demo uses a stub instead of Claude: it calls no API and costs nothing.
 2. Copy [`examples/hub.example.yml`](examples/hub.example.yml) to `hub.yml` (port, data folder, Brains repo, allowed GitHub owners).
 3. `npm start`, open http://127.0.0.1:8787, then **Machines → Ajouter une machine**, and follow the wizard.
 4. First real check on each machine: `claude -p "reply ok" --output-format json` must work over non-interactive SSH.
+
+**To deploy the hub with Docker Compose** (volumes for the data, the Brains and the keys, a required token, `127.0.0.1`
+only, HTTPS through Caddy for remote access, backups), follow [docs/deploy.md](docs/deploy.md).
 
 <details>
 <summary><b>Example workflow</b> (<code>examples/brains/projects/demo/pipelines/feature-standard.yml</code>)</summary>
@@ -222,12 +300,13 @@ CLI: `npm run hubctl -- serve | demo | validate <pipeline.yml> | setup <machine>
 | [`node/`](node) | Scripts installed on each machine (`entry.sh` whitelist, `run.sh`, `clone.sh`, `health.sh`…), the MCP servers, the Docker VM cleanup (`docker-host.sh`) and the test browser image (`browser/`) |
 | [`examples/`](examples) | A sample hub config and a sample Brains (roles, workflows, machines, MCP) |
 | [`lab/`](lab) | A local lab: a fake GitHub and a Docker machine (Docker Compose), plus OrbStack VMs for a second machine and for the shared Docker VM |
-| [`test/`](test) | About 245 tests: engine, API, node scripts, setup, and the UI in a real Chrome (Playwright), with a stub `claude` |
+| [`test/`](test) | About 600 tests: engine, API, node scripts, setup, and the UI in a real Chrome (Playwright), with a stub `claude` |
+| [`Dockerfile`](Dockerfile), [`compose.yaml`](compose.yaml) | The hub's image and its Docker Compose deployment ([docs/deploy.md](docs/deploy.md)), plus [`compose.demo.yaml`](compose.demo.yaml) for the demo |
 
 ## Development
 
 ```bash
-npm test             # full suite (~5 min), including UI tests in Chrome if one is installed
+npm test             # full suite (~20 min), including UI tests in Chrome if one is installed
 npm run test:fast    # without the browser tests
 npm run typecheck
 ```
@@ -240,13 +319,15 @@ Claude Code, plus a fake GitHub. Each machine needs its own `claude login`, done
 **Works today**, in the local lab with real Claude Code: multi-machine workflows, questions, permissions and review
 gates, crash recovery, setup wizard, MCP sync, workspaces, VS Code in the browser, Brains with Obsidian, and GitHub per machine.
 
-**New, less tested:** teams of agents, Plane, the shared Docker VM and the live test browser. They are covered by the test
+**New, less tested:** the cockpit, the task board linked to Git, the project settings (servers, skills, MCP per team),
+the Mac as an iOS worker, teams of agents, Plane, the shared Docker VM and the live test browser. Newest: task
+discussions with images, drag and drop, the Git graph, session reuse, project deletion and the Docker Compose deployment. They are covered by the test
 suite (stub `claude`, fake Plane API, fake `docker`). The Docker VM and the test browser were also checked on a real VM
 (real Docker, Chromium and Playwright MCP), but not yet driven by real Claude sessions.
 
 **Not done yet:**
 
-- Deployment beyond the local lab (remote servers, several users) is untested.
+- The Docker Compose deployment is new. Use with several users is untested.
 - The UI is French only; English is planned.
 - Installation still takes a few manual steps, and the docs are incomplete.
 - The formats (workflow YAML, Brains layout, API) are not stable yet.

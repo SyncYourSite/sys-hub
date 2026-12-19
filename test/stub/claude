@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Faux `claude` pour les tests: n'appelle aucune API. Il lit des directives "STUB ..." dans le prompt (une par ligne),
 // écrit des fichiers / commits dans le worktree courant et émet un flux stream-json au format supposé par le hub.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
@@ -10,12 +10,18 @@ const args = process.argv.slice(2);
 const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
 const prompt = opt('-p') ?? '';
 const resume = opt('--resume');
+const fork = args.includes('--fork-session');
 const allowed = (opt('--allowedTools') ?? '').split(',').filter(Boolean);
 const state = process.env.STUB_STATE ?? '/tmp';
 // connexion du compte (claude auth status | login): connecté par défaut; le fichier <STUB_STATE>/auth-out simule une machine
 // déconnectée. login affiche un lien comme le vrai claude, lit le code: sans « # » il le redemande, « bon-…#… » connecte,
 // tout autre code est refusé (sortie en erreur).
 if (args[0] === '--version' || args[0] === '-v') { process.stdout.write('2.1.0 (Claude Code) · faux claude de démo\n'); process.exit(0); }
+// aide (run.sh y cherche --fork-session avant de continuer une session en copie)
+if (args[0] === '--help' || args[0] === '-h') {
+  process.stdout.write(`Usage: claude [options] [command] [prompt]\n\nClaude Code (faux claude de démo et des tests)\n\nOptions:\n  -p, --print                      Print response and exit\n  --output-format <format>         "text", "json" or "stream-json"\n  --allowedTools <tools...>        Tools to allow\n  --append-system-prompt-file <f>  Append a system prompt from a file\n  -r, --resume [sessionId]         Resume a conversation by session ID\n  --fork-session                   When resuming, create a new session ID instead of reusing the original (use with --resume or --continue)\n  --model <model>                  Model for the current session\n  -h, --help                       Display help for command\n`);
+  process.exit(0);
+}
 if (args[0] === 'auth') {
   const out = join(state, 'auth-out');
   if (args[1] === 'status') { process.stdout.write(JSON.stringify({ loggedIn: !existsSync(out), authMethod: existsSync(out) ? 'none' : 'claude.ai', apiProvider: 'firstParty' }, null, 2) + '\n'); process.exit(0); }
@@ -34,14 +40,42 @@ if (args[0] === 'auth') {
 } else {
 if (process.env.STUB_LOG) appendFileSync(process.env.STUB_LOG, JSON.stringify({ cwd: process.cwd(), args, mcpenv: process.env.MCP_TEST_VAR ?? null }) + '\n');
 
-const sessionId = resume ?? `sess-${randomBytes(4).toString('hex')}`;
-const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+// Sessions enregistrées comme le vrai claude: <CLAUDE_CONFIG_DIR>/projects/<cwd réel, [^A-Za-z0-9] → ->/<session>.jsonl.
+// Seulement dans un bac à sable (CLAUDE_CONFIG_DIR ET STUB_STATE donnés): jamais dans le vrai ~/.claude. Sans lui, pas
+// d'usage non plus: le hub ne connaît pas le contexte et ne propose aucune reprise (run.sh ne cherche donc rien).
+const store = process.env.CLAUDE_CONFIG_DIR && process.env.STUB_STATE
+  ? join(process.env.CLAUDE_CONFIG_DIR, 'projects', realpathSync(process.cwd()).replace(/[^A-Za-z0-9]/g, '-')) : null;
+const fileOf = (id) => join(store, `${id}.jsonl`);
+// --resume: la session doit être dans le dossier du cwd, sinon erreur comme le vrai claude (rien sur stdout, code 1).
+// <STUB_STATE>/fork-fail: la reprise en copie échoue toujours ainsi (session copiée refusée par claude)
+if (resume && store && (!existsSync(fileOf(resume)) || (fork && existsSync(join(state, 'fork-fail'))))) {
+  process.stderr.write(`No conversation found with session ID: ${resume}\n`); process.exit(1);
+}
+const sessionId = resume && !fork ? resume : `sess-${randomBytes(4).toString('hex')}`;
+// historique de la session: reprise = on continue son fichier; --fork-session = nouvelle session qui part d'une copie
+let hist = 0;
+if (store) {
+  mkdirSync(store, { recursive: true });
+  if (resume && fork) copyFileSync(fileOf(resume), fileOf(sessionId));
+  if (existsSync(fileOf(sessionId))) hist = readFileSync(fileOf(sessionId), 'utf8').split('\n').filter(Boolean).length;
+}
+const copied = resume && fork ? hist : 0;
+const out = (o) => {
+  const line = JSON.stringify(o) + '\n'; process.stdout.write(line);
+  if (store) { appendFileSync(fileOf(sessionId), line); hist++; }
+};
+// usage des messages de l'agent (bac à sable seulement): le contexte grandit avec l'historique de la session. Les
+// sous-agents ont le leur, énorme exprès: le hub ne doit jamais le compter comme celui du fil principal.
+const usage = (parent) => (!store ? undefined : parent
+  ? { input_tokens: 3, cache_creation_input_tokens: 0, cache_read_input_tokens: 900_000, output_tokens: 80 }
+  : { input_tokens: 2, cache_creation_input_tokens: 500, cache_read_input_tokens: 1500 + 300 * hist - 2, output_tokens: 60 });
+const msg = (content, parent) => ({ content, ...(store ? { usage: usage(parent) } : {}) });
 // parent = id de l'appel Agent quand le message vient d'un sous-agent (parent_tool_use_id, comme le vrai claude)
-const say = (text, parent = null) => out({ type: 'assistant', message: { content: [{ type: 'text', text }] }, parent_tool_use_id: parent, session_id: sessionId });
+const say = (text, parent = null) => out({ type: 'assistant', message: msg([{ type: 'text', text }], parent), parent_tool_use_id: parent, session_id: sessionId });
 const tid = () => `toolu_${randomBytes(6).toString('hex')}`;
 const call = (name, input, result, o = {}) => {                  // un appel d'outil et son résultat, liés par l'id
   const id = tid();
-  out({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] }, parent_tool_use_id: o.parent ?? null, session_id: sessionId });
+  out({ type: 'assistant', message: msg([{ type: 'tool_use', id, name, input }], o.parent ?? null), parent_tool_use_id: o.parent ?? null, session_id: sessionId });
   out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: result, is_error: !!o.error }] }, parent_tool_use_id: o.parent ?? null, session_id: sessionId, ...(o.tur ? { tool_use_result: o.tur } : {}) });
   return id;
 };
@@ -59,6 +93,7 @@ let cost = 0.01;
 let exitCode = 0;
 
 out({ type: 'system', subtype: 'init', session_id: sessionId, cwd: process.cwd() });
+if (resume && fork) say(`(session reprise : ${copied} messages de contexte)`);
 
 process.on('SIGINT', () => {
   out({ type: 'result', subtype: 'error_during_execution', is_error: false, session_id: sessionId, total_cost_usd: cost, result: 'interrompu' });
@@ -80,7 +115,13 @@ if (resume && existsSync(pendingFile)) {
   writeFileSync(pendingFile, retried.join('\n'));
 }
 
-say(`reçu: ${prompt.split('\n').filter(l => !l.startsWith('STUB ')).join(' ').slice(0, 1500)}`);
+// écho de la consigne: les tests s'en servent (réponse transmise, message après interruption); la démo le coupe (STUB_ECHO=0)
+if (process.env.STUB_ECHO !== '0') say(`reçu: ${prompt.split('\n').filter(l => !l.startsWith('STUB ')).join(' ').slice(0, 1500)}`);
+// images jointes par l'humain (déposées par le hub dans .hub/attachments/): le faux agent dit qu'il les a reçues
+if (existsSync('.hub/attachments')) {
+  const imgs = readdirSync('.hub/attachments').filter(f => !f.startsWith('.')).sort();
+  if (imgs.length) say(`(images reçues : ${imgs.join(', ')})`);
+}
 
 // démo: un faux manager donne trois petites tâches à son équipe (sinon le workflow s'arrêterait), pour montrer le tableau
 const teamFile = /## Ton équipe[\s\S]*?écris ce découpage dans (\.hub\/[A-Za-z0-9._-]+)/.exec(prompt);
@@ -123,7 +164,7 @@ for (const raw of prompt.split('\n')) {
     case 'agent': {                                   // STUB agent <type>|<description>|<nb d'outils>[|bg]
       const [type, description = 'sous-tâche', n = '2', bg] = arg.split('|');
       const id = tid(); const task = `t_${randomBytes(3).toString('hex')}`;
-      out({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Agent', input: { description, subagent_type: type, prompt: `${description} (lancé par le stub)`, ...(bg ? { run_in_background: true } : {}) } }] }, parent_tool_use_id: null, session_id: sessionId });
+      out({ type: 'assistant', message: msg([{ type: 'tool_use', id, name: 'Agent', input: { description, subagent_type: type, prompt: `${description} (lancé par le stub)`, ...(bg ? { run_in_background: true } : {}) } }], null), parent_tool_use_id: null, session_id: sessionId });
       out({ type: 'system', subtype: 'task_started', task_id: task, tool_use_id: id, description, subagent_type: type, is_backgrounded: !!bg, session_id: sessionId });
       say(`Je m'occupe de: ${description}.`, id);
       for (let k = 0; k < Number(n); k++) {

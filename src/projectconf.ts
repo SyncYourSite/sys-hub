@@ -1,0 +1,210 @@
+// Réglages d'un projet: son équipe et où elle travaille. Gardés dans les Brains (projects/<projet>/team.yml), écrits par
+// le hub depuis « Réglages du projet », jamais par un agent.
+//
+//   workflow: mon-site/feature.yml            # workflow proposé pour les nouvelles tâches
+//   dev:      { servers: [dev-1, dev-2], manager: true, manager_role: manager, workers: 3, role: build, tools: [], mcp: [] }
+//   test:     { servers: [qa-1], testers: 2, role: qa, tools: [], mcp: [] }
+//   security: { enabled: true, servers: [qa-1], role: security, tools: [], mcp: [] }
+//   hosts:    [{ node: docker-vm, mode: test-host }]   # test-host: tests + conteneurs · host: conteneurs seulement
+//   apps:     [{ name: web, server: docker-vm }]       # chaque application (conteneur) sur son serveur
+//   sessions: { reuse: true }                          # un agent continue (en copie) sa session précédente du projet
+//
+// Effet sur les workflows du projet (moteur): une étape ne part que sur les serveurs de son équipe (si l'un d'eux a la
+// capacité demandée), une étape « équipe » prend le nombre de devs réglé ici, et les outils/MCP de l'équipe s'ajoutent à
+// ceux de l'étape (un MCP n'est ajouté que s'il est réellement installé sur le serveur choisi).
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { parse as parseYaml, stringify } from 'yaml';
+import type { NodeConf } from './types.ts';
+
+/** Le chemin projects/<projet> des Brains ouvre-t-il le dossier d'un AUTRE projet ? Sur un disque qui ignore la casse
+ *  (macOS par défaut), projects/Demo est projects/demo: pour Demo, rien n'y est lu ni écrit (notes, contexte, réglages,
+ *  workflows, journal), sinon il écraserait demo. Le nom de ce dossier-là; null: le sien (nom exact), ou aucun. */
+export function brainsAlias(brains: string, project: string): string | null {
+  const root = join(brains, 'projects'); let names: string[];
+  try { names = readdirSync(root); } catch { return null; }
+  if (names.includes(project)) return null;
+  try { lstatSync(join(root, project)); } catch { return null; }                // rien à ce nom, même à la casse près
+  return names.find(n => n.toLowerCase() === project.toLowerCase()) ?? project;
+}
+/** Pourquoi rien n'est enregistré pour ce projet dans les Brains (brainsAlias). */
+export const aliasError = (project: string, other: string) =>
+  `les Brains ne distinguent pas ${project} de ${other} (même nom, à une majuscule près) : rien n'est enregistré pour ${project}, pour ne pas écraser le dossier du projet ${other}`;
+
+export interface GroupConf { servers: string[]; role: string; tools: string[]; mcp: string[] }
+export interface ProjectConf {
+  project: string; exists: boolean; workflow: string;
+  dev: GroupConf & { manager: boolean; managerRole: string; workers: number };
+  test: GroupConf & { testers: number };
+  security: GroupConf & { enabled: boolean };
+  hosts: { node: string; mode: 'test-host' | 'host' }[];
+  apps: { name: string; server: string }[];
+  /** reuse: une nouvelle session d'agent continue (en copie) la session récente du même rôle sur la même machine, pour
+   *  garder ce qu'il sait déjà du code (oui par défaut). Jamais la session d'un autre projet. */
+  sessions: { reuse: boolean };
+}
+export type Team = 'dev' | 'test' | 'security';
+
+// des points permis (acme.github.io), jamais au début: « . » et « .. » ne peuvent pas être un nom; pas de « / »
+export const PROJECT_RE = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;   // points permis (acme.github.io), jamais « .. »
+const TOOL_RE = /^[A-Za-z_][\w-]*(\([^\n\r]{1,200}\))?$/;
+const MCP_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const APP_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+// identifiant Brains d'un workflow « <projet>/<fichier>.yml »: le projet comme PROJECT_RE (points, majuscules), jamais « .. »,
+// ni point au début, ni « / » en plus (le chemin reste dans projects/<projet>/pipelines/)
+export const PIPE_RE = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]*\.ya?ml$/;
+const MAX_AGENTS = 12;
+
+const fileOf = (brains: string, project: string) => {
+  if (!PROJECT_RE.test(project)) throw new Error('nom de projet invalide');
+  return join(brains, 'projects', project, 'team.yml');
+};
+const isDockerOnly = (n: NodeConf) => n.caps.length > 0 && n.caps.every(c => c === 'docker');
+
+/** Sans réglages: déduits des capacités des serveurs (build → DEV, qa → TEST et sécurité, docker → hébergement).
+ *  Avec la liste des rôles des Brains, un rôle absent est remplacé par le plus proche qui existe. */
+export function defaultConf(project: string, nodes: NodeConf[], roles?: Set<string>): ProjectConf {
+  const has = (c: string) => nodes.filter(n => n.caps.includes(c)).map(n => n.id);
+  const dev = has('build'); const qa = has('qa'); const agents = nodes.filter(n => !isDockerOnly(n)).map(n => n.id);
+  const devServers = dev.length ? dev : agents; const testServers = qa.length ? qa : devServers;
+  const pick = (...names: string[]) => (roles ? names.find(r => roles.has(r)) : undefined) ?? names[0]!;
+  return {
+    project, exists: false, workflow: '',
+    dev: { servers: devServers, manager: true, managerRole: pick('manager', 'architect', 'build'), workers: 2, role: pick('build', 'fix'), tools: [], mcp: [] },
+    test: { servers: testServers, testers: 1, role: pick('qa', 'reviewer'), tools: [], mcp: [] },
+    security: { enabled: true, servers: testServers, role: pick('security', 'reviewer', 'qa'), tools: [], mcp: [] },
+    hosts: has('docker').map(node => ({ node, mode: 'test-host' as const })), apps: [],
+    sessions: { reuse: true },
+  };
+}
+
+const strs = (v: unknown): string[] => (Array.isArray(v) ? v.map(x => String(x ?? '').trim()).filter(Boolean) : []);
+const int = (v: unknown, d: number) => { const n = Number(v); return Number.isInteger(n) ? n : d; };
+/** Un « non » écrit à la main dans team.yml: false, no, off, non, "false" ou 0 (toute casse). YAML 1.2 lit no/off comme du texte. */
+const isOff = (v: unknown) => v === false || v === 0 || (typeof v === 'string' && /^(false|no|off|non|0)$/i.test(v.trim()));
+
+/** Lit les réglages (ou ceux par défaut). Un fichier abîmé ne bloque rien: on retombe sur les valeurs par défaut. */
+export function readProjectConf(brains: string, project: string, nodes: NodeConf[], roles?: Set<string>): ProjectConf {
+  const d = defaultConf(project, nodes, roles); const f = fileOf(brains, project);
+  if (!existsSync(f) || brainsAlias(brains, project)) return d;          // le team.yml d'un autre projet n'est pas le sien
+  let y: any; try { y = parseYaml(readFileSync(f, 'utf8')) ?? {}; } catch { return d; }
+  if (!y || typeof y !== 'object' || Array.isArray(y)) return d;          // une liste n'est pas des réglages
+  const g = (k: string) => (y[k] && typeof y[k] === 'object' ? y[k] : {});
+  const dv = g('dev'), ts = g('test'), sc = g('security');
+  return {
+    project, exists: true, workflow: typeof y.workflow === 'string' ? y.workflow : '',
+    dev: { servers: dv.servers ? strs(dv.servers) : d.dev.servers, manager: dv.manager !== false, managerRole: String(dv.manager_role ?? d.dev.managerRole), workers: int(dv.workers, d.dev.workers), role: String(dv.role ?? d.dev.role), tools: strs(dv.tools), mcp: strs(dv.mcp) },
+    test: { servers: ts.servers ? strs(ts.servers) : d.test.servers, testers: int(ts.testers, d.test.testers), role: String(ts.role ?? d.test.role), tools: strs(ts.tools), mcp: strs(ts.mcp) },
+    security: { enabled: sc.enabled !== false, servers: sc.servers ? strs(sc.servers) : d.security.servers, role: String(sc.role ?? d.security.role), tools: strs(sc.tools), mcp: strs(sc.mcp) },
+    hosts: Array.isArray(y.hosts) ? y.hosts.filter((x: any) => x && x.node).map((x: any) => ({ node: String(x.node), mode: x.mode === 'host' ? 'host' as const : 'test-host' as const })) : d.hosts,
+    apps: Array.isArray(y.apps) ? y.apps.filter((x: any) => x && x.name).map((x: any) => ({ name: String(x.name), server: String(x.server ?? '') })) : [],
+    // absent (ancien fichier): oui; « sessions: false » ou un « non » écrit à la main (reuse: no, off, non, "false", 0): non
+    sessions: { reuse: !isOff(y.sessions) && !isOff(g('sessions').reuse) },
+  };
+}
+
+/** Vérifie des réglages venus de l'interface. Renvoie la version propre, ou la liste des erreurs. */
+export function validateProjectConf(input: any, project: string, ctx: { nodes: NodeConf[]; roles: Set<string>; mcp: Set<string>; pipelines: string[] }): { conf?: ProjectConf; errors: string[] } {
+  const errors: string[] = []; const ids = new Set(ctx.nodes.map(n => n.id));
+  const agentNodes = new Set(ctx.nodes.filter(n => !isDockerOnly(n)).map(n => n.id));
+  const base = defaultConf(project, ctx.nodes, ctx.roles); const i = input && typeof input === 'object' ? input : {};
+  const group = <T extends object>(key: Team, label: string, def: GroupConf & T, extra: (raw: any) => T): GroupConf & T => {
+    const raw = i[key] && typeof i[key] === 'object' ? i[key] : {};
+    const servers = [...new Set(raw.servers === undefined ? def.servers : strs(raw.servers))];
+    for (const s of servers) { if (!ids.has(s)) errors.push(`${label} : serveur inconnu « ${s} »`); else if (!agentNodes.has(s)) errors.push(`${label} : « ${s} » n'héberge que des conteneurs (pas d'agent)`); }
+    const role = String(raw.role ?? def.role).trim();
+    if (!ctx.roles.has(role)) errors.push(`${label} : rôle inconnu « ${role} » (page Agents & skills)`);
+    const tools = [...new Set(strs(raw.tools))]; for (const t of tools) if (!TOOL_RE.test(t)) errors.push(`${label} : outil invalide « ${t.slice(0, 60)} » (ex. Bash(npm test), Edit)`);
+    if (tools.length > 30) errors.push(`${label} : 30 outils au plus`);
+    const mcp = [...new Set(strs(raw.mcp))]; for (const m of mcp) { if (!MCP_RE.test(m)) errors.push(`${label} : nom de MCP invalide « ${m} »`); else if (!ctx.mcp.has(m)) errors.push(`${label} : MCP « ${m} » absent de la config MCP (Connexions)`); }
+    return { servers, role, tools, mcp, ...extra(raw) } as GroupConf & T;
+  };
+  const count = (v: unknown, d: number, label: string) => { const n = v === undefined ? d : Number(v); if (!Number.isInteger(n) || n < 0 || n > MAX_AGENTS) { errors.push(`${label} : entre 0 et ${MAX_AGENTS}`); return d; } return n; };
+  const dev = group('dev', 'DEV', base.dev, raw => ({ manager: raw.manager === undefined ? true : raw.manager !== false, managerRole: String(raw.managerRole ?? raw.manager_role ?? base.dev.managerRole).trim(), workers: count(raw.workers, base.dev.workers, 'DEV : nombre de devs') }));
+  if (dev.manager && !ctx.roles.has(dev.managerRole)) errors.push(`DEV : rôle du manager inconnu « ${dev.managerRole} »`);
+  if (!dev.servers.length && (dev.workers > 0 || dev.manager)) errors.push('DEV : choisis au moins un serveur');
+  const test = group('test', 'TEST', base.test, raw => ({ testers: count(raw.testers, base.test.testers, 'TEST : nombre de testeurs') }));
+  if (!test.servers.length && test.testers > 0) errors.push('TEST : choisis au moins un serveur');
+  const security = group('security', 'SÉCURITÉ', base.security, raw => ({ enabled: raw.enabled !== false }));
+  if (security.enabled && !security.servers.length) errors.push('SÉCURITÉ : choisis au moins un serveur');
+  const hosts: ProjectConf['hosts'] = []; const seen = new Set<string>();
+  for (const x of Array.isArray(i.hosts) ? i.hosts : base.hosts) {
+    const node = String(x?.node ?? ''); if (!node || seen.has(node)) continue; seen.add(node);
+    if (!ids.has(node)) { errors.push(`Hébergement : serveur inconnu « ${node} »`); continue; }
+    const n = ctx.nodes.find(y => y.id === node)!;
+    if (!n.caps.includes('docker')) errors.push(`Hébergement : « ${node} » n'a pas Docker (capacité docker, page Serveurs)`);
+    hosts.push({ node, mode: x?.mode === 'host' ? 'host' : 'test-host' });
+  }
+  const apps: ProjectConf['apps'] = []; const names = new Set<string>();
+  for (const a of Array.isArray(i.apps) ? i.apps : []) {
+    const name = String(a?.name ?? '').trim().toLowerCase(); const server = String(a?.server ?? '').trim();
+    if (!APP_RE.test(name)) { errors.push(`Application « ${name || '?'} » : nom invalide (minuscules, chiffres, - et _)`); continue; }
+    if (names.has(name)) { errors.push(`Application « ${name} » en double`); continue; } names.add(name);
+    if (!hosts.some(hh => hh.node === server)) errors.push(`Application « ${name} » : choisis un de tes serveurs d'hébergement`);
+    apps.push({ name, server });
+  }
+  if (apps.length > 30) errors.push('30 applications au plus');
+  const workflow = String(i.workflow ?? '').trim();
+  if (workflow && (!PIPE_RE.test(workflow) || !ctx.pipelines.includes(workflow))) errors.push(`workflow par défaut inconnu « ${workflow} »`);
+  // reprise des sessions: oui ou non, rien d'autre (une chaîne « false » ne doit pas valoir oui en silence)
+  const sessions = { ...base.sessions };
+  if (i.sessions !== undefined && i.sessions !== null) {
+    if (typeof i.sessions !== 'object' || Array.isArray(i.sessions)) errors.push('Sessions : réglages invalides');
+    else if (i.sessions.reuse !== undefined) {
+      if (typeof i.sessions.reuse === 'boolean') sessions.reuse = i.sessions.reuse;
+      else errors.push('Sessions : « reprendre la session précédente » doit valoir oui ou non (true ou false)');
+    }
+  }
+  if (errors.length) return { errors };
+  return { conf: { project, exists: true, workflow, dev, test, security, hosts, apps, sessions }, errors };
+}
+
+export function writeProjectConf(brains: string, c: ProjectConf): string {
+  const f = fileOf(brains, c.project);
+  const other = brainsAlias(brains, c.project); if (other) throw new Error(aliasError(c.project, other));
+  mkdirSync(join(f, '..'), { recursive: true });
+  const g = (x: GroupConf) => ({ servers: x.servers, role: x.role, ...(x.tools.length ? { tools: x.tools } : {}), ...(x.mcp.length ? { mcp: x.mcp } : {}) });
+  const body = {
+    ...(c.workflow ? { workflow: c.workflow } : {}),
+    dev: { ...g(c.dev), manager: c.dev.manager, manager_role: c.dev.managerRole, workers: c.dev.workers },
+    test: { ...g(c.test), testers: c.test.testers },
+    security: { enabled: c.security.enabled, ...g(c.security) },
+    hosts: c.hosts, apps: c.apps,
+    sessions: { reuse: c.sessions?.reuse !== false },
+  };
+  const text = `# Réglages du projet ${c.project} : son équipe et ses serveurs. Écrit par le hub (page « Réglages du projet »).\n# dev/test/security: serveurs, nombre d'agents, rôle, outils et MCP en plus · hosts: test-host (tests + conteneurs) ou host (conteneurs seulement)\n# sessions.reuse: un agent continue sa session précédente du projet (même machine, même rôle) au lieu de repartir de zéro\n${stringify(body)}`;
+  writeFileSync(`${f}.tmp`, text); renameSync(`${f}.tmp`, f);
+  return `projects/${c.project}/team.yml`;
+}
+
+/** L'équipe d'une étape de workflow, d'après son rôle (ou son script). */
+export function teamOfStep(step: { type: string; role?: string; script?: string; id: string }, c: ProjectConf): Team | 'manager' | null {
+  const role = String(step.role ?? '').toLowerCase();
+  if (step.type === 'script') return step.script === 'scan' ? (c.security.enabled ? 'security' : 'test') : step.script === 'preview' ? 'test' : null;
+  if (step.type !== 'agent' && step.type !== 'team') return null;
+  // une équipe (type team) n'est jamais le manager, même avec le rôle choisi pour lui: c'est lui qui la nourrit
+  if (step.type === 'agent' && role && role === c.dev.managerRole.toLowerCase()) return 'manager';
+  if (step.type === 'agent' && /^(manager|architect|analy|plan|lead)/.test(role)) return 'manager';
+  if (role === c.test.role.toLowerCase() || /^(qa|test)/.test(role)) return 'test';
+  if (role === c.security.role.toLowerCase() || /^(secu|audit|scan)/.test(role)) return c.security.enabled ? 'security' : 'test';
+  return 'dev';
+}
+
+/** Les serveurs où une étape de ce projet a le droit de partir (null = pas de restriction). */
+export function serversFor(step: { type: string; role?: string; script?: string; id: string }, c: ProjectConf | null): string[] | null {
+  if (!c || !c.exists) return null;
+  const t = teamOfStep(step, c); if (!t) return null;
+  const list = t === 'manager' || t === 'dev' ? c.dev.servers : t === 'test' ? c.test.servers : c.security.servers;
+  return list.length ? list : null;
+}
+
+/** Outils et MCP que l'équipe ajoute à une session d'agent. Seulement pour les rôles réglés tels quels (les devs, le
+ *  manager, les testeurs, la sécurité): un relecteur, un rôle maison ou un architecte ne reçoit jamais les droits des devs. */
+export function extrasFor(role: string | undefined, c: ProjectConf | null): { tools: string[]; mcp: string[] } {
+  const none = { tools: [], mcp: [] };
+  if (!c || !c.exists || !role) return none;
+  // rôles exacts seulement; sécurité coupée: son rôle travaille avec TEST (comme teamOfStep), donc avec ses outils
+  const g = role === c.dev.role || (c.dev.manager && role === c.dev.managerRole) ? c.dev
+    : role === c.test.role ? c.test : role === c.security.role ? (c.security.enabled ? c.security : c.test) : null;
+  return g ? { tools: g.tools, mcp: g.mcp } : none;
+}

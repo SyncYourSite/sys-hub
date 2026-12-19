@@ -1,0 +1,36 @@
+# The SyS Hub demo: fake agents on three fake machines, no account, no token, nothing leaves the container.
+# Guide: docs/deploy.md · docs/deploy.fr.md (section 2).
+#
+#   docker compose -f compose.demo.yaml up        then open http://127.0.0.1:8799 (the first time, it builds the image)
+#   docker compose -f compose.demo.yaml down      removes it; nothing is kept
+#
+# The demo is a Compose project of its own (sys-hub-demo), apart from the hub of compose.yaml. Its commands never touch
+# the hub or the hub's volumes, even "down -v". It runs with no .env, and with a .env whose token is still empty.
+
+name: sys-hub-demo
+
+services:
+  demo:
+    build:
+      context: .
+      target: demo
+    image: sys-hub:demo
+    # Always built from this folder, never looked up on Docker Hub: no image is published, so a first "up" would print
+    # "pull access denied" before building. Each "up" runs the code you have; when nothing changed, the build is cached.
+    pull_policy: build
+    # Fake agents and no token, so its port is published on this computer's 127.0.0.1 only. Keep it that way.
+    command: ["demo", "--host", "0.0.0.0", "--port", "8799", "--insecure-no-token"]
+    ports:
+      - "127.0.0.1:${DEMO_PORT_PUBLISHED:-8799}:8799"
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    # Not read-only: the demo builds its fake machines and Git repositories inside the container, and they go with it.
+    restart: "no"

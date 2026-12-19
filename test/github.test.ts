@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { chromium, type Browser, type Page } from 'playwright-core';
-import { makeHub, waitFor, type TestHub } from './helpers.ts';
+import { makeHub, openTab, waitFor, type TestHub } from './helpers.ts';
 import { createServerFor } from '../src/server.ts';
 import { PKG_ROOT } from '../src/install.ts';
 import { assertCommand } from '../src/transport.ts';
@@ -87,12 +87,12 @@ describe('compte GitHub des machines (connexion depuis le hub, jeton gardé sur 
       page = await (await browser.newContext({ viewport: { width: 1500, height: 950 } })).newPage();
       page.on('pageerror', e => errors.push(`pageerror: ${e.message}`));
       page.on('console', m => { if (m.type() === 'error') errors.push(`console: ${m.text()} (${m.location().url})`); });
-      await page.goto(base); await page.waitForSelector('#tabs button[data-tab=mcp]');
+      await page.goto(base); await page.waitForSelector('#tabs .nav-i');
     });
     after(async () => { await browser?.close(); });
 
     it('page Connexions: « Se connecter avec GitHub » montre le code, puis le compte; « Ajouter un projet » propose ses dépôts', async () => {
-      await page.click('#tabs button[data-tab=mcp]');
+      await openTab(page, 'mcp');
       await page.waitForSelector('#gh-box [data-gh-login=dev]');
       await page.click('#gh-box [data-gh-login=dev]');
       await page.waitForSelector('[data-gh-flow=dev] .gh-code', { timeout: 15_000 });

@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# Git d'un projet, vu depuis le clone principal de ce serveur ($WORK/<dépôt>), pour l'arbre Git du hub:
+#   graph  <dépôt>            branches (locales et origin) et derniers commits, après un fetch; ce qui est sur origin ou pas
+#   diff   <dépôt> <branche>  fichiers changés et patch de la branche par rapport à main
+#   branch <dépôt> <branche>  crée la branche depuis origin/main et la pousse (nouvelle fonctionnalité liée à une tâche)
+#   push   <dépôt> <branche>  pousse la branche (jamais main/master: ça passe par une pull request ou « ship »); dit si
+#                             quelque chose est parti d'ici (« changed »), jamais de push forcé
+#   pr     <dépôt> <branche>  ouvre une pull request avec gh (titre et texte lus en JSON sur stdin)
+# Les arguments sont vérifiés par entry.sh puis encore ici. Aucune commande libre: seulement ces cinq-là.
+set -Eeuo pipefail
+WORK="${WORK_HOME:-$HOME/work}"
+cmd="${1:-}"; repo="${2:-}"; br="${3:-}"
+bad() { echo "arguments invalides" >&2; exit 64; }
+[[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || bad
+d="$WORK/$repo"
+[[ -d "$d/.git" || -f "$d/.git" ]] || { echo "dépôt $repo absent de ce serveur" >&2; exit 3; }
+# pas de « origin/… », « refs/… », « remotes/… » ni de HEAD: une branche locale origin/main masquerait la vraie
+okbr() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$ && "$1" != *..* && "$1" != *//* && "$1" != */ && "$1" != *.lock && "$1" != *@\{* \
+  && ! "$1" =~ ^(origin|refs|remotes)/ && "/$1/" != */HEAD/* ]]; }
+G() { git -C "$d" "$@"; }
+to() { if command -v timeout >/dev/null 2>&1; then timeout "$@"; else shift; "$@"; fi; }   # macOS sans coreutils: pas de timeout
+# la base (main, sinon master) sur origin, en nom complet: rien ne peut la masquer; HEAD si aucune des deux
+base_ref() { local b; for b in main master; do G rev-parse -q --verify "refs/remotes/origin/$b" >/dev/null && { echo "refs/remotes/origin/$b"; return; }; done; echo HEAD; }
+# la copie la plus avancée de la branche: origin quand la locale est en retard (travail poussé depuis un autre serveur)
+ref_of() {
+  local l="refs/heads/$1" r="refs/remotes/origin/$1" hl hr
+  hl=$(G rev-parse -q --verify "$l" 2>/dev/null || true); hr=$(G rev-parse -q --verify "$r" 2>/dev/null || true)
+  if [[ -n "$hl" && -n "$hr" ]]; then
+    if [[ "$hl" != "$hr" ]] && G merge-base --is-ancestor "$hl" "$hr" 2>/dev/null; then echo "$r"; else echo "$l"; fi
+  elif [[ -n "$hl" ]]; then echo "$l"
+  elif [[ -n "$hr" ]]; then echo "$r"
+  else return 1; fi
+}
+# avance / retard d'une branche locale sur SA copie d'origin (même nom), qu'un suivi soit réglé ou non: une branche d'agent
+# suit origin/main (worktree créé depuis main), son « upstream:track » compterait main. Absente d'origin: ses commits qui
+# ne sont sur aucune branche d'origin (pas encore poussés). Écrit comme %(upstream:track): un hub plus ancien le lit tel quel.
+# $rr: les branches d'origin, une par ligne, lues une seule fois (pas un appel à git par branche pour le savoir)
+track_of() {
+  local a b n
+  if [[ "$rr" == *$'\n'"refs/remotes/origin/$1"$'\n'* ]]; then
+    n=$(G rev-list --left-right --count "refs/heads/$1...refs/remotes/origin/$1" 2>/dev/null) || return 0
+    a=${n%%[!0-9]*}; b=${n##*[!0-9]}
+  else
+    a=$(G rev-list --count "refs/heads/$1" --not --remotes=origin -- 2>/dev/null) || return 0; b=0
+  fi
+  [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] || return 0
+  if (( a > 0 && b > 0 )); then echo "[ahead $a, behind $b]"; elif (( a > 0 )); then echo "[ahead $a]"; elif (( b > 0 )); then echo "[behind $b]"; fi
+  return 0
+}
+
+case "$cmd" in
+  graph)
+    [[ -z "$br" ]] || bad
+    # « #fetched »: branches d'origin relues à l'instant (avec plusieurs serveurs, le hub les prend chez un serveur à jour).
+    # Pas l'heure de FETCH_HEAD: un fetch qui échoue le vide et le date quand même.
+    if to 25 git -C "$d" fetch -q --prune origin 2>/dev/null; then echo "#fetched $(date +%s)"
+    else echo "#warn fetch impossible: branches distantes peut-être pas à jour"; fi
+    b=$(base_ref); echo "#base ${b#refs/remotes/}"
+    echo "#branches"
+    # séparateur \x1f, pas une tabulation: read garde les champs vides (pas de suivi) et les tabulations du sujet
+    f='%(refname)%1f%(objectname)%1f%(committerdate:unix)%1f%(upstream:track)%1f%(contents:subject)'
+    rr=$'\n'"$(G for-each-ref --format='%(refname)' refs/remotes/origin 2>/dev/null || true)"$'\n'
+    # les 60 branches les plus récentes PAR NOM (locale ou sur origin), chacune avec ses deux copies: 60 références
+    # feraient sortir la copie d'origin d'une vieille branche quand sa locale reste (plus récente), et le hub la dirait
+    # « pas encore poussée » alors qu'elle est sur origin. Un nom de branche n'a ni espace, ni « * », ni « ? », ni « [ »:
+    # motifs exacts. Rien que bash et git (une machine sans sed ni awk dans le PATH du hub lit pareil)
+    ps=(); k=0; sn=' '
+    while IFS= read -r n; do
+      n=${n#refs/heads/}; n=${n#refs/remotes/origin/}
+      [[ "$n" == HEAD || "$sn" == *" $n "* ]] && continue
+      sn+="$n "; ps+=("refs/heads/$n" "refs/remotes/origin/$n"); (( ++k < 60 )) || break
+    done < <(G for-each-ref --sort=-committerdate --format='%(refname)' refs/heads refs/remotes/origin 2>/dev/null || true)
+    seen=' '
+    # la base toujours (les 60 branches les plus récentes peuvent toutes l'être plus que main), puis les plus récentes;
+    # chaque branche une fois, avec pour une locale son avance / retard sur sa copie d'origin (track_of)
+    { [[ "$b" == HEAD ]] || G for-each-ref --format="$f" "refs/heads/${b#refs/remotes/origin/}" "$b" refs/remotes/origin/HEAD
+      [[ ${#ps[@]} -eq 0 ]] || G for-each-ref --sort=-committerdate --format="$f" "${ps[@]}"; } |
+    while IFS=$'\x1f' read -r ref sha at track subj; do
+      [[ "$seen" != *" $ref "* ]] || continue; seen+="$ref "
+      [[ "$ref" != refs/heads/* ]] || track=$(track_of "${ref#refs/heads/}")
+      printf '%s\t%s\t%s\t%s\t%s\n' "$ref" "$sha" "$at" "$track" "$subj"
+    done
+    echo "#commits"
+    lg=$(G log --topo-order -n 160 --format='%H%x09%P%x09%an%x09%at%x09%s' --branches --remotes=origin -- 2>/dev/null || true)
+    [[ -z "$lg" ]] || printf '%s\n' "$lg"
+    # les commits de l'arbre où pointe une branche d'origin, TOUTES (l'en-tête n'en liste que 60): le hub y lit exactement
+    # ce qui est sur origin (en ordre topologique, une branche qui atteint un commit lu est lue avant lui), sans dépendre
+    # de « #unpushed » (coupé à 500, faux quand les dates des commits ne suivent pas l'histoire). 160 lignes au plus.
+    # Avant « #unpushed »: un hub plus ancien lit ces lignes d'une colonne comme des commits illisibles et les ignore.
+    echo "#origin"
+    ws=' '; while IFS= read -r l; do [[ -z "$l" ]] || ws+="${l%%$'\t'*} "; done <<<"$lg"
+    so=' '
+    while IFS= read -r s; do
+      [[ -n "$s" && "$ws" == *" $s "* && "$so" != *" $s "* ]] || continue
+      so+="$s "; echo "$s"
+    done < <(G for-each-ref --format='%(objectname)' refs/remotes/origin 2>/dev/null || true)
+    # les commits des branches locales qui ne sont sur aucune branche d'origin: pas encore poussés (500 au plus). Après
+    # les commits: un hub plus ancien ignore cette section (une seule colonne par ligne)
+    echo "#unpushed"
+    G rev-list --max-count=500 --branches --not --remotes=origin -- 2>/dev/null || true
+    ;;
+  diff)
+    okbr "$br" || bad
+    # la dernière version poussée de la branche, et la base à jour: avec un vieux origin/main, une branche où main a été
+    # fusionné montrerait les changements de main comme les siens. Branche absente d'origin: la base seule.
+    b=$(base_ref); bs=()
+    [[ "$b" == HEAD || "$b" == "refs/remotes/origin/$br" ]] || bs=("+refs/heads/${b#refs/remotes/origin/}:$b")
+    to 20 git -C "$d" fetch -q origin "+refs/heads/$br:refs/remotes/origin/$br" ${bs[@]+"${bs[@]}"} 2>/dev/null \
+      || { [[ ${#bs[@]} -eq 0 ]] || to 20 git -C "$d" fetch -q origin "${bs[@]}" 2>/dev/null; } || true
+    ref=$(ref_of "$br") || { echo "branche inconnue : $br" >&2; exit 3; }
+    base=$(G merge-base "$b" "$ref" 2>/dev/null || echo "$b")
+    # le patch d'abord, dans un fichier: plus de 600 000 octets lus = coupé, et « #cut 1 » le dit au hub sans ambiguïté
+    # (des caractères décodés comptés là-bas se tromperaient sur un patch qui n'est pas en UTF-8)
+    p=$(mktemp); trap 'rm -f "$p"' EXIT
+    # « head » coupe la sortie: git reçoit SIGPIPE (141), qui n'est pas une erreur ici. 401 lignes: le hub voit la coupe.
+    { G diff --no-color --no-ext-diff -U3 "$base" "$ref" | head -c 600001 >"$p"; } || true
+    echo "#range $(G rev-parse --short "$base")..$(G rev-parse --short "$ref")"
+    if [[ $(wc -c <"$p") -gt 600000 ]]; then echo "#cut 1"; else echo "#cut 0"; fi
+    echo "#files"
+    { G diff --numstat "$base" "$ref" | head -n 401; } || true
+    echo "#patch"
+    head -c 600000 "$p"
+    ;;
+  branch)
+    okbr "$br" || bad
+    [[ "$br" =~ ^(main|master|HEAD)$ ]] && { echo "nom de branche réservé" >&2; exit 64; }
+    G rev-parse -q --verify "refs/heads/$br" >/dev/null && { echo "la branche $br existe déjà" >&2; exit 3; }
+    taken() { echo "la branche $br existe déjà sur le dépôt distant : choisis un autre nom" >&2; exit 3; }
+    G rev-parse -q --verify "refs/remotes/origin/$br" >/dev/null && taken
+    G branch --no-track "$br" "$(base_ref)"
+    # push refusé: la branche qu'on vient de créer est retirée, sinon chaque nouvel essai répondrait « existe déjà ».
+    # Le nom déjà pris sur le dépôt distant (poussé d'ailleurs) se dit tel quel: réessayer n'y changerait rien.
+    G push -q -u origin "refs/heads/$br:refs/heads/$br" 2>&1 | tail -n 3 \
+      || { G branch -q -D "$br" >/dev/null 2>&1 || true
+           to 15 git -C "$d" ls-remote --exit-code --heads origin "refs/heads/$br" >/dev/null 2>&1 && taken
+           echo "push impossible : branche pas créée, réessaie plus tard" >&2; exit 5; }
+    echo "{\"branch\":\"$br\",\"pushed\":true}"
+    ;;
+  push)
+    okbr "$br" || bad
+    [[ "$br" =~ ^(main|master)$ ]] && { echo "pas de push direct sur $br : passe par une pull request" >&2; exit 64; }
+    G rev-parse -q --verify "refs/heads/$br" >/dev/null || { echo "branche $br absente de ce serveur (rien à pousser d'ici)" >&2; exit 3; }
+    # --porcelain: une ligne par référence (« = » déjà à jour, « ! » refusée): le hub apprend si quelque chose est parti
+    # d'ici (changed: false, rien à pousser: une autre copie de la branche a peut-être le travail), et un refus se dit en
+    # français en dernière ligne, pas avec les conseils de git (« hint: … »)
+    e=$(mktemp); trap 'rm -f "$e"' EXIT
+    if o=$(G push --porcelain -u origin "refs/heads/$br:refs/heads/$br" 2>"$e"); then
+      ch=' '; while IFS= read -r l; do [[ "$l" == ?$'\t'refs/heads/* ]] && { ch=${l:0:1}; break; }; done <<<"$o"
+      [[ "$ch" == '=' ]] && c=false || c=true
+      echo "{\"branch\":\"$br\",\"pushed\":true,\"changed\":$c}"
+    else
+      why=''; while IFS= read -r l; do [[ "$l" == '!'$'\t'* ]] && { why=${l##*$'\t'}; break; }; done <<<"$o"
+      case "$why" in
+        *non-fast-forward*|*'fetch first'*|*'stale info'*)
+          echo "push refusé : origin a sur $br des commits que la copie de ce serveur n'a pas (en retard ou divergée). Récupère-les d'abord (rebase ou fusion) : le hub ne force jamais un push" >&2; exit 6 ;;
+        *'remote rejected'*)
+          r=$(sed -n 's/^remote: *//p' "$e" | sed 's/[[:space:]]*$//' | grep -v '^$' | tail -n 1 || true)
+          echo "push refusé par origin${r:+ : $r} ${why#*] }" >&2; exit 6 ;;
+      esac
+      m=$(grep -m1 -E '^(fatal|error): ' "$e" || true)
+      echo "push impossible${m:+ : ${m#*: }}" >&2; exit 1
+    fi
+    ;;
+  pr)
+    okbr "$br" || bad
+    command -v gh >/dev/null || { echo "gh absent : connecte GitHub sur ce serveur (page Connexions)" >&2; exit 3; }
+    command -v jq >/dev/null || { echo "jq absent" >&2; exit 3; }
+    in=$(head -c 80000)                                   # le hub envoie 16 000 caractères au plus (jusqu'à 4 octets chacun)
+    # coupés en caractères (jq), aux limites du hub: jamais un titre valide raccourci, jamais un caractère coupé en deux
+    title=$(jq -r '.title // empty | tostring | .[:240]' <<<"$in" || true); body=$(jq -r '.body // empty | tostring | .[:16000]' <<<"$in" || true)
+    [[ -n "$title" ]] || { echo "titre requis" >&2; exit 64; }
+    base=$(base_ref); base=${base#refs/remotes/origin/}; [[ "$base" == HEAD ]] && base=main
+    cd "$d" && gh pr create --head "$br" --base "$base" --title "$title" --body "${body:-Ouverte depuis SyS Hub.}" 2>&1 | tail -n 3
+    ;;
+  *) bad ;;
+esac

@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { connect } from 'node:net';
 import { join } from 'node:path';
 import { chromium, type Browser, type Page } from 'playwright-core';
-import { makeHub, waitFor, type TestHub } from './helpers.ts';
+import { makeHub, openTab, waitFor, type TestHub } from './helpers.ts';
 import { createServerFor } from '../src/server.ts';
 import { PKG_ROOT } from '../src/install.ts';
 
@@ -135,13 +135,13 @@ describe('Obsidian pour les Brains (conteneur à part, relais avec jeton) et pub
       page = await (await browser.newContext({ viewport: { width: 1500, height: 1000 } })).newPage();
       page.on('pageerror', e => errors.push(`pageerror: ${e.message}`));
       page.on('console', m => { if (m.type() === 'error') errors.push(`console: ${m.text()} (${m.location().url})`); });
-      await page.goto(base); await page.waitForSelector('#tabs button[data-tab=search]');
+      await page.goto(base); await page.waitForSelector('#tabs .nav-i');
     });
     after(async () => { await browser?.close(); });
 
     it('onglet Brains: Obsidian affiché dans le hub, une note modifiée se relit puis se publie', async () => {
       writeFileSync(join(t.sb.brains, 'global', 'note-ui.md'), '# Note écrite dans Obsidian\n');
-      await page.click('#tabs button[data-tab=search]');
+      await openTab(page, 'search');
       await page.frameLocator('#br-iframe').locator('#obs').waitFor({ timeout: 15_000 });
       await page.waitForSelector('#br-ch .br-row[data-path="global/note-ui.md"]', { timeout: 10_000 });
       await page.click('#br-ch .br-row[data-path="global/note-ui.md"] .br-name');

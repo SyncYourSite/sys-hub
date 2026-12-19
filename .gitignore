@@ -7,3 +7,9 @@ data/
 *.db-journal
 .env
 .DS_Store
+# Docker Compose: your local additions (HTTPS, ssh-agent) and the backups copied out of the volumes
+compose.override.yaml
+/backups/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

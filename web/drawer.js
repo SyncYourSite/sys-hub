@@ -1,6 +1,10 @@
 // Tiroir de droite: boîte « À traiter », lancement, flèche, session, nouveau workflow, propositions, installation d'une machine, journal d'une machine.
-import { S, $, h, fill, api, act, toast, ago, fmtCost, stateChip, confirmDialog, copyBlock, copyText, draft } from './core.js';
-import { questionUI, approvalUI, gateUI, interruptUI, retryUI, loadFeed, renderFeed, logLine } from './blocks.js';
+import { S, $, h, fill, api, act, toast, ago, fmtCost, stateChip, confirmDialog, copyBlock, copyText, draft, focusKey, refocus, typing, pill, section, subhead, emptyState, thumbs } from './core.js';
+import { questionUI, approvalUI, gateUI, interruptUI, retryUI, loadFeed, renderFeed, logLine, gateInfo, askGate, rememberGate,
+  WHO, cap, stuckText, specKnown, specOf, lastEventAt, lastEventKnown } from './blocks.js';
+import { taskInfo } from './team.js';
+import { taskPanel } from './tasks.js';
+import { appPanel } from './apps.js';
 import { current, drawEdges } from './canvas.js';
 import { renderConsole, agentList, composer } from './console.js';
 import { projects } from './flow.js';
@@ -8,14 +12,34 @@ import { loginPanel, loggedOut, loginButton } from './claude.js';
 import { connectedRepos } from './github.js';
 import { planePicker } from './plane.js';
 import { openBrowserView } from './docker.js';
+import { previewBlock } from './preview.js';
+import { observerBlock } from './observer.js';
 import { icon } from './flow.js';
 
-export function openDrawer(d) { S.drawer = d; renderDrawer(); }
-export function closeDrawer() { document.body.classList.remove('has-drawer'); S.drawer = null; S.selectedEdge = null; renderDrawer(); if (S.cv) drawEdges(); }
+// à l'ouverture le focus entre dans le tiroir (sur son titre, ou sur le champ que le panneau a choisi); à la fermeture il revient
+// sur ce qui l'avait ouvert, retrouvé par sa clé s'il a été redessiné entre-temps. Une ouverture automatique (application de test
+// prête) ne prend pas le focus: opts.focus = false.
+let opener = null; let openerKey = null;
+export function openDrawer(d, { focus = true } = {}) {
+  const was = S.drawer; S.drawer = d;
+  if (!was) { opener = document.activeElement; openerKey = focusKey(opener); }
+  const fresh = !was || was.type !== d.type || was.id !== d.id;
+  Promise.resolve(renderDrawer()).then(() => {
+    if (!fresh || !focus || S.drawer !== d || $('#drawer').contains(document.activeElement)) return;
+    const t = $('#drawer-title'); if (t) t.focus({ preventScroll: true });
+  });
+}
+export function closeDrawer() {
+  // tu écris dans un champ hors du tiroir (il s'était ouvert tout seul pendant que tu tapais): le focus y reste
+  const was = S.drawer; const stay = typing() && !$('#drawer').contains(document.activeElement);
+  document.body.classList.remove('has-drawer'); S.drawer = null; S.selectedEdge = null; renderDrawer(); if (S.cv) drawEdges();
+  const o = opener; const k = openerKey; opener = null; openerKey = null;
+  if (was && !stay) refocus(o, k);
+}
 const head = (t, wide) => {
   $('#drawer').classList.toggle('wide', !!wide); $('#drawer').classList.toggle('xwide', wide === 'x'); document.body.classList.toggle('has-drawer', true);
   // fenêtre macOS: le point rouge ferme vraiment; le jaune et le vert sont grisés (cette fenêtre ne se réduit ni ne s'agrandit)
-  return h('h2', {}, h('span', { class: 'lights' }, h('button', { class: 'lt r', id: 'drawer-x', 'aria-label': 'Fermer', title: 'Fermer', onclick: closeDrawer }), h('i', { class: 'lt y off', 'aria-hidden': 'true' }), h('i', { class: 'lt g off', 'aria-hidden': 'true' })), h('span', { class: 'wt', text: t, title: t }));
+  return h('h2', { id: 'drawer-title', tabindex: '-1' }, h('span', { class: 'lights' }, h('button', { class: 'lt r', id: 'drawer-x', 'aria-label': 'Fermer', title: 'Fermer', onclick: closeDrawer }), h('i', { class: 'lt y off', 'aria-hidden': 'true' }), h('i', { class: 'lt g off', 'aria-hidden': 'true' })), h('span', { class: 'wt', text: t, title: t }));
 };
 
 export async function renderDrawer() {
@@ -24,8 +48,16 @@ export async function renderDrawer() {
   el.classList.remove('hidden');
   try {
     if (d.type === 'inbox') {
+      // rien n'a changé dans « À traiter »: pas de reconstruction (ce que tu tapes, le curseur et les blocs dépliés restent)
       const items = S.state.inbox;
-      fill(el, head('À traiter'), items.length ? items.map(inboxItem) : h('div', { class: 'empty', text: 'Rien n\'attend ton action.' }));
+      const sig = JSON.stringify([items, S.inboxFilter || 'all', items.map((i) => { const t = itemTask(i); return t ? [t.key, t.title, t.color] : 0; })]);
+      // (seulement s'il est toujours affiché: un autre panneau chargé en retard a pu le remplacer)
+      if (d.sig === sig && d.root && el.contains(d.root)) return; d.sig = sig;
+      const had = el.contains(document.activeElement);
+      fill(el, head('À traiter'), inboxBody(items));
+      d.root = el.firstElementChild; inboxTick(d);
+      // l'élément traité est parti (réponse envoyée, relecture validée): le focus reste dans le tiroir, sur son titre
+      if (had && !el.contains(document.activeElement)) { const t = $('#drawer-title'); if (t) t.focus({ preventScroll: true }); }
     } else if (d.type === 'launch') launchPanel(el);
     else if (d.type === 'addrepo') await addRepoPanel(el);
     else if (d.type === 'edge') await edgePanel(el, d);
@@ -38,19 +70,131 @@ export async function renderDrawer() {
     else if (d.type === 'audit') await auditPanel(el, d);
     else if (d.type === 'clone') clonePanel(el, d);
     else if (d.type === 'claude') loginPanel(el, d, head);
+    else if (d.type === 'task') await taskPanel(el, d, head);
+    else if (d.type === 'app') await appPanel(el, d, head);
   } catch (e) { fill(el, head('Erreur'), h('div', { class: 'banner', text: e.message })); }
 }
 
-// ---------- boîte « À traiter » ----------
-export function inboxItem(i) {
-  const where = i.stepId ? `${i.stepId}: ` : '';
-  if (i.type === 'question') return h('div', { class: 'item', 'data-kind': 'question' }, h('b', { text: `${where}Question d'un agent` }), questionUI(i.runId, i.question, `${i.runId}:q`));
-  if (i.type === 'approval') return h('div', { class: 'item', 'data-kind': 'approval' }, h('b', { text: `${where}Autorisation demandée` }), approvalUI(i.runId, i.approvals, `${i.runId}:a`));
-  if (i.type === 'gate') return h('div', { class: 'item', 'data-kind': 'gate' }, h('b', { text: `${where}Relecture humaine` }), h('button', { class: 'primary', text: 'Ouvrir la relecture', onclick: () => openDrawer({ type: 'gate', id: i.gateId }) }), gateUI(i.gateId, `${i.gateId}:gate`));
-  if (i.type === 'stuck') return h('div', { class: 'item', 'data-kind': 'stuck' }, h('b', { text: `Workflow bloqué (${i.pipeline})` }), h('div', { text: i.reason }), h('button', { text: 'Ouvrir', onclick: () => { S.tab = 'canvas'; S.runId = i.pipelineRunId; S.snap = null; closeDrawer(); S.hooks.refresh(); } }));
-  if (i.type === 'proposal') return h('div', { class: 'item', 'data-kind': 'proposal' }, h('b', {}, `Workflow proposé pour ${i.project} `, stateChip(i.state)), h('div', { class: 'hint', text: i.goal.slice(0, 160) }),
-    i.errors && i.errors.length ? h('div', { class: 'hint', text: i.errors.join('. ') }) : null, h('button', { class: 'primary', text: 'Relire', onclick: () => openDrawer({ type: 'proposal', id: i.proposalId }) }));
-  return h('div', { class: 'item', 'data-kind': 'problem' }, h('b', { text: `Run ${i.state}${i.stepId ? ` (${i.stepId})` : ''}` }), h('div', { class: 'hint', text: i.note || '' }), retryUI(i.runId));
+// ---------- boîte « À traiter »: une carte par chose à faire, regroupées par tâche ----------
+// Chaque carte dit de quelle tâche il s'agit (pastille de sa couleur), depuis quand elle attend, ce qui s'est passé en une
+// phrase, et propose l'action principale. Jamais d'identifiant d'étape en guise d'explication.
+const KIND = {
+  gate: { f: 'review', label: 'Relecture', icon: 'eye', tone: 'info' },
+  proposal: { f: 'review', label: 'Relecture', icon: 'eye', tone: 'info' },
+  question: { f: 'ask', label: 'Question', icon: 'comment', tone: 'wait' },
+  approval: { f: 'ask', label: 'Autorisation', icon: 'shield', tone: 'wait' },
+  stuck: { f: 'stuck', label: 'Bloqué', icon: 'stop', tone: 'bad' },
+  run_problem: { f: 'stuck', label: 'Bloqué', icon: 'stop', tone: 'bad' },
+};
+const kindOf = (i) => KIND[i.type] || KIND.run_problem;
+const IBX_F = [['all', 'Tout'], ['review', 'Relectures'], ['ask', 'Questions'], ['stuck', 'Bloqués']];
+const runOf = (id) => ((S.state && S.state.runs) || []).find((r) => r.id === id) || null;
+const agentOf = (i) => { const r = i.runId ? runOf(i.runId) : null; return WHO[(r && r.role) || ''] || WHO[i.stepId || ''] || 'l\'agent'; };
+/** La tâche d'un lancement (clé, titre, couleur: les mêmes que le cockpit), null pour ce qui n'appartient à aucun workflow. */
+function taskOfPr(prId, pipeline = '') {
+  if (!prId) return null;
+  const pr = ((S.state && S.state.pipelineRuns) || []).find((x) => x.id === prId) || null;
+  const project = pr ? pr.repo : '';
+  const t = { ...taskInfo(project, prId), project, prId };
+  if (!t.card && !t.pr) { t.key = pipeline || 'Workflow'; t.title = pipeline ? `Workflow « ${pipeline} »` : 'Workflow'; }
+  return t;
+}
+function itemTask(i) {
+  const r = !i.pipelineRunId && i.runId ? runOf(i.runId) : null;
+  return taskOfPr(i.pipelineRunId || (r && r.pipelineRunId), i.pipeline);
+}
+const hasKey = (t) => !!t && (!!t.card || /^[A-Z0-9]{1,5}-\d+$/.test(t.key));
+export const taskChip = (t) => h('span', { class: `tg-chip tg${t.color || 0}`, title: `${t.key} — ${t.title}${t.wf ? ` (workflow ${t.wf})` : ''}` }, h('i', { 'aria-hidden': 'true' }), h('span', { text: t.key }));
+/** Depuis quand ça attend: horodatage du hub s'il le donne, sinon la relecture (ouverte à…); une question ou une autorisation:
+ *  la fin du tour de l'agent (son dernier événement; le début de sa session dirait depuis quand il travaille, pas depuis quand il
+ *  t'attend); sinon la fin de sa session. null: pas encore connu (demandé, puis affiché). */
+function waitSince(i) {
+  const own = i.since || i.waitingSince || i.ts || i.createdAt; if (own) return Number(own);
+  if (i.type === 'gate') { const g = gateInfo(i.gateId); return g ? Number(g.createdAt) || null : null; }
+  if ((i.type === 'question' || i.type === 'approval') && i.runId) return lastEventKnown(i.runId);
+  const r = i.runId ? runOf(i.runId) : null; if (r) return Number(r.finishedAt || r.createdAt) || null;
+  if (i.type === 'stuck') { const last = ((S.state && S.state.runs) || []).filter((x) => x.pipelineRunId === i.pipelineRunId).map((x) => Number(x.finishedAt || x.createdAt) || 0); return last.length ? Math.max(...last) : null; }
+  return null;
+}
+function waitEl(i) {
+  const ts = waitSince(i);
+  const el = h('span', { class: 'ibx-ago', 'data-ts': ts || null, text: ts ? `depuis ${ago(ts)}` : '' });
+  const show = (at) => { if (at) { el.dataset.ts = String(at); el.textContent = `depuis ${ago(at)}`; } };
+  if (!ts && i.type === 'gate') askGate(i.gateId).then((g) => show(g && Number(g.createdAt)), () => {});
+  else if (!ts && (i.type === 'question' || i.type === 'approval') && i.runId) lastEventAt(i.runId).then(show, () => {});
+  return el;
+}
+// « depuis 12 min » avance tout seul tant que la boîte est ouverte (sans la redessiner)
+function inboxTick(d) {
+  if (d.tick) return;
+  d.tick = setInterval(() => {
+    if (S.drawer !== d) { clearInterval(d.tick); return; }
+    for (const s of document.querySelectorAll('#drawer .ibx-ago[data-ts]')) s.textContent = `depuis ${ago(Number(s.dataset.ts))}`;
+  }, 20_000);
+}
+/** La phrase qui dit ce qui s'est passé et ce que tu as à faire. */
+function sayOf(i, t) {
+  const on = t && hasKey(t) ? t.key : '';
+  if (i.type === 'question') return `${cap(agentOf(i))} te pose une question${on ? ` sur ${on}` : ''} : réponds, il reprend aussitôt.`;
+  if (i.type === 'approval') return `${cap(agentOf(i))} attend ton autorisation pour continuer${on ? ` ${on}` : ''} : lis ce qu'il veut lancer, puis autorise-le.`;
+  if (i.type === 'gate') return on ? `L'équipe a fini ${on} : vérifie l'application, puis valide ou demande une correction.`
+    : `Le workflow${t && t.wf ? ` « ${t.wf} »` : ''} attend ta relecture : vérifie le travail, puis valide ou demande une correction.`;
+  // qui s'est arrêté, nommé (« le dev », « la relecture »), jamais par l'identifiant de son étape
+  if (i.type === 'stuck') return stuckText(i.reason, i.pipelineRunId).text;
+  if (i.type === 'proposal') return i.state === 'ready' ? `Claude a proposé un workflow pour « ${i.project} » : relis-le avant qu'il soit écrit dans Brains.`
+    : `La proposition de workflow pour « ${i.project} » n'a pas abouti${i.state === 'invalid' ? ' : elle n\'est pas valide' : ''}. Relis-la pour la corriger ou la rejeter.`;
+  const how = i.state === 'lost' ? 'ne répond plus' : i.state === 'cancelled' ? 'a été annulée' : 's\'est arrêtée en erreur';
+  return `La session ${agentOf(i).replace(/^le /, 'du ').replace(/^l'/, 'de l\'').replace(/^un /, 'd\'un ')} ${how}${i.note ? ` : ${i.note}` : '.'}`;
+}
+const openWorkflow = (prId) => { S.tab = 'canvas'; S.runId = prId; S.snap = null; closeDrawer(); S.hooks.refresh(); };
+const consoleBtn = (runId) => h('button', { class: 'ghost sm', 'data-key': `run:${runId}`, text: 'Voir la console', onclick: () => openDrawer({ type: 'run', id: runId }) });
+/** Ce qu'on peut faire depuis la carte: l'action principale d'abord. */
+function actsOf(i) {
+  if (i.type === 'question') return [questionUI(i.runId, i.question, `${i.runId}:q`), h('div', { class: 'ibx-more' }, consoleBtn(i.runId))];
+  if (i.type === 'approval') return [approvalUI(i.runId, i.approvals, `${i.runId}:a`), h('div', { class: 'ibx-more' }, consoleBtn(i.runId))];
+  if (i.type === 'gate') {
+    const relire = h('button', { class: 'primary', 'data-key': `open:${i.gateId}`, text: 'Relire', title: 'L\'application de test, le guide laissé par l\'agent, ta décision', onclick: () => openDrawer({ type: 'gate', id: i.gateId }) });
+    return gateUI(i.gateId, `${i.gateId}:gate`, { fold: true, lead: relire, prId: i.pipelineRunId });
+  }
+  if (i.type === 'stuck') return h('div', { class: 'row' }, h('button', { class: 'primary', 'data-key': `open:${i.pipelineRunId}`, text: 'Ouvrir le workflow', onclick: () => openWorkflow(i.pipelineRunId) }));
+  if (i.type === 'proposal') return [h('div', { class: 'hint ibx-quote', text: String(i.goal || '').slice(0, 160) }), i.errors && i.errors.length ? h('div', { class: 'hint', text: i.errors.join('. ') }) : null,
+    h('div', { class: 'row' }, h('button', { class: 'primary', 'data-key': `open:${i.proposalId}`, text: 'Relire', onclick: () => openDrawer({ type: 'proposal', id: i.proposalId }) }))];
+  return [retryUI(i.runId), h('div', { class: 'ibx-more' }, consoleBtn(i.runId))];
+}
+/** Une carte. grouped: déjà sous l'en-tête de sa tâche (la pastille n'est pas répétée). */
+function inboxCard(i, t, grouped) {
+  const k = kindOf(i); const kind = i.type === 'run_problem' ? 'problem' : i.type;       // data-kind: inchangé (raccourcis, tests)
+  const badge = h('span', { class: `bdg ibx-k ${k.tone}` }, icon(k.icon, 'xs'), k.label);
+  const title = t ? t.title : i.type === 'proposal' ? `Nouveau workflow pour ${i.project}` : 'Session hors workflow';
+  const where = t ? t.project : i.project || '';
+  const top = grouped ? h('header', { class: 'ibx-h' }, badge, h('span', { class: 'ibx-meta' }, waitEl(i)))
+    : h('header', { class: 'ibx-h' }, t ? taskChip(t) : null, h('b', { class: 'ibx-t', text: title, title }), badge);
+  const say = h('p', { class: 'ibx-say', text: sayOf(i, t) });
+  // un arrêt: les étapes du lancement (demandées une fois) nomment exactement qui s'est arrêté; la phrase est mise à jour sur place
+  if (i.type === 'stuck' && i.pipelineRunId && !specKnown(i.pipelineRunId)) specOf(i.pipelineRunId).then((st) => { if (st) { const x = sayOf(i, t); if (say.textContent !== x) say.textContent = x; } }, () => {});
+  return h('article', { class: `item ibx-card k-${kind}`, 'data-kind': kind },
+    top, grouped ? null : h('div', { class: 'ibx-meta' }, where ? h('span', { text: where }) : null, waitEl(i)), say, actsOf(i));
+}
+/** Compatibilité: la carte seule d'un élément de « À traiter ». */
+export function inboxItem(i) { return inboxCard(i, itemTask(i), false); }
+function inboxBody(items) {
+  const f = IBX_F.some(([id]) => id === S.inboxFilter) ? S.inboxFilter : 'all';
+  if (!items.length) return emptyState('Rien à traiter : les agents travaillent.', 'Une question d\'un agent, une relecture ou un workflow bloqué arrive ici, avec ce qu\'il faut faire.');
+  const n = (id) => items.filter((i) => id === 'all' || kindOf(i).f === id).length;
+  const bar = h('div', { class: 'ibx-bar' },
+    h('span', { class: 'ibx-count', text: `${items.length} ${items.length > 1 ? 'choses t\'attendent' : 'chose t\'attend'}` }),
+    h('div', { class: 'seg ibx-f', role: 'group', 'aria-label': 'Filtrer' }, IBX_F.map(([id, label]) => h('button', { type: 'button', class: f === id ? 'on' : null, 'aria-pressed': f === id ? 'true' : 'false', 'data-key': `ibx-f:${id}`,
+      onclick: () => { S.inboxFilter = id; renderDrawer(); } }, label, h('span', { class: 'ibx-fn', text: String(n(id)) })))));
+  const shown = items.filter((i) => f === 'all' || kindOf(i).f === f);
+  if (!shown.length) return [bar, emptyState('Rien dans ce filtre.', 'Les autres éléments sont dans « Tout ».')];
+  // regroupées par tâche, dans l'ordre où elles sont arrivées
+  const groups = new Map();
+  shown.forEach((i, k) => { const t = itemTask(i); const g = t ? t.prId : `solo:${k}`; if (!groups.has(g)) groups.set(g, { t, items: [] }); groups.get(g).items.push(i); });
+  return [bar, h('div', { class: 'ibx-list' }, [...groups.values()].map(({ t, items: its }) => (its.length > 1 && t
+    ? h('section', { class: 'ibx-grp', 'aria-label': `${t.key} — ${t.title}` },
+      h('header', { class: 'ibx-gh' }, taskChip(t), h('b', { class: 'ibx-t', text: t.title, title: t.title }), h('span', { class: 'ibx-meta', text: [t.project, `${its.length} à traiter`].filter(Boolean).join(' · ') })),
+      its.map((i) => inboxCard(i, t, true)))
+    : its.map((i) => inboxCard(i, t, false)))))];
 }
 
 // ---------- lancer / flèche / session ----------
@@ -69,10 +213,11 @@ function launchPanel(el) {
 }
 // ajouter un projet GitHub: chaque machine le clone avec SES accès Git (le hub ne voit jamais de clé ni de jeton)
 async function addRepoPanel(el) {
-  let owners = []; try { owners = (await api('/api/setup')).owners || []; } catch { /* sans assistant */ }
+  const d = S.drawer; let owners = []; try { owners = (await api('/api/setup')).owners || []; } catch { /* sans assistant */ }
   const slug = h('input', { id: 'repo-slug', placeholder: owners[0] ? `${owners[0]}/mon-projet` : 'proprietaire/projet', autocomplete: 'off', list: 'repo-list' });
   // compte GitHub connecté sur une machine: ses dépôts proposés dans la liste
   const gh = await connectedRepos().catch(() => null);
+  if (S.drawer !== d) return;                       // un autre panneau a été ouvert pendant le chargement
   const dl = h('datalist', { id: 'repo-list' }, gh ? gh.repos.map((r) => h('option', { value: r.nameWithOwner, text: r.description || '' })) : null);
   const picks = gh && gh.repos.length ? h('div', { class: 'gh-picks' }, h('span', { class: 'muted', text: `Tes dépôts (${gh.login}) :` }), gh.repos.slice(0, 12).map((r) => h('button', { class: 'chip', 'data-repo': r.nameWithOwner, text: r.nameWithOwner, onclick: () => { slug.value = r.nameWithOwner; } }))) : h('p', { class: 'hint', text: 'Astuce : connecte ton compte GitHub (page Connexions) pour choisir parmi tes dépôts.' });
   const out = h('div', { class: 'repo-res' });
@@ -100,7 +245,7 @@ async function edgePanel(el, d) {
   const box = h('div', { class: 'item' }, h('div', { class: 'field' }, h('label', { text: 'Condition' }), when), h('div', { class: 'field' }, h('label', { text: 'Mission donnée à l\'agent suivant ({{task}}, {{from.<étape>.summary}}, {{human.comment}})' }), label),
     h('div', { class: 'field' }, h('label', { text: 'Boucles max (obligatoire pour une flèche de retour)' }), max), save);
   fill(el, head(`Flèche ${e.from} → ${e.to}`), box);
-  if (S.runId) { try { const ev = await api(`/api/pipeline-runs/${S.runId}/edges/${e.id}`); if (ev) el.append(h('div', { class: 'item' }, h('b', { text: `Dernier envoi (${ago(ev.ts)})` }), h('pre', { class: 'prompt', text: ev.prompt }))); else el.append(h('div', { class: 'hint', text: 'Cette flèche n\'a pas encore été utilisée dans ce lancement.' })); } catch { /* indisponible */ } }
+  if (S.runId) { try { const ev = await api(`/api/pipeline-runs/${S.runId}/edges/${e.id}`); if (S.drawer !== d) return; if (ev) el.append(h('div', { class: 'item' }, h('b', { text: `Dernier envoi (${ago(ev.ts)})` }), h('pre', { class: 'prompt', text: ev.prompt }))); else el.append(h('div', { class: 'hint', text: 'Cette flèche n\'a pas encore été utilisée dans ce lancement.' })); } catch { /* indisponible */ } }
 }
 // ---------- console complète d'une session: fil façon Claude Code, sous-agents, actions, invite ----------
 // Construite une fois; ensuite seules les parties qui changent sont redessinées (l'invite garde le focus et ce que tu tapes).
@@ -111,6 +256,7 @@ async function runPanel(el, d) {
   };
   let chain = await chainOf(); await Promise.all(chain.map((c) => loadFeed(c.id).catch(() => {})));
   let r = await api(`/api/runs/${chain[chain.length - 1].id}`);
+  if (S.drawer !== d) return;                       // un autre panneau a été ouvert pendant le chargement
   const title = h('span'); const meta = h('div', { class: 'cc-meta' });
   const feed = h('div', { class: 'feed cc full', id: 'run-feed' });
   const side = h('aside', { class: 'cc-side' }); const acts = h('div', { class: 'cc-acts' });
@@ -131,7 +277,11 @@ async function runPanel(el, d) {
     r = await api(`/api/runs/${chain[chain.length - 1].id}`).catch(() => r);
     title.textContent = `${d.step || r.role || r.id}${r.nodeId ? ` · ${r.nodeId}` : ''}`;
     const wt = el.querySelector('h2 .wt'); if (wt) { wt.textContent = `Console · ${title.textContent}`; wt.title = wt.textContent; }
-    fill(meta, r.browser && r.state !== 'pending' ? h('button', { class: 'ghost sm bwr', id: 'run-browser', title: 'Le navigateur de test de cet agent, en direct', onclick: () => openBrowserView(r.id, title.textContent) }, icon('globe', 'xs'), 'Navigateur') : null, stateChip(r.state), h('span', { class: 'muted', text: [`${r.repo}@${r.branch}`, chain.length > 1 ? `${chain.length} tours` : '', fmtCost(r.cost)].filter(Boolean).join(' · ') }), r.note ? h('span', { class: 'hint', text: r.note }) : null);
+    // sous le titre: la tâche (pastille de sa couleur), l'état, le projet et la branche, les tours et le coût; le navigateur à droite
+    const t = taskOfPr(r.pipelineRunId);
+    fill(meta, t ? taskChip(t) : null, t && hasKey(t) ? h('span', { class: 'dw-sub-t', text: t.title, title: t.title }) : null, pill(r.state),
+      h('span', { class: 'muted', text: [`${r.repo}@${r.branch}`, chain.length > 1 ? `${chain.length} tours` : '', fmtCost(r.cost)].filter(Boolean).join(' · ') }), r.note ? h('span', { class: 'hint', text: r.note }) : null,
+      r.browser && r.state !== 'pending' ? h('button', { class: 'ghost sm bwr', id: 'run-browser', title: 'Le navigateur de test de cet agent, en direct', onclick: () => openBrowserView(r.id, title.textContent) }, icon('globe', 'xs'), 'Navigateur') : null);
     draw();
     const sig = JSON.stringify([r.id, r.state, r.waitingFor, (r.approvals || []).length]);
     if (sig !== actSig) {
@@ -145,7 +295,8 @@ async function runPanel(el, d) {
     const isScript = chain[chain.length - 1].kind === 'script';
     cmp.set({ kind: 'run', runId: r.id, state: r.state, waitingFor: r.waitingFor, label: title.textContent, canChat: !isScript && !!r.sessionId, why: isScript ? 'Un script ne se discute pas : relance-le.' : 'Pas de session Claude Code à reprendre.' });
   }
-  fill(el, head('', 'x'), h('div', { class: 'cc-top' }, meta), h('div', { class: 'cc-wrap' }, feed, side), acts, cmp.el);
+  const top = subhead(meta); top.classList.add('cc-top');
+  fill(el, head('', 'x'), top, h('div', { class: 'cc-wrap' }, feed, side), acts, cmp.el);
   await update();
   d.ui = { update: () => update(), has: (id) => chain.some((c) => c.id === id), redraw: draw };
   if (d.focusInput) cmp.focus();
@@ -153,41 +304,47 @@ async function runPanel(el, d) {
 
 // ---------- relecture humaine: l'application de test, le guide laissé par l'agent, la décision ----------
 async function gatePanel(el, d) {
-  const g = await api(`/api/gates/${d.id}`); const pv = g.preview; const gd = g.guide; d.pending = g.state === 'pending';
+  const g = rememberGate(await api(`/api/gates/${d.id}`)); if (S.drawer !== d) return; const gd = g.guide; d.pending = g.state === 'pending';
   const chk = (S.drafts[`chk:${g.id}`] ||= {});
-  const appUrl = pv && pv.state === 'ready' ? pv.url + (pv.open || '/') : null;
-  const preview = !pv ? h('div', { class: 'note' }, h('b', { text: 'Pas d\'application de test pour cette relecture. ' }), 'Ajoute « preview » à cette porte dans le workflow : le hub démarrera l\'application de la branche avec ses données de démo et ouvrira ton navigateur.')
-    : pv.state === 'ready' ? h('div', { class: 'pv ready' }, h('div', { class: 'row' }, h('a', { class: 'btn primary', id: 'pv-open', href: appUrl, target: '_blank', rel: 'noopener noreferrer', text: 'Ouvrir l\'application ↗' }), h('button', { text: 'Copier le lien', onclick: () => copyText(appUrl) })),
-      h('div', { class: 'hint mono', text: appUrl }), h('div', { class: 'hint', text: `Lancée sur la machine (${pv.how || 'application'}), joignable seulement depuis ce Mac. Elle s'arrête quand tu décides.` }))
-    : pv.state === 'starting' ? h('div', { class: 'pv' }, stateChip('starting'), h('span', { text: ' L\'application démarre avec les données de démo… ton navigateur s\'ouvrira dès qu\'elle répond.' }))
-    : g.state !== 'pending' ? h('div', { class: 'pv' }, h('span', { class: 'muted', text: 'Application de test arrêtée : la relecture est décidée.' }))
-    : h('div', { class: 'pv bad' }, h('div', { text: `Application de test ${pv.state === 'stopped' ? 'arrêtée' : 'indisponible'}${pv.note ? ` : ${pv.note}` : ''}` }),
-      g.state === 'pending' ? h('div', { class: 'row' }, h('button', { class: 'primary', id: 'pv-restart', text: 'Relancer l\'application', onclick: () => act(() => api(`/api/gates/${g.id}/preview`, 'POST', {}), 'Application relancée.').then(() => renderDrawer()) })) : null);
-  const guide = !gd ? h('div', { class: 'hint', text: 'L\'agent n\'a pas laissé de guide de test (.hub/review.json). Son rôle dans Brains peut le lui demander : résumé, page à ouvrir, comptes de démo, points à vérifier.' })
-    : h('div', { class: 'guide' },
-      h('h3', { text: `Guide de test${gd.from ? ` (écrit par ${gd.from})` : ''}` }),
+  const t = taskOfPr(g.pipelineRunId, g.pipeline);
+  const preview = previewBlock(g, () => renderDrawer());
+  const guide = section({ icon: icon('doc', 'xs'), title: 'Guide de test', count: gd && gd.checklist.length ? gd.checklist.length : null, cls: 'guide' }, !gd
+    ? h('div', { class: 'hint', text: 'L\'agent n\'a pas laissé de guide de test (.hub/review.json). Son rôle dans Brains peut le lui demander : résumé, page à ouvrir, comptes de démo, points à vérifier.' })
+    : [gd.from ? h('div', { class: 'muted', text: `Écrit par ${gd.from}` }) : null,
       gd.summary ? h('div', { class: 'gsum', text: gd.summary }) : null,
-      gd.checklist.length ? h('div', { class: 'gl' }, h('b', { text: 'À vérifier' }), gd.checklist.map((t, i) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!chk[i], onchange: (e) => { chk[i] = e.target.checked; } }), h('span', { text: t })))) : null,
-      gd.accounts.length ? h('div', { class: 'gl' }, h('b', { text: 'Comptes de démo' }), h('table', { class: 'accts' }, gd.accounts.map((a) => h('tr', {}, h('td', { class: 'mono', text: a.login }), h('td', { class: 'mono', text: a.password || '' }), h('td', { class: 'muted', text: a.role || '' }),
-        h('td', {}, h('button', { class: 'ghost', text: 'Copier', onclick: () => copyText(a.password ? `${a.login}\t${a.password}` : a.login) })))))) : null,
+      gd.checklist.length ? h('div', { class: 'gl' }, h('b', { text: 'À vérifier' }), gd.checklist.map((t, i) => h('label', { class: 'check' }, h('input', { type: 'checkbox', 'data-key': `chk:${i}`, checked: !!chk[i], onchange: (e) => { chk[i] = e.target.checked; } }), h('span', { text: t })))) : null,
+      gd.accounts.length ? h('div', { class: 'gl' }, h('b', { text: 'Comptes de démo' }), h('table', { class: 'accts' }, gd.accounts.map((a, i) => h('tr', {}, h('td', { class: 'mono', text: a.login }), h('td', { class: 'mono', text: a.password || '' }), h('td', { class: 'muted', text: a.role || '' }),
+        h('td', {}, h('button', { class: 'ghost', 'data-key': `acct:${i}`, text: 'Copier', onclick: () => copyText(a.password ? `${a.login}\t${a.password}` : a.login) })))))) : null,
       gd.data ? h('div', { class: 'gl' }, h('b', { text: 'Données de démo' }), h('div', { class: 'gsum', text: gd.data })) : null,
-      gd.notes ? h('div', { class: 'gl' }, h('b', { text: 'Notes' }), h('div', { class: 'gsum', text: gd.notes })) : null);
-  let decision = null;
+      gd.notes ? h('div', { class: 'gl' }, h('b', { text: 'Notes' }), h('div', { class: 'gsum', text: gd.notes })) : null]);
+  let decision = null; let fillBtn = null;
   if (g.state === 'pending') {
-    decision = gateUI(g.id, `${g.id}:gate`);
-    if (gd && gd.checklist.length) decision.append(h('button', { class: 'ghost', text: 'Mettre les points non cochés dans le commentaire', onclick: () => {
+    // la correction part vers l'étape que le hub indique (fixTarget), avec ton commentaire et tes captures
+    decision = gateUI(g.id, `${g.id}:gate`, { prId: g.pipelineRunId, ...('fixTarget' in g ? { fixTarget: g.fixTarget } : {}) });
+    if (gd && gd.checklist.length) fillBtn = h('button', { class: 'ghost sm', 'data-key': 'chk-fill', text: 'Ajouter les points non cochés', title: 'Mettre les points non cochés dans le commentaire', onclick: () => {
       const ta = decision.querySelector('textarea'); const miss = gd.checklist.filter((_, i) => !chk[i]);
       if (!miss.length) return toast('Tous les points sont cochés.');
       ta.value = `${ta.value ? `${ta.value}\n` : ''}Points non validés :\n${miss.map((m) => `- ${m}`).join('\n')}`; S.drafts[`${g.id}:gate`] = ta.value;
-    } }));
-  } else decision = h('div', { class: 'note' }, h('b', { text: g.decision === 'ok' ? 'Validé. ' : 'Correction demandée. ' }), g.comment || '');
-  fill(el, head(`Relecture · ${g.stepId}`, true), h('div', { class: 'muted', text: [g.pipeline, g.branch, g.task && g.task.slice(0, 120)].filter(Boolean).join(' · ') }), preview, guide, h('h3', { text: 'Ta décision' }), decision);
+      ta.dispatchEvent(new Event('input')); ta.focus();
+    } });
+  } else {
+    const att = g.attachments || g.images || [];
+    decision = h('div', { class: 'note' }, h('b', { text: g.decision === 'ok' ? 'Validé. ' : 'Correction demandée. ' }), g.comment || '', Array.isArray(att) && att.length && att[0].url ? thumbs(att, { size: 56 }) : null);
+  }
+  const state = g.state === 'pending' ? pill('waiting_gate', 'attend ta décision') : g.decision === 'ok' ? pill('done', 'validée') : pill('waiting', 'correction demandée');
+  const named = hasKey(t);
+  // titre: la tâche relue (jamais l'identifiant de l'étape); dessous: sa pastille, son titre, le projet et la branche, l'état
+  fill(el, head(named ? `Relecture · ${t.key}` : `Relecture${g.pipeline ? ` · ${g.pipeline}` : ''}`, true),
+    subhead(t ? taskChip(t) : null, h('span', { class: 'dw-sub-t', text: named ? t.title : String(g.task || '').split('\n')[0].slice(0, 120) }), state,
+      h('span', { class: 'muted', text: [t && t.project, g.branch].filter(Boolean).join(' · ') })),
+    preview, observerBlock(g, () => renderDrawer()), guide,
+    section({ icon: icon('check', 'xs'), title: 'Ta décision', actions: fillBtn, cls: 'dw-decide' }, decision));
 }
 
 // ---------- audit d'une machine et clonage ----------
 async function auditPanel(el, d) {
   fill(el, head(`Journal de ${d.node}`), h('div', { class: 'hint', text: 'Chargement…' }));
-  const r = await api(`/api/nodes/${d.node}/audit`);
+  const r = await api(`/api/nodes/${d.node}/audit`); if (S.drawer !== d) return;
   fill(el, head(`Journal de ${d.node}`, true), h('div', { class: 'hint', text: 'Ce que la machine a enregistré de chaque commande reçue du hub (audit.log sur la machine). Chaque ligne = une commande autorisée ou refusée.' }),
     r.lines.length ? h('pre', { class: 'code', id: 'audit-lines', text: r.lines.join('\n') }) : h('div', { class: 'empty', text: r.code === 0 ? 'Aucune commande enregistrée pour l\'instant.' : 'La machine ne répond pas (voir Activité).' }),
     h('button', { text: 'Actualiser', onclick: () => renderDrawer() }));
@@ -230,7 +387,7 @@ function proposalsList(el) {
   fill(el, head('Workflows proposés'), h('div', { class: 'hint', text: 'Chargement…' }));
 }
 async function proposalPanel(el, d) {
-  const p = await api(`/api/proposals/${d.id}`);
+  const p = await api(`/api/proposals/${d.id}`); if (S.drawer !== d) return;
   const title = head(`Workflow ${p.project}`, true);
   const meta = h('div', { class: 'row' }, stateChip(p.state), h('span', { class: 'chip', text: p.kind === 'claude' ? 'proposé par Claude' : 'modèle standard' }), h('span', { class: 'hint', text: p.goal.slice(0, 200) }));
   if (p.state === 'drafting') {

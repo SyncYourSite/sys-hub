@@ -64,10 +64,14 @@ export class ClaudeLogins {
     s.child.stdin?.write(`${code}\r`);
     // claude quitte (connexion faite ou refusée) ou redemande le code (format refusé): on attend l'un ou l'autre
     const fresh = () => { let t = stripAnsi(s.buf.slice(mark)); if (s.code) t = t.split(s.code).join(''); return t; };
+    let watch: NodeJS.Timeout | undefined; let late: NodeJS.Timeout | undefined;
     const reprompt = new Promise<number>(r => {
-      const t = setInterval(() => { if (s.child.exitCode !== null) clearInterval(t); else if (/Paste code here/i.test(fresh())) { clearInterval(t); r(-3); } }, 150);
+      watch = setInterval(() => { if (s.child.exitCode !== null) clearInterval(watch); else if (/Paste code here/i.test(fresh())) { clearInterval(watch); r(-3); } }, 150);
     });
-    const code_ = await Promise.race([s.exited, reprompt, new Promise<number>(r => setTimeout(() => r(-2), this.o.codeTimeoutMs ?? 90_000))]);
+    const timeout = new Promise<number>(r => { late = setTimeout(() => r(-2), this.o.codeTimeoutMs ?? 90_000); });
+    let code_: number;
+    // la réponse arrivée, le délai et la surveillance s'arrêtent: sinon ils gardaient le hub (ou un test) en vie jusqu'à 90 s
+    try { code_ = await Promise.race([s.exited, reprompt, timeout]); } finally { clearInterval(watch); clearTimeout(late); }
     if (code_ === -3) {
       const msg = this.why({ ...s, buf: s.buf.slice(mark) }, 0);
       s.st.phase = 'url'; s.st.error = /full code|including the #/i.test(msg) ? 'Claude dit que ce n\'est pas le code complet : copie-le en entier, avec le # au milieu, puis recolle-le.' : `Claude a refusé ce code${msg ? ` : ${msg}` : ''}. Recolle-le ou demande un nouveau lien.`;

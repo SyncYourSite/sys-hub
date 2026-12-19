@@ -4,8 +4,11 @@ import { join, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
 import { parse as parseYaml } from 'yaml';
-import { validateMcp } from './mcp.ts';
-import { STEPS } from './setup.ts';
+import { validateMcp, MCP_CATALOG } from './mcp.ts';
+import { validateProjectConf, writeProjectConf, PROJECT_RE, brainsAlias, aliasError } from './projectconf.ts';
+import { keyPrefix } from './tasks.ts';
+import { readdirSync } from 'node:fs';
+import { STEPS, dockerOnly } from './setup.ts';
 import type { Hub } from './hub.ts';
 import { summary } from './hub.ts';
 import { listPipelines, readPipeline, writePipeline, searchBrains, indexBrains } from './brains.ts';
@@ -14,14 +17,18 @@ import { pipelineToYaml, headerOf, nameTaken, deletePipelineFile, type PipelineD
 import { listWorkspaces } from './workspaces.ts';
 import { brainsChanges, brainsDiff, publishBrains, revertBrains } from './brainsgit.ts';
 import { roleConfigs, listSkills, sharedSkills, saveRole, fetchSkills, installSkill, removeSkill, publishAgents } from './agents.ts';
-import type { RunRow } from './types.ts';
+import type { RunRow, TaskSpec } from './types.ts';
+import { redact } from './redactor.ts';
+import { ProjectApps } from './apps.ts';
+import { projectDeleter, DeleteError } from './projectdel.ts';
+import { IMAGE_TYPES, UPLOAD_MAX, runAttachments } from './uploads.ts';
 
 const WEB = join(fileURLToPath(new URL('..', import.meta.url)), 'web');
-const STATIC: Record<string, string> = { '/': 'index.html', '/index.html': 'index.html', '/style.css': 'style.css' };
-for (const m of ['app', 'core', 'blocks', 'canvas', 'drawer', 'pages', 'console', 'notify', 'flow', 'story', 'infra', 'agents', 'projects', 'workflows', 'claude', 'vsweb', 'github', 'bot', 'brains', 'plane', 'docker']) STATIC[`/${m}.js`] = `${m}.js`;
+const STATIC: Record<string, string> = { '/': 'index.html', '/index.html': 'index.html', '/style.css': 'style.css', '/ui.css': 'ui.css', '/cockpit.css': 'cockpit.css' };
+for (const m of ['app', 'core', 'blocks', 'canvas', 'drawer', 'pages', 'console', 'notify', 'flow', 'story', 'infra', 'agents', 'projects', 'workflows', 'claude', 'vsweb', 'github', 'bot', 'brains', 'plane', 'docker', 'shell', 'team', 'cockpit', 'tasks', 'gitview', 'settings', 'preview', 'observer', 'apps']) STATIC[`/${m}.js`] = `${m}.js`;
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
 const SEC = {
-  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
   'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
 };
 
@@ -31,6 +38,31 @@ const bad = (m: string) => new HttpError(400, m);
 function send(res: ServerResponse, code: number, body: unknown) {
   res.writeHead(code, { ...SEC, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...(code === 413 ? { Connection: 'close' } : {}) });
   res.end(JSON.stringify(body));
+}
+/** Une capture (observateur, pièce jointe d'une tâche): image seule, jamais interprétée autrement, aucun chemin divulgué. */
+function sendImage(res: ServerResponse, f: { path: string; mime: string } | null | undefined) {
+  if (!f || !/^image\/(png|jpeg)$/.test(f.mime) || !existsSync(f.path)) throw new HttpError(404, 'image absente');
+  const b = readFileSync(f.path);
+  res.writeHead(200, { 'Content-Type': f.mime, 'Content-Length': String(b.length), 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox", 'Cache-Control': 'private, max-age=3600',
+    'Content-Disposition': `inline; filename="capture.${f.mime === 'image/png' ? 'png' : 'jpg'}"` });
+  res.end(b);
+}
+
+/** Une image envoyée par l'humain (GET /api/uploads/:id): son vrai type (reconnu à l'envoi), jamais interprétée autrement. */
+function sendUpload(res: ServerResponse, f: { path: string; mime: string } | undefined) {
+  if (!f || !(IMAGE_TYPES as string[]).includes(f.mime) || !existsSync(f.path)) throw new HttpError(404, 'image inconnue');
+  const b = readFileSync(f.path);
+  res.writeHead(200, { 'Content-Type': f.mime, 'Content-Length': String(b.length), 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox", 'Cache-Control': 'private, max-age=86400',
+    'Content-Disposition': `inline; filename="image.${f.mime.slice(6).replace('jpeg', 'jpg')}"` });
+  res.end(b);
+}
+/** Le corps brut d'un envoi d'image: 5 Mo au plus (lu jusqu'à 5 Mo + 1 octet, puis 413). */
+async function readImage(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = []; let n = 0;
+  for await (const c of req) { n += (c as Buffer).length; if (n > UPLOAD_MAX) throw new HttpError(413, 'image trop grosse : 5 Mo au plus'); chunks.push(c as Buffer); }
+  return Buffer.concat(chunks);
 }
 
 async function readJson(req: IncomingMessage): Promise<any> {
@@ -47,7 +79,17 @@ function tokenOk(req: IncomingMessage, token: string): boolean {
 }
 
 export function createServerFor(hub: Hub): Server {
-  const { runs, engine, db, cfg } = hub;
+  const { runs, engine, db, cfg, bus } = hub;
+  // applications des projets (HÉBERGEMENT): état en direct, un appel par VM Docker gardé quelques secondes
+  const apps = new ProjectApps({ db, transport: hub.transport, nodes: () => hub.nodes(), confOf: p => hub.confOf(p), docker: hub.docker, previews: hub.previews, bus });
+  // suppression d'un projet (src/projectdel.ts): ce qui serait perdu, la suppression, les copies reprises au retour d'un serveur
+  const deleter = projectDeleter(hub, apps);
+  /** Après une publication des Brains: chaque machine d'agents récupère la nouvelle version (rôles, workflows, skills). */
+  const syncNodes = async () => {
+    const synced: Record<string, string> = {};
+    await Promise.all(hub.nodes().filter(n => !dockerOnly(n)).map(async n => { try { await runs.sync(n.id); synced[n.id] = 'ok'; } catch (e) { synced[n.id] = (e as Error).message.slice(0, 160); } }));
+    return synced;
+  };
   const clients = new Set<ServerResponse>();
   hub.bus.on('push', (m: { type: string; data: unknown }) => {
     const payload = `event: ${m.type}\ndata: ${JSON.stringify(m.data ?? null)}\n\n`;
@@ -62,10 +104,11 @@ export function createServerFor(hub: Hub): Server {
       if (r.waiting_for === 'question') out.push({ type: 'question', runId: r.id, stepId: r.step_id, pipelineRunId: r.pipeline_run_id, question: runs.questionOf(r) });
       else out.push({ type: 'approval', runId: r.id, stepId: r.step_id, pipelineRunId: r.pipeline_run_id, approvals: runs.pendingApprovals(r.id) });
     }
-    for (const g of db.all(`SELECT * FROM gates WHERE state='pending' ORDER BY created_at`)) out.push({ type: 'gate', gateId: g.id, stepId: g.step_id, pipelineRunId: g.pipeline_run_id });
+    for (const g of db.all(`SELECT * FROM gates WHERE state='pending' ORDER BY created_at`)) out.push({ type: 'gate', gateId: g.id, stepId: g.step_id, pipelineRunId: g.pipeline_run_id, ...engine.fixInfo(g.id) });
     for (const p of db.all(`SELECT id, pipeline, stuck_reason FROM pipeline_runs WHERE state='stuck'`)) out.push({ type: 'stuck', pipelineRunId: p.id, pipeline: p.pipeline, reason: p.stuck_reason });
     const since = Date.now() - 86_400_000;
     for (const r of db.all<RunRow>(`SELECT * FROM runs WHERE state IN ('lost','failed') AND resolved_by IS NULL AND created_at>? ORDER BY created_at DESC LIMIT 20`, since)) {
+      if (deleter.isRemoved(r.repo)) continue;                        // projet supprimé: plus rien à relancer (l'historique reste)
       const pr = r.pipeline_run_id ? db.get<{ state: string }>('SELECT state FROM pipeline_runs WHERE id=?', r.pipeline_run_id) : undefined;
       if (!r.pipeline_run_id || pr?.state === 'stuck') out.push({ type: 'run_problem', runId: r.id, state: r.state, note: r.note, stepId: r.step_id });
     }
@@ -73,11 +116,74 @@ export function createServerFor(hub: Hub): Server {
     return out;
   };
 
-  const detail = (r: RunRow) => ({ ...summary(r), question: runs.questionOf(r), denials: runs.denials(r), approvals: runs.pendingApprovals(r.id) });
+  // attachments: les images du message humain qui a lancé ce run (la console les montre sous ce message)
+  const detail = (r: RunRow) => ({ ...summary(r), question: runs.questionOf(r), denials: runs.denials(r), approvals: runs.pendingApprovals(r.id), attachments: runAttachments(r.task) });
   const need = (id: string) => { const r = runs.get(id); if (!r) throw new HttpError(404, 'run inconnu'); return r; };
+
+  /** Les projets connus: dossiers des Brains, workflows, dépôts clonés sur les serveurs. Sauf les projets supprimés. */
+  const projectList = () => {
+    const set = new Set<string>();
+    try { for (const d of readdirSync(join(cfg.brains, 'projects'))) if (PROJECT_RE.test(d)) set.add(d); } catch { /* pas encore de projets */ }
+    for (const p of listPipelines(cfg.brains)) set.add(p.project);
+    for (const n of db.all<{ last_health: string | null }>('SELECT last_health FROM nodes')) { try { for (const r of Object.keys(JSON.parse(n.last_health ?? '{}').repos ?? {})) if (PROJECT_RE.test(r)) set.add(r); } catch { /* santé illisible */ } }
+    for (const gone of deleter.removedNames()) set.delete(gone);
+    return [...set].sort().map(name => { const c = hub.confOf(name); return { name, key: keyPrefix(name), configured: c.exists, workflow: c.workflow || null }; });
+  };
+  /** Projet supprimé (ou en train de l'être): rien ne lui redonne du travail ni ne recrée son dossier (tâche, session,
+   *  workflow, proposition). 409 avec la raison; « Ajouter un projet » le rend de nouveau utilisable. */
+  const notRemoved = (p: unknown) => { const why = deleter.refusal(String(p ?? '')); if (why) throw new HttpError(409, why); };
+  const settingsOptions = (p: string) => {
+    const rows = new Map(db.all<{ id: string; state: string | null; last_health: string | null }>('SELECT id, state, last_health FROM nodes').map(r => [r.id, r]));
+    const ov = new Map(hub.mcp.overview().nodes.map(x => [x.id, x]));
+    return {
+      nodes: hub.nodes().map(n => { const r = rows.get(n.id); let h: any = {}; try { h = JSON.parse(r?.last_health ?? '{}'); } catch { /* illisible */ }
+        return { id: n.id, caps: n.caps, dockerOnly: dockerOnly(n), state: r?.state ?? 'unknown', os: h.os ?? null, hasRepo: h.repos?.[p] === 'ok', mcp: ov.get(n.id)?.servers ?? {} }; }),
+      roles: [...(hub.ctx().roles ?? [])].sort(), mcp: Object.entries(hub.mcp.cur.servers).map(([name, x]) => ({ name, nodes: x.nodes ?? null, note: x.note ?? null, preset: x.preset ?? null })),
+      pipelines: hub.pipelinesOf(p), catalog: Object.entries(MCP_CATALOG).map(([key, x]) => ({ key, label: x.label, note: x.note, needs: x.needs ?? null, allow: x.allow })),
+      file: `projects/${p}/team.yml`,
+    };
+  };
+  /** L'espace de travail d'agent le plus récent pour une branche (pour le bouton « Commit » d'une tâche). */
+  /** L'espace de travail (worktree) qui porte une branche: celui d'un agent du projet (pas la copie détachée d'un testeur,
+   *  pas un script), pas encore nettoyé. busy: une session de ce même espace tourne (reprise après une réponse, discussion
+   *  dans le cockpit, relance…): un commit à ce moment prendrait des fichiers à moitié écrits.
+   *  Seulement une session qui a vraiment tourné (sortie lue, session ou code de fin) et dont le dossier est encore là: une
+   *  session jamais démarrée (en attente, sans serveur, refusée au démarrage, annulée avant) n'a pas d'espace à elle. */
+  const workspaceOf = (project: string, prId: string | null, branch: string): { run: RunRow; busy: boolean } | undefined => {
+    const all = db.all<RunRow>(`SELECT * FROM runs WHERE repo=? AND branch=? ${prId ? 'AND pipeline_run_id=?' : ''} AND cleaned_at IS NULL AND node_id IS NOT NULL
+      AND state NOT IN ('pending','starting') AND (stream_offset > 0 OR session_id IS NOT NULL OR exit_code IS NOT NULL)
+      AND (note IS NULL OR note NOT LIKE 'dossier de run absent%') ORDER BY created_at DESC LIMIT 50`, ...(prId ? [project, branch, prId] : [project, branch]));
+    const run = all.find(r => { try { const t = JSON.parse(r.task) as TaskSpec; return (t.kind ?? 'agent') === 'agent' && !t.detach; } catch { return false; } });
+    if (!run) return undefined;
+    const g = run.wt_owner ?? run.id;
+    return { run, busy: !!db.get(`SELECT 1 FROM runs WHERE (id=? OR wt_owner=?) AND state IN ('pending','starting','running')`, g, g) };
+  };
+  /** L'arbre Git annoté: la tâche de chaque branche et l'agent qui y travaille en ce moment. */
+  const gitOverview = (project: string, g: Awaited<ReturnType<Hub['git']['graph']>>) => {
+    const tasks = hub.tasks.byBranch(project);
+    const live = db.all<RunRow>(`SELECT * FROM runs WHERE repo=? AND state IN ('pending','starting','running','waiting_human') AND (purpose IS NULL OR purpose NOT IN ('chat','preview'))`, project);
+    // la branche d'un workflow montre aussi les devs de son équipe (chacun dans sa propre branche): par le lancement, pas
+    // par le nom (feat/login-v2 n'a rien à voir avec feat/login)
+    const prIds = [...new Set(live.map(r => r.pipeline_run_id).filter((x): x is string => !!x))];
+    const prBranch = new Map(prIds.length ? db.all<{ id: string; branch: string }>(`SELECT id, branch FROM pipeline_runs WHERE id IN (${prIds.map(() => '?').join(',')})`, ...prIds).map(x => [x.id, x.branch]) : []);
+    return { ...g, branches: g.branches.map(br => ({ ...br, task: tasks.get(br.name) ?? null,
+      agents: live.filter(r => r.branch === br.name || (!!r.pipeline_run_id && prBranch.get(r.pipeline_run_id) === br.name)).map(r => ({ runId: r.id, role: r.role, nodeId: r.node_id, state: r.state, stepId: r.step_id })) })) };
+  };
 
   async function api(req: IncomingMessage, res: ServerResponse, url: URL) {
     const m = req.method ?? 'GET'; const path = url.pathname;
+    // envoi d'une image (coller, glisser, joindre): le corps est l'image elle-même, seule exception au JSON. Origine et jeton
+    // vérifiés comme partout; type reconnu à ses octets (jamais à l'en-tête seul), 5 Mo au plus.
+    if (m === 'POST' && path === '/api/uploads') {
+      const origin = req.headers.origin;
+      if (origin && origin !== `http://${req.headers.host}` && origin !== `https://${req.headers.host}`) throw new HttpError(403, 'origine refusée');
+      if (cfg.token && !tokenOk(req, cfg.token)) throw new HttpError(401, 'jeton requis');
+      const ct = String(req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase();
+      if (!(IMAGE_TYPES as string[]).includes(ct)) throw new HttpError(415, 'seules les images PNG, JPEG, GIF ou WEBP sont acceptées');
+      const data = await readImage(req);
+      try { return send(res, 200, hub.uploads.view(hub.uploads.save(data, req.headers['x-file-name']))); }
+      catch (e) { const err = e as Error & { code?: number }; throw new HttpError(err.code === 413 || err.code === 415 ? err.code : 400, err.message); }
+    }
     if (m !== 'GET') {
       if (!/^application\/json\b/i.test(String(req.headers['content-type'] ?? ''))) throw new HttpError(415, 'Content-Type: application/json requis');
       const origin = req.headers.origin;
@@ -96,6 +202,7 @@ export function createServerFor(hub: Hub): Server {
       return send(res, 200, { nodes: runs.nodeRows(), runs: runs.list(60).map(summary), pipelineRuns: engine.list(), inbox: inbox(), pipelines: listPipelines(cfg.brains), config: { transport: cfg.transport } });
     }
     if (m === 'GET' && a === 'inbox') return send(res, 200, inbox());
+    if (m === 'GET' && a === 'uploads' && b && !c) return sendUpload(res, hub.uploads.file(b));
     if (m === 'GET' && a === 'search') return send(res, 200, searchBrains(db, String(url.searchParams.get('q') ?? '')));
     if (m === 'GET' && a === 'logs') {
       const q = url.searchParams; const num = (k: string) => (q.get(k) ? Number(q.get(k)) : undefined);
@@ -113,7 +220,9 @@ export function createServerFor(hub: Hub): Server {
       if (m === 'POST' && !b) {
         const { nodeId, repo, branch, role, prompt, tools } = body;
         if (!nodeId || !repo || !role) throw bad('nodeId, repo et role requis');
-        const id = runs.launch({ nodeId, task: { kind: 'agent', repo, branch: branch || `adhoc/${Date.now().toString(36)}`, role, prompt: String(prompt ?? ''), allowedTools: Array.isArray(tools) ? tools.map(String) : [] } });
+        notRemoved(repo);
+        // session lancée à la main: elle prend part à la reprise des sessions du projet, comme un agent de workflow
+        const id = runs.launch({ nodeId, task: { kind: 'agent', repo, branch: branch || `adhoc/${Date.now().toString(36)}`, role, prompt: String(prompt ?? ''), allowedTools: Array.isArray(tools) ? tools.map(String) : [], reuse: true } });
         return send(res, 201, { id });
       }
       if (b) {
@@ -126,11 +235,13 @@ export function createServerFor(hub: Hub): Server {
         if (c === 'browser' && m === 'DELETE') { await hub.browsers.stopBrowser(b); return send(res, 200, { ok: true }); }
         if (m === 'POST') {
           if (c === 'cancel') { await runs.cancel(b); return send(res, 200, { ok: true }); }
-          if (c === 'answer') return send(res, 200, { id: runs.answer(b, body.text ?? body.option) });
+          notRemoved(r.repo);                                          // relancer, répondre, discuter: plus pour un projet supprimé
+          // images: identifiants d'uploads (6 au plus), déposés dans le worktree de l'agent et cités dans sa consigne
+          if (c === 'answer') return send(res, 200, { id: runs.answer(b, body.text ?? body.option, body.images) });
           if (c === 'approve') return send(res, 200, { id: runs.approve(b, Array.isArray(body.rules) ? body.rules.map(String) : undefined) });
           if (c === 'skip') { runs.skipApprovals(b); return send(res, 200, { ok: true }); }
-          if (c === 'interrupt') return send(res, 200, { id: await runs.interruptAndSend(b, body.message) });
-          if (c === 'message') return send(res, 200, engine.messageIfStuck(b, String(body.text ?? '')) ?? await runs.message(b, String(body.text ?? '')));
+          if (c === 'interrupt') return send(res, 200, { id: await runs.interruptAndSend(b, body.message, body.images) });
+          if (c === 'message') return send(res, 200, engine.messageIfStuck(b, String(body.text ?? ''), body.images) ?? await runs.message(b, String(body.text ?? ''), body.images));
           if (c === 'retry') return send(res, 200, { id: runs.retry(b) });
         }
       }
@@ -144,6 +255,10 @@ export function createServerFor(hub: Hub): Server {
         return send(res, 200, { roles: [...(x.roles ?? [])].sort(), caps: [...new Set((x.nodes ?? []).flatMap(n => n.caps))].sort(), scripts: [...(x.scripts ?? [])].sort(), mcp: [...(x.mcp ?? [])].sort(), commands: ['ship'] });
       }
       if (m === 'POST' && b === 'validate' && !c) { const v = typeof body.yaml === 'string' ? parsePipelineText(body.yaml, hub.ctx()) : validatePipeline(body.pipeline, hub.ctx()); return send(res, 200, { errors: v.errors, warnings: v.warnings }); }
+      // un projet supprimé ne retrouve pas de workflow par l'éditeur (création, enregistrement, YAML brut, flèches)
+      if (m !== 'GET') notRemoved(m === 'POST' && !b ? body.project : b && c ? b : '');
+      // projects/Demo serait le dossier de demo (disque qui ignore la casse): la vraie raison avant toute validation
+      if (m !== 'GET') { const pj = String(m === 'POST' && !b ? body.project ?? '' : b && c ? b : ''); const other = pj && PROJECT_RE.test(pj) ? brainsAlias(cfg.brains, pj) : null; if (other) throw bad(aliasError(pj, other)); }
       const saveDraft = (project: string, file: string, create: boolean) => {
         const draft = body.pipeline as PipelineDraft; const v = validatePipeline(draft, hub.ctx());
         if (!v.pipeline) return send(res, 422, { errors: v.errors, warnings: v.warnings });
@@ -158,7 +273,7 @@ export function createServerFor(hub: Hub): Server {
       if (m === 'POST' && !b) {
         const project = String(body.project ?? ''); let file = String(body.file ?? '').trim().toLowerCase();
         if (file && !/\.ya?ml$/.test(file)) file += '.yml';
-        if (!/^[a-z0-9][a-z0-9_-]*\/[a-z0-9][a-z0-9._-]*\.ya?ml$/.test(`${project}/${file}`)) throw bad('projet ou nom de fichier invalide (minuscules, chiffres, - et _)');
+        if (!/^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]*\.ya?ml$/.test(`${project}/${file}`)) throw bad('projet ou nom de fichier invalide (fichier : minuscules, chiffres, ., - et _)');
         return saveDraft(project, file, true);
       }
       if (b && c) {
@@ -212,8 +327,9 @@ export function createServerFor(hub: Hub): Server {
         if (m === 'POST' && b === 'publish') {
           const r = await publishBrains(cfg.brains, Array.isArray(body.paths) ? body.paths.map(String) : [], String(body.message ?? ''));
           indexBrains(db, cfg.brains); hub.reload();
+          const synced = r.pushed ? await syncNodes() : {};
           hub.logs.add({ source: 'hub', node: null, level: r.error ? 'warn' : 'info', kind: 'brains', text: r.error ? `Brains publiés en partie: ${r.error}` : `Brains publiés (${r.commit ?? 'rien à publier'})` });
-          return send(res, 200, r);
+          return send(res, 200, { ...r, synced });
         }
         if (m === 'POST' && b === 'revert') { await revertBrains(cfg.brains, String(body.path ?? '')); indexBrains(db, cfg.brains); return send(res, 200, { ok: true }); }
       } catch (e) { if (e instanceof HttpError) throw e; throw bad((e as Error).message); }
@@ -254,6 +370,12 @@ export function createServerFor(hub: Hub): Server {
         if (m === 'GET' && c === 'repos') return send(res, 200, await hub.github.repos(b));
       } catch (e) { if (e instanceof HttpError) throw e; throw bad((e as Error).message); }
     }
+    // ---- applications d'un projet: en ligne ou non, qui s'en sert (fresh=1: sans attendre la fin du cache) ----
+    if (m === 'GET' && a === 'apps' && !b) {
+      const p = String(url.searchParams.get('project') ?? '');
+      if (!PROJECT_RE.test(p)) throw bad('projet invalide');
+      return send(res, 200, await apps.list(p, { fresh: url.searchParams.get('fresh') === '1' }));
+    }
     // ---- VM Docker partagée: conteneurs des agents, nettoyeur, accès des machines de dev ----
     if (a === 'docker') {
       try {
@@ -263,9 +385,116 @@ export function createServerFor(hub: Hub): Server {
         if (m === 'POST' && b && c === 'reap') return send(res, 200, await hub.docker.reap(b));
         if (m === 'POST' && b && c === 'stop') return send(res, 200, await hub.docker.stopOwner(b, String(body.owner ?? '')));
         if (m === 'GET' && b && c === 'log') return send(res, 200, await hub.docker.reaperLog(b));
+        if (m === 'POST' && b && c === 'watch') return send(res, 200, hub.docker.watch(b));
         if (m === 'GET' && b && c === 'client') return send(res, 200, await hub.docker.clientStatus(b));
         if (m === 'POST' && b && c === 'grant') return send(res, 200, await hub.docker.grant(b));
         if (m === 'POST' && b && c === 'revoke') return send(res, 200, await hub.docker.revoke(b));
+      } catch (e) { if (e instanceof HttpError) throw e; throw bad((e as Error).message); }
+    }
+    // ---- projets: liste, réglages de l'équipe (Brains: projects/<p>/team.yml), mémoire (notes.md, context.md) ----
+    if (a === 'projects') {
+      try {
+        if (m === 'GET' && !b) return send(res, 200, projectList());
+        if (!PROJECT_RE.test(b ?? '')) throw bad('projet invalide');
+        const p = b!;
+        // suppression (src/projectdel.ts): ce qui serait perdu, la progression, puis la suppression. Jamais le dépôt GitHub.
+        // ?only=active: seulement ce qui bloque (sans interroger les serveurs), pour suivre « Tout arrêter »
+        if (c === 'delete-check' && m === 'GET' && !d) return send(res, 200, url.searchParams.get('only') === 'active' ? { active: deleter.active(p) } : await deleter.check(p));
+        if (c === 'delete-progress' && m === 'GET' && !d) return send(res, 200, deleter.progress(p));
+        if (!c && m === 'DELETE') {
+          try { return send(res, 200, await deleter.remove(p, body.confirm)); }
+          catch (e) { if (e instanceof DeleteError) return send(res, e.status, { error: e.message, ...(e.active ? { active: e.active } : {}) }); throw e; }
+        }
+        // projet supprimé (ou en train de l'être): plus rien n'écrit dans son dossier des Brains. Le changement de projet
+        // enregistre le contexte du projet quitté: sans effet ici.
+        if (deleter.blocked(p) && m === 'POST' && c === 'memory') return send(res, 200, { changed: false, commit: null, pushed: false, removed: true });
+        if (deleter.blocked(p) && m === 'PUT' && (c === 'settings' || c === 'notes')) throw new HttpError(409, `le projet ${p} est supprimé`);
+        if (c === 'settings' && m === 'GET') return send(res, 200, { conf: hub.confOf(p), options: settingsOptions(p) });
+        if (c === 'settings' && m === 'PUT') {
+          // projects/Demo serait le dossier de demo (disque qui ignore la casse): la vraie raison avant toute validation
+          const other = brainsAlias(cfg.brains, p); if (other) throw bad(aliasError(p, other));
+          const v = validateProjectConf(body, p, { nodes: hub.nodes(), roles: hub.ctx().roles ?? new Set(), mcp: new Set(Object.keys(hub.mcp.cur.servers)), pipelines: hub.pipelinesOf(p) });
+          if (!v.conf) return send(res, 422, { errors: v.errors });
+          const file = writeProjectConf(cfg.brains, v.conf); hub.forgetConf(p);
+          const pub = await hub.publish([file], `réglages de l'équipe du projet ${p}`);
+          hub.logs.add({ source: 'hub', node: null, level: 'info', kind: 'brains', text: `réglages du projet ${p} enregistrés${pub.error ? ` (${pub.error})` : pub.pushed ? ' et publiés' : ''}` });
+          bus.emit('push', { type: 'project', data: p });
+          return send(res, 200, { ok: true, conf: hub.confOf(p), publish: pub });
+        }
+        if (c === 'memory' && m === 'GET') return send(res, 200, hub.memory.file(p));
+        if (c === 'memory' && m === 'POST') { const r = await hub.memory.save(p, String(body.why ?? 'changement de projet').slice(0, 60)); bus.emit('push', { type: 'project', data: p }); return send(res, 200, r); }
+        if (c === 'notes' && m === 'PUT') { const r = await hub.memory.setNotes(p, String(body.text ?? '')); return send(res, 200, r); }
+      } catch (e) { if (e instanceof HttpError) throw e; throw bad((e as Error).message); }
+    }
+    // ---- tâches (tableau du projet), reliées aux workflows et aux branches ----
+    if (a === 'tasks') {
+      try {
+        if (m === 'GET' && !b) return send(res, 200, { project: String(url.searchParams.get('project') ?? ''), items: hub.tasks.list(String(url.searchParams.get('project') ?? '')) });
+        // seulement ce qu'un humain écrit: les champs internes (sous-tâche d'équipe, branche…) ne viennent jamais d'une requête
+        if (m === 'POST' && !b) { notRemoved(body.project); return send(res, 201, hub.tasks.create(String(body.project ?? ''), { title: body.title, description: body.description, priority: body.priority, status: body.status })); }
+        if (b) {
+          if (m === 'GET' && !c) return send(res, 200, { ...hub.tasks.get(b), subtasks: hub.tasks.list(hub.tasks.get(b).project).filter(t => t.parentId === b), files: hub.tasks.files(b) });
+          // pièce jointe (capture de l'observateur): l'image seule, par son identifiant
+          if (m === 'GET' && c === 'files' && d) return sendImage(res, hub.tasks.file(b, d));
+          // discussion: commentaires (envoyés à l'agent si tu le demandes), réponses des agents, historique; pièces jointes
+          if (m === 'GET' && c === 'activity' && !d) return send(res, 200, hub.tasks.activity(b));
+          if (m === 'POST' && c === 'comments' && !d) return send(res, 200, await hub.tasks.comment(b, { text: body.text, images: body.images, send: body.send }));
+          if (m === 'DELETE' && c === 'comments' && d) { hub.tasks.deleteComment(b, d); return send(res, 200, { ok: true }); }
+          if (m === 'POST' && c === 'attachments' && !d) return send(res, 200, hub.tasks.addAttachments(b, body.images));
+          if (m === 'DELETE' && c === 'attachments' && d) return send(res, 200, hub.tasks.removeAttachment(b, d));
+          if (m === 'PATCH' && !c) return send(res, 200, hub.tasks.update(b, body, 'toi'));
+          if (m === 'DELETE' && !c) { hub.tasks.remove(b); return send(res, 200, { ok: true }); }
+          if (m === 'POST' && c === 'launch') {
+            const t = hub.tasks.get(b); const pipeline = String(body.pipeline ?? '') || hub.confOf(t.project).workflow;
+            if (!pipeline) throw bad('choisis un workflow');
+            return send(res, 200, await hub.tasks.launch(b, pipeline));
+          }
+          if (m === 'POST' && c === 'branch') {
+            const t = hub.tasks.get(b);
+            const slug = t.title.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
+            const name = String(body.name ?? '').trim() || `feat/${t.key.toLowerCase()}${slug ? `-${slug}` : ''}`;
+            const r = await hub.git.createBranch(t.project, name); hub.tasks.update(b, { branch: name });
+            return send(res, 200, r);
+          }
+          if (m === 'POST' && (c === 'push' || c === 'pr' || c === 'commit')) {
+            const t = hub.tasks.get(b); if (!t.branch) throw bad('la tâche n\'a pas encore de branche');
+            // poussée depuis le serveur où la tâche a été travaillée (son commit y est), sinon depuis la référence
+            if (c === 'push') return send(res, 200, await hub.git.push(t.project, t.branch, workspaceOf(t.project, t.pipelineRunId, t.branch)?.run.node_id));
+            if (c === 'pr') {
+              // texte publié sur GitHub: celui que tu as écrit, sinon le minimum (jamais la description complète de la tâche)
+              const r = await hub.git.pr(t.project, t.branch, redact(String(body.title ?? '') || `${t.key} ${t.title}`), redact(String(body.body ?? '') || `Tâche ${t.key} : ${t.title}\n\nOuverte depuis SyS Hub.`));
+              if (t.status !== 'done') hub.tasks.update(b, { status: 'review' }, 'hub');
+              return send(res, 200, r);
+            }
+            const ws = workspaceOf(t.project, t.pipelineRunId, t.branch); if (!ws) throw bad('aucun espace de travail d\'agent pour cette branche sur les serveurs');
+            if (ws.busy) throw bad('un agent travaille encore dans cet espace : attends qu\'il ait fini');
+            return send(res, 200, await hub.git.commit(ws.run, String(body.message ?? '') || `${t.key} ${t.title}`));
+          }
+        }
+      } catch (e) { if (e instanceof HttpError) throw e; const err = e as Error & { code?: number }; if (err.code === 404) throw new HttpError(404, err.message); throw bad(err.message); }
+    }
+    // ---- Git d'un projet: arbre, diff, branche, push, pull request ----
+    if (a === 'git' && b) {
+      try {
+        if (!PROJECT_RE.test(b)) throw bad('projet invalide');
+        // projet supprimé (ou en train de l'être): ni branche, ni push, ni pull request (409, la raison); l'arbre se lit encore
+        if (m !== 'GET') notRemoved(b);
+        // arbre illisible (aucun serveur n'a le dépôt, serveur hors ligne…): un état normal, pas une erreur de requête
+        if (m === 'GET' && !c) {
+          const g = await hub.git.graph(b, url.searchParams.get('force') === '1').catch((e: Error) => ({ unavailable: e.message }));
+          return send(res, 200, 'unavailable' in g ? g : gitOverview(b, g));
+        }
+        // node (facultatif): le serveur qui a la copie locale de la branche, tel que l'arbre le montre (plusieurs serveurs DEV)
+        if (m === 'GET' && c === 'diff') { const br = String(url.searchParams.get('branch') ?? ''); return send(res, 200, await hub.git.diff(b, br, url.searchParams.get('node') || workspaceOf(b, null, br)?.run.node_id)); }
+        if (m === 'POST' && c === 'branch') return send(res, 200, await hub.git.createBranch(b, String(body.name ?? '')));
+        // poussée depuis le serveur où la branche a été travaillée (comme le diff: ses commits y sont), sinon la référence
+        if (m === 'POST' && c === 'push') { const br = String(body.branch ?? ''); return send(res, 200, await hub.git.push(b, br, (typeof body.node === 'string' && body.node) || workspaceOf(b, null, br)?.run.node_id)); }
+        if (m === 'POST' && c === 'pr') {
+          const br = String(body.branch ?? ''); const r = await hub.git.pr(b, br, redact(String(body.title ?? '')), redact(String(body.body ?? '')));
+          // la tâche liée à la branche passe « À relire », comme depuis la tâche (la fenêtre de la branche l'annonce aussi)
+          const t = hub.tasks.byBranch(b).get(br); if (t && t.status !== 'done') hub.tasks.update(t.id, { status: 'review' }, 'hub');
+          return send(res, 200, r);
+        }
       } catch (e) { if (e instanceof HttpError) throw e; throw bad((e as Error).message); }
     }
     // ---- Plane: tâches d'un projet (clé d'API gardée sur le hub, jamais renvoyée) ----
@@ -281,6 +510,9 @@ export function createServerFor(hub: Hub): Server {
     // ---- connexions MCP (config faite une fois sur le hub, appliquée sur toutes les machines) ----
     if (a === 'mcp') {
       if (m === 'GET' && !b) return send(res, 200, hub.mcp.overview());
+      if (m === 'GET' && b === 'catalog') return send(res, 200, Object.entries(MCP_CATALOG).map(([key, x]) => ({ key, label: x.label, note: x.note, needs: x.needs ?? null, allow: x.allow, installed: !!hub.mcp.cur.servers[key] })));
+      if (m === 'POST' && b === 'preset') { const r = await hub.mcp.addPreset(String(body.key ?? ''), Array.isArray(body.nodes) ? body.nodes.map(String) : []); return send(res, r.errors.length ? 422 : 200, r); }
+      if (m === 'PUT' && b === 'servers' && c && d === 'nodes') { const r = await hub.mcp.setNodes(c, Array.isArray(body.nodes) ? body.nodes.map(String) : null); return send(res, r.errors.length ? 422 : 200, r); }
       if (m === 'POST' && b === 'validate') {
         let raw: unknown; try { raw = parseYaml(String(body.yaml ?? '')); } catch (e) { return send(res, 422, { errors: [`YAML invalide: ${(e as Error).message.split('\n')[0]}`], warnings: [] }); }
         const v = validateMcp(raw, hub.nodes().map(n => n.id));
@@ -322,7 +554,7 @@ export function createServerFor(hub: Hub): Server {
     // ---- workflows proposés (Claude architecte ou modèle standard), validés par un humain ----
     if (a === 'proposals') {
       if (m === 'GET' && !b) return send(res, 200, hub.proposals.list());
-      if (m === 'POST' && !b) return send(res, 201, hub.proposals.create({ project: String(body.project ?? ''), repo: String(body.repo ?? body.project ?? ''), goal: String(body.goal ?? ''), mode: body.mode === 'template' ? 'template' : 'claude', nodeId: body.nodeId, research: body.research !== false }));
+      if (m === 'POST' && !b) { notRemoved(body.project); notRemoved(body.repo); return send(res, 201, hub.proposals.create({ project: String(body.project ?? ''), repo: String(body.repo ?? body.project ?? ''), goal: String(body.goal ?? ''), mode: body.mode === 'template' ? 'template' : 'claude', nodeId: body.nodeId, research: body.research !== false })); }
       if (b) {
         const p = hub.proposals.get(b); if (!p) throw new HttpError(404, 'proposition inconnue');
         if (m === 'GET' && !c) return send(res, 200, p);
@@ -337,8 +569,7 @@ export function createServerFor(hub: Hub): Server {
     const agentsView = () => ({ roles: roleConfigs(cfg.brains), library: listSkills(cfg.brains), shared: sharedSkills(cfg.brains) });
     const publish = async (msg: string) => {
       const p = await publishAgents(cfg.brains, msg);
-      const synced: Record<string, string> = {};
-      if (p.pushed) await Promise.all(hub.nodes().map(async n => { try { await runs.sync(n.id); synced[n.id] = 'ok'; } catch (e) { synced[n.id] = (e as Error).message.slice(0, 160); } }));
+      const synced = p.pushed ? await syncNodes() : {};
       hub.logs.add({ source: 'hub', node: null, level: p.error ? 'warn' : 'info', kind: 'setup', text: `agents : ${msg}${p.commit ? ` (Brains ${p.commit})` : ''}${p.error ? ` · ${p.error}` : ''}` });
       return { ...p, synced };
     };
@@ -388,6 +619,7 @@ export function createServerFor(hub: Hub): Server {
       if (m === 'GET' && !b) return send(res, 200, engine.list());
       if (m === 'POST' && !b) {
         const id = String(body.pipeline ?? ''); if (!id) throw bad('pipeline requis');
+        notRemoved(id.split('/')[0]); notRemoved(body.repo);               // projet supprimé: pas de nouveau lancement
         let yaml: string; try { yaml = readPipeline(cfg.brains, id); } catch (e) { throw bad((e as Error).message); }
         try {
           const external = Array.isArray(body.plane) && body.plane.length ? await hub.plane.pick(body.plane) : undefined;
@@ -401,18 +633,31 @@ export function createServerFor(hub: Hub): Server {
         if (m === 'GET' && c === 'edges' && d) { const e = engine.edgePrompt(b, d); return send(res, 200, e ?? null); }
         if (m === 'POST' && c === 'cancel') { await engine.cancel(b); return send(res, 200, { ok: true }); }
         if (m === 'PUT' && c === 'skip') { try { return send(res, 200, { skip: engine.setSkip(b, body.skip) }); } catch (e) { throw bad((e as Error).message); } }
-        if (m === 'POST' && c === 'retry-step') { try { return send(res, 200, { id: engine.retryStep(b, String(body.step ?? ''), String(body.note ?? '')) }); } catch (e) { throw bad((e as Error).message); } }
+        if (m === 'POST' && c === 'retry-step') { notRemoved(db.get<{ repo: string }>('SELECT repo FROM pipeline_runs WHERE id=?', b)?.repo); try { return send(res, 200, { id: engine.retryStep(b, String(body.step ?? ''), String(body.note ?? '')) }); } catch (e) { throw bad((e as Error).message); } }
       }
     }
     if (m === 'GET' && a === 'gates' && b) {
-      const g = db.get<any>('SELECT id, pipeline_run_id, step_id, state, decision, comment, created_at, decided_at FROM gates WHERE id=?', b);
+      const g = db.get<any>('SELECT id, pipeline_run_id, step_id, state, decision, comment, images, created_at, decided_at FROM gates WHERE id=?', b);
       if (!g) throw new HttpError(404, 'porte inconnue');
       const pr = db.get<{ pipeline: string; task: string; branch: string }>('SELECT pipeline, task, branch FROM pipeline_runs WHERE id=?', g.pipeline_run_id);
+      // fixTarget: où repartirait une correction (null: « Demander une correction » est refusée, fixWhy dit pourquoi);
+      // images: celles de la décision
       return send(res, 200, { id: g.id, pipelineRunId: g.pipeline_run_id, stepId: g.step_id, state: g.state, decision: g.decision, comment: g.comment, createdAt: g.created_at,
-        pipeline: pr?.pipeline, task: pr?.task, branch: pr?.branch, preview: hub.previews.info(b), guide: await hub.previews.guide(b).catch(() => null) });
+        pipeline: pr?.pipeline, task: pr?.task, branch: pr?.branch, preview: hub.previews.info(b), guide: await hub.previews.guide(b).catch(() => null), observer: hub.observer.view(b),
+        ...engine.fixInfo(b), images: engine.gateImages(g.images) });
     }
     if (m === 'POST' && a === 'gates' && b && c === 'preview') { try { return send(res, 200, { runId: await engine.restartPreview(b) }); } catch (e) { throw bad((e as Error).message); } }
-    if (m === 'POST' && a === 'gates' && b) { await engine.decideGate(b, String(body.decision ?? ''), String(body.comment ?? '')); return send(res, 200, { ok: true }); }
+    // ---- agent observateur de la relecture: une tâche par problème vu, capture, analyse par un agent TEST ----
+    if (m === 'POST' && a === 'gates' && b && c === 'observer' && d === 'tasks') { try { return send(res, 200, hub.observer.createAll(b)); } catch (e) { const err = e as Error & { code?: number }; throw new HttpError(err.code === 404 ? 404 : 400, err.message); } }
+    if (a === 'observations' && b) {
+      try {
+        if (m === 'GET' && c === 'shot') return sendImage(res, hub.observer.shotFile(b));
+        if (m === 'POST' && c === 'task') return send(res, 200, hub.observer.createTask(b));
+        // une session Claude complète: seulement sur un clic de l'humain (l'interface le prévient: cela consomme son usage)
+        if (m === 'POST' && c === 'analyze') return send(res, 200, hub.observer.analyze(b));
+      } catch (e) { if (e instanceof HttpError) throw e; const err = e as Error & { code?: number }; throw new HttpError(err.code === 404 ? 404 : 400, err.message); }
+    }
+    if (m === 'POST' && a === 'gates' && b) { await engine.decideGate(b, String(body.decision ?? ''), String(body.comment ?? ''), body.images); return send(res, 200, { ok: true }); }
     // ---- nœuds ----
     if (a === 'nodes') {
       if (m === 'GET' && !b) return send(res, 200, runs.nodeRows());
@@ -426,14 +671,22 @@ export function createServerFor(hub: Hub): Server {
         if (c === 'health') return send(res, 200, await runs.health(b, !!body.deep));
         if (c === 'sync') return send(res, 200, await runs.sync(b));
         if (c === 'pause') { runs.setPaused(b, !!body.paused); return send(res, 200, { ok: true }); }
-        if (c === 'clone') { if (!body.name || !body.slug) throw bad('name et slug requis'); return send(res, 200, await runs.clone(b, String(body.name), String(body.slug))); }
+        if (c === 'clone') {
+          if (!body.name || !body.slug) throw bad('name et slug requis');
+          // projet supprimé puis ajouté de nouveau: une suppression de sa copie déjà en route est attendue, puis il n'est plus caché
+          try { return send(res, 200, await deleter.readd(String(body.name), () => runs.clone(b, String(body.name), String(body.slug)))); }
+          catch (e) { if (e instanceof DeleteError) throw new HttpError(e.status, e.message); throw e; }
+        }
       }
     }
     throw new HttpError(404, 'route inconnue');
   }
 
   return createServer((req, res) => {
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    // un en-tête Host ou une adresse illisible (« Host: a b ») faisait lever new URL hors de tout try: le hub tombait, sans jeton
+    let url: URL;
+    try { url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`); }
+    catch { send(res, 400, { error: 'requête invalide : adresse ou en-tête Host illisible' }); return; }
     if (url.pathname.startsWith('/api/')) {
       api(req, res, url).catch(e => {
         const code = e instanceof HttpError ? e.code : 400;
@@ -442,6 +695,12 @@ export function createServerFor(hub: Hub): Server {
       return;
     }
     if (url.pathname === '/favicon.ico') { res.writeHead(204, SEC); res.end(); return; }
+    // sonde de santé (HEALTHCHECK Docker, proxy): sans jeton, elle ne dit rien d'autre que « le hub et sa base répondent »
+    if (url.pathname === '/healthz' && (req.method === 'GET' || req.method === 'HEAD')) {
+      let ok = false; try { db.get('SELECT 1'); ok = true; } catch { /* base fermée ou illisible */ }
+      res.writeHead(ok ? 200 : 503, { ...SEC, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ ok })); return;
+    }
     const f = STATIC[url.pathname];
     if (!f || req.method !== 'GET') { res.writeHead(404, SEC); res.end('introuvable'); return; }
     const p = join(WEB, f);

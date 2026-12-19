@@ -6,16 +6,27 @@
   <meta name="color-scheme" content="dark light">
   <title>SyS Hub</title>
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/ui.css">
+  <link rel="stylesheet" href="/cockpit.css">
 </head>
 <body>
   <div id="app">
+    <button id="nav-toggle" class="nav-toggle" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2.5 4h11M2.5 8h11M2.5 12h11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>Menu</button>
     <aside id="side" aria-label="Navigation">
-      <div class="brand">SyS Hub</div>
-      <nav id="tabs"></nav>
-      <div class="side-title">Machines</div>
-      <div id="side-nodes"></div>
+      <div class="sb-head">
+        <div class="brand"><span class="brand-mark" aria-hidden="true">S</span><span class="brand-t">SyS Hub</span><span class="ver">beta</span></div>
+        <div id="proj-switch" class="proj-switch"></div>
+      </div>
+      <div class="sb-scroll">
+        <nav id="tabs"></nav>
+        <section id="side-team" aria-label="Équipe du projet"></section>
+        <section aria-label="Serveurs">
+          <div class="side-title">Serveurs</div>
+          <div id="side-nodes"></div>
+        </section>
+      </div>
       <div class="side-foot">
-        <button id="inbox-btn" class="inbox-btn" title="Ce qui attend une action de ta part">À traiter <span id="inbox-count" class="badge">0</span></button>
+        <button id="inbox-btn" class="inbox-btn" title="Ce qui attend une action de ta part"><span class="lb">À traiter</span> <span id="inbox-count" class="badge">0</span></button>
         <div class="foot-row">
           <span id="conn" class="conn" title="Connexion en direct avec le hub">hors ligne</span>
           <button id="theme-btn" class="ghost" title="Thème clair ou sombre" aria-label="Changer de thème"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 2a6 6 0 0 1 0 12z" fill="currentColor"/></svg></button>

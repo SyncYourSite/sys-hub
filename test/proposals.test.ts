@@ -52,6 +52,9 @@ describe('Propositions de workflow', () => {
       assert.throws(() => P().approve(p2.id), /existe déjà/);
       assert.equal(P().get(p2.id)!.state, 'ready', 'refus d\'écraser ≠ proposition perdue');
       assert.equal(P().approve(p2.id, { overwrite: true }).state, 'approved');
+      // projet avec points et majuscules (comme partout ailleurs): le nom du workflow reste un identifiant valide
+      const pd = P().create({ project: 'Acme.github.io', repo: 'demo', goal: 'Site du projet', mode: 'template' });
+      assert.equal(P().approve(pd.id).pipeline_id, 'Acme.github.io/acme-github-io-standard.yml');
       const p3 = P().create({ project: 'demo', repo: 'demo', goal: 'Encore un', mode: 'template' });
       assert.equal(P().approve(p3.id, { file: 'autre-nom' }).pipeline_id, 'demo/autre-nom.yml');
       assert.throws(() => P().approve(p3.id), /approuvée|approved/);
@@ -70,7 +73,7 @@ describe('Propositions de workflow', () => {
     it('projet, dépôt, objectif et machine sont vérifiés', () => {
       const bad = (o: Partial<{ project: string; repo: string; goal: string; nodeId: string }>, re: RegExp) =>
         assert.throws(() => P().create({ project: 'demo', repo: 'demo', goal: 'Un objectif correct', mode: 'template', ...o }), re);
-      bad({ project: '../x' }, /projet/); bad({ project: 'Demo' }, /projet/); bad({ repo: 'a b' }, /dépôt/); bad({ repo: '-x' }, /dépôt/);
+      bad({ project: '../x' }, /projet/); bad({ project: '.cache' }, /projet/); bad({ project: 'a/b' }, /projet/); bad({ project: 'a..b' }, /projet/); bad({ repo: 'a b' }, /dépôt/); bad({ repo: '-x' }, /dépôt/);
       bad({ goal: 'ok' }, /objectif/); bad({ goal: 'x'.repeat(4001) }, /objectif/); bad({ nodeId: 'fantôme' }, /machine inconnue/);
     });
   });

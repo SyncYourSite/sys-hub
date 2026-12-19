@@ -1,8 +1,8 @@
 // Console façon Claude Code: la session d'un agent (et toutes ses reprises) redessinée comme dans le terminal.
 //   ● texte de Claude     ● Outil(argument)  ⎿ résultat     diff rouge/vert des modifications     sous-agents dans leur propre fil
 // Tout est construit avec h() (textContent): rien de ce que dit un agent n'est interprété comme du HTML.
-import { S, h, fill, api, toast, draft } from './core.js';
-import { feedOf } from './blocks.js';
+import { S, h, fill, api, toast, draft, imagePicker, thumbs, pasteHint, pendingImages } from './core.js';
+import { feedOf, imagesReady, sendOnce, isSending, lockWhileSending } from './blocks.js';
 
 const ACTIVE = ['running', 'starting', 'pending'];
 const NAMES = { Edit: 'Update', MultiEdit: 'Update', Write: 'Write', Read: 'Read', Bash: 'Bash', Grep: 'Search', Glob: 'Search', TodoWrite: 'Update Todos', WebFetch: 'Fetch', WebSearch: 'Web Search', NotebookEdit: 'Update', LS: 'List' };
@@ -118,7 +118,11 @@ function diffRows(hunks) {
 }
 function more(ctx, key, total, shown) {
   if (total <= shown) return null;
-  return h('div', { class: 'cc-more', text: ctx.open.has(key) ? 'réduire' : `… +${plural(total - shown, 'ligne', 'lignes')}`, onclick: (e) => { e.stopPropagation(); ctx.open.has(key) ? ctx.open.delete(key) : ctx.open.add(key); ctx.redraw(); } });
+  const open = ctx.open.has(key);
+  const tog = (e) => { e.stopPropagation(); open ? ctx.open.delete(key) : ctx.open.add(key); ctx.redraw(); };
+  // aussi au clavier: Tab y arrive, Entrée ou Espace déplie ou replie (et le focus reste dessus après le redessin)
+  return h('div', { class: 'cc-more', role: 'button', tabindex: '0', 'aria-expanded': String(open), 'data-key': `cc-more:${key}`, text: open ? 'réduire' : `… +${plural(total - shown, 'ligne', 'lignes')}`, onclick: tog,
+    onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); tog(e); } } });
 }
 function clipLines(ctx, key, arr, max, cls) {
   const all = ctx.open.has(key); const shown = all ? arr : arr.slice(0, max);
@@ -174,9 +178,11 @@ function agentBlock(n, ctx) {
     elbow(h('span', { class: n.state === 'running' ? 'cc-wait' : n.state === 'failed' ? 'bad' : '', text: status }), !ctx.compact && n.summary ? h('div', { class: 'cc-sum', text: n.summary }) : null));
 }
 
-// ce que l'utilisateur (ou le hub) a envoyé pour démarrer ce tour, débarrassé de l'enrobage ajouté par le hub
+// ce que l'utilisateur (ou le hub) a envoyé pour démarrer ce tour, débarrassé de l'enrobage ajouté par le hub (dont la liste
+// « ## Images jointes » ajoutée à la fin quand tu joins des captures: elles s'affichent en vignettes sous ton message)
+const IMAGES_PART = /\n*## Images jointes\n[\s\S]*$/;
 export function turnLabel(r, index) {
-  const p = String(r.prompt || '');
+  const p = String(r.prompt || '').replace(IMAGES_PART, '');
   let m = /^Réponse de l'utilisateur à ta question « ([\s\S]*?) »:\n([\s\S]*?)\n\nContinue ta tâche\.$/.exec(p);
   if (m) return { who: `Ta réponse à « ${m[1].slice(0, 80)} »`, text: m[2] };
   m = /^Message de l'utilisateur \(tu avais été interrompu\):\n([\s\S]*?)\n\nPrends-le en compte et continue\.$/.exec(p);
@@ -185,13 +191,17 @@ export function turnLabel(r, index) {
   if (m) return { who: 'Autorisation accordée', text: m[1] };
   if (r.chat) return { who: 'Toi', text: p };
   if (r.kind === 'script') return { who: index === 0 ? 'Script' : 'Script relancé', text: p || '' };
+  if (/^Correction demandée/.test(p)) return { who: 'Ta correction (relecture)', text: p };
   return { who: index === 0 ? 'Mission envoyée par le workflow' : r.parent ? 'Relance' : `Nouveau passage (${index + 1})`, text: p };
 }
 function turnEl(n, ctx) {
   const { who, text } = turnLabel(n.run, n.index); const key = `turn:${n.run.id}`;
   const ls = lines(text); const max = ctx.compact ? 1 : 4;
-  return h('div', { class: `cc-turn${n.run.chat || /^Ta|^Ton/.test(who) ? ' me' : ''}` }, h('div', { class: 'cc-who', text: who }),
-    text ? h('div', { class: 'cc-prompt' }, h('span', { class: 'cc-gt', text: '>' }), h('div', {}, (ctx.open.has(key) ? ls : ls.slice(0, max)).map((l) => h('div', { text: l || ' ' })), more(ctx, key, ls.length, max))) : null);
+  // les images envoyées avec ce message (contrat: attachments de l'entrée de la session), en vignettes sous le texte
+  const att = (n.run.attachments || []).filter((a) => a && a.url);
+  return h('div', { class: `cc-turn${n.run.chat || /^Ta|^Ton/.test(who) ? ' me' : ''}${att.length ? ' has-img' : ''}` }, h('div', { class: 'cc-who', text: who }),
+    text ? h('div', { class: 'cc-prompt' }, h('span', { class: 'cc-gt', text: '>' }), h('div', {}, (ctx.open.has(key) ? ls : ls.slice(0, max)).map((l) => h('div', { text: l || ' ' })), more(ctx, key, ls.length, max))) : null,
+    att.length ? thumbs(att, { size: ctx.compact ? 40 : 56 }) : null);
 }
 function nodeEl(n, ctx) {
   switch (n.t) {
@@ -214,20 +224,36 @@ function nodeEl(n, ctx) {
 /** Dessine la console d'une session dans el. chain = [{id, prompt, state, chat, parent, kind}] (une étape: tous ses passages et reprises).
  *  opts: { compact, focus (id d'un sous-agent), onAgent(id) }. Ne redessine que si quelque chose a changé. */
 export function renderConsole(el, chain, opts = {}) {
-  const ctx = (el.__cc ||= { open: new Set() });
-  ctx.compact = !!opts.compact; ctx.onAgent = opts.onAgent; ctx.redraw = () => { ctx.sig = ''; renderConsole(el, chain, opts); };
+  const ctx = (el.__cc ||= { open: new Set(), pinned: true });
+  // « collé en bas » comme un terminal: ne change que quand on fait défiler soi-même. Mesurer avant chaque rendu ne
+  // marche pas: un premier rendu hors de la page (hauteur 0) ou une grosse arrivée de sortie laissait la vue en haut.
+  if (!ctx.watching) {
+    ctx.watching = true;
+    const atEnd = () => el.scrollTop + el.clientHeight >= el.scrollHeight - 40;
+    el.addEventListener('scroll', () => { ctx.pinned = atEnd(); }, { passive: true });
+    // affiché, agrandi ou rétréci: s'il suivait la fin, il la suit encore
+    if (typeof ResizeObserver === 'function') new ResizeObserver(() => { if (ctx.pinned) el.scrollTop = el.scrollHeight; }).observe(el);
+    ctx.atEnd = atEnd;
+  }
+  ctx.compact = !!opts.compact; ctx.onAgent = opts.onAgent;
+  // ouvrir ou replier un bloc à la main: la vue reste où on lit
+  ctx.redraw = () => { ctx.sig = ''; ctx.keep = true; try { renderConsole(el, chain, opts); } finally { ctx.keep = false; } ctx.pinned = ctx.atEnd(); };
   const sig = JSON.stringify([chain.map((r) => [r.id, r.state, feedOf(r.id).items.length]), opts.focus || '', ctx.compact, [...ctx.open]]);
   if (sig === ctx.sig) return ctx.tree; ctx.sig = sig;
   const tree = ctx.tree = buildTree(chain);
-  const first = !el.childElementCount; const stick = first || el.scrollTop + el.clientHeight >= el.scrollHeight - 40;
   let nodes = tree.root.kids;
   const focus = opts.focus && tree.agents.find((a) => a.id === opts.focus);
   if (focus) nodes = [{ t: 'turn', run: { id: focus.id, prompt: focus.input.prompt || focus.input.description || '', kind: 'agent' }, index: 0 }, ...focus.kids];
-  if (ctx.compact && nodes.length > 30) nodes = nodes.slice(-30);
+  // compact: les 30 derniers blocs. Tant que tu lis plus haut (pas collé en bas), la fenêtre ne glisse plus: les nouveaux blocs
+  // s'ajoutent en dessous sans faire bouger ce que tu lis; revenu en bas, elle reprend les 30 derniers
+  if (ctx.compact && nodes.length > 30) {
+    const k = opts.focus || ''; const keep = !ctx.pinned && ctx.from !== undefined && ctx.fromOf === k && ctx.from <= nodes.length - 30;
+    ctx.from = keep ? ctx.from : nodes.length - 30; ctx.fromOf = k; nodes = nodes.slice(ctx.from);
+  } else ctx.from = undefined;
   const body = nodes.length ? nodes.map((n) => (focus && n.t === 'turn' ? h('div', { class: 'cc-turn' }, h('div', { class: 'cc-who', text: `Sous-agent ${agentLabel(focus)} : sa mission` }), h('div', { class: 'cc-prompt' }, h('span', { class: 'cc-gt', text: '>' }), h('div', { text: n.run.prompt }))) : nodeEl(n, ctx)))
     : h('div', { class: 'hint', text: 'en attente de la première sortie…' });
   fill(el, body);
-  if (stick) el.scrollTop = el.scrollHeight;
+  if (ctx.pinned && !ctx.keep) el.scrollTop = el.scrollHeight;
   return tree;
 }
 
@@ -256,36 +282,66 @@ export function modeOf(t) {
   if (['running', 'starting', 'pending'].includes(t.state)) return 'interrupt';
   return t.canChat === false ? 'none' : t.stuck ? 'resume' : 'chat';
 }
+// les images partent avec un message à un agent (réponse, interruption, discussion, reprise), pas avec un lancement
+const WITH_IMAGES = ['answer', 'interrupt', 'chat', 'resume'];
+const NO_LAUNCH_IMG = 'Les images partent avec un message à un agent, pas avec un lancement.';
 export function composer(key, { onSent, picker } = {}) {
+  let target = null;
   const ta = draft(key, h('textarea', { class: 'cmp-in', rows: 1, placeholder: '' }));
   const who = h('div', { class: 'cmp-who' }); const how = h('div', { class: 'cmp-how hint' });
   const go = h('button', { class: 'primary cmp-go', text: 'Envoyer', title: 'Entrée pour envoyer, Maj+Entrée pour aller à la ligne' });
-  const el = h('div', { class: 'composer' }, h('div', { class: 'cmp-top' }, who, picker || null), h('div', { class: 'cmp-row' }, h('span', { class: 'cmp-gt', text: '>' }), ta, go), how);
-  let target = null; let busy = false;
+  // images collées (Cmd+V), déposées ou jointes: au-dessus de la ligne d'envoi, gardées sous la clé du brouillon. Un lancement
+  // (ou une fenêtre où l'on ne peut pas écrire) n'en prend pas: collées, déposées, elles sont refusées en le disant, rien ne part
+  // ni n'est gardé. Celles déjà jointes à un message restent visibles quel que soit le destinataire: jamais rien de caché.
+  const pk = imagePicker({ key, compact: true, onChange: () => hint(),
+    refuse: () => { const m = modeOf(target); return WITH_IMAGES.includes(m) ? null : m === 'launch' ? NO_LAUNCH_IMG : how.textContent || 'Choisis d\'abord l\'agent à qui écrire.'; } }).bind(ta);
+  const el = h('div', { class: 'composer' }, h('div', { class: 'cmp-top' }, who, picker || null), pk.el, h('div', { class: 'cmp-row' }, h('span', { class: 'cmp-gt', text: '>' }), ta, pk.btn, go), how);
+  pk.el.classList.add('cmp-imgs');
   const grow = () => { ta.style.height = 'auto'; ta.style.height = `${Math.min(180, ta.scrollHeight)}px`; };
-  async function send() {
-    const text = ta.value.trim(); const mode = modeOf(target);
-    if (!text || busy || mode === 'none' || mode === 'approval') return;
-    busy = true; go.disabled = true;
-    try {
-      let r;
-      if (mode === 'launch') { r = await api('/api/pipeline-runs', 'POST', { pipeline: target.pipeline, task: text, repo: target.repo }); toast(`Workflow lancé${target.repo ? ` sur ${target.repo}` : ''}.`); }
-      else { r = await api(`/api/runs/${target.runId}/message`, 'POST', { text }); toast(r.mode === 'resume' ? 'Message envoyé : l\'agent reprend, puis la suite du workflow repart.' : r.mode === 'answer' ? 'Réponse envoyée, l\'agent reprend.' : r.mode === 'interrupt' ? 'Message envoyé : l\'agent s\'arrête puis reprend avec ton message.' : 'Message envoyé, l\'agent reprend la session.'); }
-      ta.value = ''; delete S.drafts[key]; grow();
-      if (onSent) await onSent(r, mode); else await S.hooks.refresh();
-    } catch (e) { toast(`Erreur: ${e.message}`); }
-    finally { busy = false; go.disabled = false; set(target); }
+  // un envoi à la fois sous cette clé (blocks.js): Entrée deux fois pendant que les images partent n'envoie pas deux fois; le
+  // destinataire est celui de l'instant où tu as appuyé, même si la fenêtre choisie change pendant l'attente
+  function send() {
+    const t = target; const mode = modeOf(t);
+    if (mode === 'none' || mode === 'approval') return;
+    const imgs = WITH_IMAGES.includes(mode);
+    return sendOnce(key, () => set(target), async () => {
+      if (imgs && !(await imagesReady(pk, go))) return;
+      const ids = imgs ? pk.ids() : []; const text = ta.value.trim() || (ids.length ? 'Voir les images jointes.' : '');
+      if (!text) return;
+      const withImg = ids.length ? ` (avec ${ids.length > 1 ? `${ids.length} images` : 'l\'image'})` : '';
+      try {
+        let r;
+        if (mode === 'launch') { r = await api('/api/pipeline-runs', 'POST', { pipeline: t.pipeline, task: text, repo: t.repo }); toast(`Workflow lancé${t.repo ? ` sur ${t.repo}` : ''}.`); }
+        else { r = await api(`/api/runs/${t.runId}/message`, 'POST', ids.length ? { text, images: ids } : { text }); toast(r.mode === 'resume' ? `Message envoyé${withImg} : l'agent reprend, puis la suite du workflow repart.` : r.mode === 'answer' ? `Réponse envoyée${withImg}, l'agent reprend.` : r.mode === 'interrupt' ? `Message envoyé${withImg} : l'agent s'arrête puis reprend avec ton message.` : `Message envoyé${withImg}, l'agent reprend la session.`); }
+        ta.value = ''; delete S.drafts[key]; if (ids.length) pk.clear(ids); grow();      // envoyé: texte et images partent; en échec, tout reste
+        if (onSent) await onSent(r, mode); else await S.hooks.refresh();
+      } catch (e) { toast(`Erreur: ${e.message}`); }
+    });
   }
   ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
   ta.addEventListener('input', grow); go.addEventListener('click', send);
+  // la ligne sous l'invite: ce qui se passera; pour un lancement avec des images déjà jointes, ce qu'elles deviennent
+  function hint() {
+    const mode = modeOf(target);
+    how.textContent = mode === 'none' ? (target && target.why) || 'Choisis une fenêtre d\'agent.'
+      : HOW[mode] + (mode === 'launch' && pendingImages(key) ? ' Les images jointes ne partent pas avec un lancement : elles attendent ton prochain message à un agent (× pour les retirer).' : '');
+  }
   function set(t) {
-    target = t; const mode = modeOf(t);
+    target = t; const mode = modeOf(t); const busy = isSending(key);
     fill(who, h('span', { class: 'muted', text: mode === 'launch' ? 'Nouvelle tâche : ' : 'À : ' }), h('b', { text: t ? t.label : '' }));
-    how.textContent = mode === 'none' ? (t && t.why) || 'Choisis une fenêtre d\'agent.' : HOW[mode];
-    ta.placeholder = { resume: 'Dis à l\'agent ce qu\'il doit corriger pour débloquer le workflow…', answer: 'Réponds à l\'agent…', interrupt: 'Écris à l\'agent…', chat: 'Continue la discussion avec cet agent…', launch: 'Décris la tâche à faire…', approval: 'En attente de ton autorisation', none: '' }[mode];
-    const off = mode === 'none' || mode === 'approval'; ta.disabled = off || busy; go.disabled = off || busy;
+    // le nom de l'agent dans le nom accessible (la ligne « À : » est masquée dans les terminaux du cockpit)
+    if (t && t.label && mode !== 'launch') { ta.setAttribute('aria-label', `Message à ${t.label}`); go.setAttribute('aria-label', `Envoyer à ${t.label}`); }
+    else { ta.removeAttribute('aria-label'); go.removeAttribute('aria-label'); }
+    hint();
+    const imgs = WITH_IMAGES.includes(mode);
+    ta.placeholder = { resume: 'Dis à l\'agent ce qu\'il doit corriger pour débloquer le workflow…', answer: 'Réponds à l\'agent…', interrupt: 'Écris à l\'agent…', chat: 'Continue la discussion avec cet agent…', launch: 'Décris la tâche à faire…', approval: 'En attente de ton autorisation', none: '' }[mode] + (imgs ? ` ${pasteHint()}` : '');
+    // pendant un envoi le champ est figé (le focus y reste) et « Envoyer » attend; fermé, les deux sont grisés
+    const off = mode === 'none' || mode === 'approval'; ta.disabled = off; ta.readOnly = busy; go.disabled = off || busy;
+    go.title = off ? how.textContent : 'Entrée pour envoyer, Maj+Entrée pour aller à la ligne';       // grisé: l'info-bulle dit pourquoi
+    pk.btn.hidden = !imgs;              // les vignettes restent (vides, elles ne prennent aucune place)
     el.dataset.mode = mode;
   }
   set(null);
-  return { el, set, focus: () => ta.focus() };
+  lockWhileSending(key, () => set(target));         // reconstruite pendant un envoi (panneau redessiné): grisée jusqu'à sa fin
+  return { el, set, focus: () => ta.focus(), images: pk };
 }

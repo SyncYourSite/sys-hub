@@ -58,12 +58,12 @@ export function humanize(it) {
   }
   if (it.source === 'hub' && it.kind === 'mcp') return bad ? { tone: 'bad', ico: 'gear', text: `${it.node} : connexions MCP à vérifier`, quote: say(it.text) } : null;   // rappel à chaque contrôle
   if (it.source === 'hub' && it.kind === 'setup') {
-    const m = /^installation (\S+): (.*?)(…| → (\w+)(?: \((.*)\))?)$/s.exec(it.text);
+    const m = /^installation (\S+): (.*?)(…| → (ok|skipped|manual|failed|pending|running)(?: \((.*)\))?)$/s.exec(it.text);   // un titre d'étape peut contenir « → »
     if (!m) return { tone: bad ? 'bad' : 'muted', ico: 'server', text: say(it.text, 160) };
     if (m[3] === '…') return null;                                   // « en cours… »: le résultat suit
     const ok = m[4] === 'ok' || m[4] === 'skipped';
     if (ok && !/^Machine activée/.test(m[2])) return null;            // étapes réussies: visibles en mode Technique
-    if (ok) return { tone: 'ok', ico: 'server', text: `Installation de ${m[1]} terminée : la machine reçoit des sessions` };
+    if (ok) return { tone: 'ok', ico: 'server', text: /^VM Docker/.test(m[5] || '') ? `Installation de ${m[1]} terminée : la VM Docker est prête` : `Installation de ${m[1]} terminée : la machine reçoit des sessions` };
     return { tone: ok ? 'muted' : m[4] === 'manual' ? 'warn' : 'bad', ico: 'server', text: `Installation de ${m[1]} · ${m[2]}${ok ? ' ✓' : m[4] === 'manual' ? ' : action de ta part' : ' : échec'}`, quote: ok ? null : say(m[5]) };
   }
   if (it.source === 'hub' && it.kind === 'review') return { tone: 'info', ico: 'person', text: it.text.startsWith('aperçu prêt') ? 'Application de test prête pour ta relecture' : say(it.text) };

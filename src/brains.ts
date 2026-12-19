@@ -4,8 +4,7 @@ import { parse as parseYaml, parseDocument } from 'yaml';
 import type { Db } from './db.ts';
 import type { NodeConf, RunRow } from './types.ts';
 import { redact } from './redactor.ts';
-
-const PIPE_ID = /^[a-z0-9][a-z0-9_-]*\/[a-z0-9][a-z0-9._-]*\.ya?ml$/;
+import { PIPE_RE as PIPE_ID, aliasError, brainsAlias } from './projectconf.ts';
 
 export function loadNodes(brainsDir: string): NodeConf[] {
   const f = join(brainsDir, 'infra', 'nodes.yml');
@@ -39,24 +38,28 @@ export function listPipelines(brainsDir: string): { id: string; project: string;
   return out;
 }
 
-function pipePath(brainsDir: string, id: string): string {
+function pipePath(brainsDir: string, id: string): { path: string; project: string } {
   if (!PIPE_ID.test(id)) throw new Error('identifiant de pipeline invalide');
   const [project, file] = id.split('/') as [string, string];
-  return join(brainsDir, 'projects', project, 'pipelines', file);
+  return { path: join(brainsDir, 'projects', project, 'pipelines', file), project };
 }
+// projects/Demo qui serait le dossier d'un autre projet (disque qui ignore la casse, brainsAlias): ses workflows ne sont
+// pas ceux de Demo (ni lus, ni écrasés)
 export function readPipeline(brainsDir: string, id: string): string {
   const p = pipePath(brainsDir, id);
-  if (!existsSync(p)) throw new Error('pipeline introuvable');
-  return readFileSync(p, 'utf8');
+  if (!existsSync(p.path) || brainsAlias(brainsDir, p.project)) throw new Error('pipeline introuvable');
+  return readFileSync(p.path, 'utf8');
 }
 export function writePipeline(brainsDir: string, id: string, text: string): void {
   const p = pipePath(brainsDir, id);
-  mkdirSync(join(p, '..'), { recursive: true }); writeFileSync(p, text);
+  const other = brainsAlias(brainsDir, p.project); if (other) throw new Error(aliasError(p.project, other));
+  mkdirSync(join(p.path, '..'), { recursive: true }); writeFileSync(p.path, text);
 }
 
 /** Le hub est le seul à écrire le journal dans Brains. */
 export function writeJournal(brainsDir: string, run: RunRow): string | null {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(run.repo)) return null;
+  if (brainsAlias(brainsDir, run.repo)) return null;                     // le dossier d'un autre projet: pas de journal ici
   const dir = join(brainsDir, 'projects', run.repo, 'journal');
   mkdirSync(dir, { recursive: true });
   const day = new Date(run.created_at).toISOString().slice(0, 10);

@@ -40,7 +40,7 @@ describe('scripts de nœud (entry.sh / run.sh / sync.sh / health.sh / clone.sh)'
     const cases: [Record<string, unknown>, RegExp][] = [
       [{ repo: '../x' }, /parametres invalides/], [{ repo: '-rf' }, /parametres invalides/], [{ role: 'Bad Role' }, /parametres invalides/],
       [{ branch: 'a/../b' }, /branche invalide/], [{ branch: '-x' }, /branche invalide/], [{ branch: 'a b' }, /branche invalide/],
-      [{ role: 'inexistant' }, /role inconnu/], [{ kind: 'script', script: 'rm' }, /script inconnu/], [{ kind: 'bash' }, /kind invalide/],
+      [{ role: 'inexistant' }, /rôle inconnu/], [{ kind: 'script', script: 'rm' }, /script inconnu/], [{ kind: 'bash' }, /kind invalide/],
       [{ wt_of: 'r_pasuntruc00' }, /wt_of invalide/], [{ detach: true, branch: 'jamais-pousse' }, /branche absente \(detach\)/],
     ];
     cases.forEach(([o, re], i) => {

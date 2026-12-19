@@ -27,10 +27,24 @@ export interface TaskSpec {
   owner?: string;
   /** Navigateur de test demandé par l'étape; le hub le démarre sur la VM Docker et donne son conteneur (browser_container). */
   browser?: boolean; browser_container?: string;
+  /** Application d'une relecture (script preview): son nom (étiquette syshub.app du conteneur) et la VM Docker du projet qui
+   *  l'héberge (docker_host, lu par le hub seulement). Absent: aperçu sur la machine, comme un bloc « preview » du workflow. */
+  app?: string; docker_host?: string;
   /** Modèle Claude de la session (alias « sonnet », « opus », « haiku »… ou nom complet). Absent: celui du compte. */
   model?: string;
   /** Reprise du même passage (autorisation, réponse, discussion, relance d'une étape bloquée): le verdict déjà écrit est gardé. */
   continue?: boolean;
+  /** Reprise des sessions du projet (dans les deux sens: continuer une session précédente, être continuée ensuite). Un agent
+   *  d'un workflow y prend part sauf false; hors workflow, seulement avec true (session lancée à la main depuis le hub): une
+   *  session à part (analyse de l'observateur…) n'en continue aucune et aucune ne la continue. false: toujours à part. */
+  reuse?: boolean;
+  /** Décision du hub au démarrage: continuer en copie (--fork-session) la session de ce run terminé (même projet, machine
+   *  et rôle) et le contexte qu'il emporte. Un nœud qui ne connaît pas ces champs les ignore (session neuve). */
+  reuse_session?: string; reuse_from?: string; reuse_ctx?: number;
+  /** Images jointes par l'humain au message qui lance ce run (10 au plus): déposées dans .hub/attachments/<name> du worktree
+   *  juste avant le start (commande attach), la consigne envoyée les cite. id: l'upload; name: nom sûr choisi par le hub
+   *  (« 1-<id>.png »); title: nom d'origine, pour l'affichage. */
+  attachments?: { id: string; name: string; title?: string }[];
 }
 
 export interface RunRow {
@@ -41,6 +55,8 @@ export interface RunRow {
   task: string; stream_offset: number; cost_usd: number | null; result_text: string | null; denials: string | null;
   cancelling: number; interrupting: number; on_denied: string; note: string | null; handled: number; purpose: string | null; err_offset: number;
   created_at: number; finished_at: number | null;
+  /** Contexte du fil principal au dernier message de l'agent (jetons); reused_from/reuse_ctx: session continuée, confirmée par le nœud. */
+  ctx_tokens: number | null; reused_from: string | null; reuse_ctx: number | null;
 }
 
 export interface FeedItem {

@@ -4,13 +4,16 @@ import { spawn } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
 import type { Db } from './db.ts';
 import type { RunManager } from './runs.ts';
-import type { RunRow } from './types.ts';
+import type { NodeConf, RunRow } from './types.ts';
+import type { ProjectConf } from './projectconf.ts';
 
-// Relecture humaine « en conditions réelles »: quand une porte a un `preview`, le moteur démarre l'application de la branche sur
-// une machine (run « preview », script de la liste blanche). Ce service:
-//   1. attend qu'elle réponde (.hub/preview.json écrit par le script),
-//   2. l'expose sur CETTE machine seulement (http://127.0.0.1:<port>), chaque requête passant par la commande restreinte
-//      `preview-http <run>`: aucun port ouvert sur le réseau, aucun forwarding SSH,
+// Relecture humaine « en conditions réelles »: à chaque porte humaine, le moteur démarre l'application de la branche (run
+// « preview », script de la liste blanche): par défaut dans un conteneur du serveur « Test et hébergement » du projet (VM
+// Docker), lancé par la machine du projet qui a le code et l'accès à cette VM; avec un bloc `preview`, sur une machine. Ce service:
+//   1. attend qu'elle réponde (.hub/preview.json écrit par le script; conteneur: elle doit répondre par docker-http),
+//   2. l'expose sur CETTE machine seulement (http://127.0.0.1:<port>), chaque requête passant par une commande restreinte,
+//      `docker-http <conteneur> <port>` sur la VM ou `preview-http <run>` sur la machine: aucun port ouvert sur le réseau,
+//      aucun forwarding SSH,
 //   3. ouvre le navigateur (si hub.yml: review.open_browser: true),
 //   4. lit le guide de test laissé par l'agent (.hub/review.json): affiché comme du texte, jamais exécuté.
 
@@ -18,7 +21,51 @@ export interface ReviewGuide {
   summary?: string; open?: string; checklist: string[]; accounts: { login: string; password?: string; role?: string }[];
   data?: string; notes?: string; from?: string;
 }
-export interface PreviewInfo { gateId: string; runId: string; state: 'starting' | 'ready' | 'failed' | 'stopped'; url?: string; open?: string; how?: string; note?: string }
+/** L'agent observateur de la relecture (src/observer.ts), branché sur le relais de l'aperçu. */
+export interface RelayObserver {
+  /** Requêtes propres à l'observateur (chemins /__syshub/…): traitées ici, jamais envoyées à l'application. true = traitée. */
+  handle(gateId: string, req: IncomingMessage, res: ServerResponse): Promise<boolean>;
+  /** Chaque réponse de l'application, avant de la rendre au navigateur: renvoie le corps à envoyer (HTML: script de
+   *  l'observateur ajouté) et note la requête (échecs, temps). headers: en-têtes de la réponse, modifiables.
+   *  dest: ce que le navigateur charge (Sec-Fetch-Dest: document pour une page ouverte, empty pour fetch/XHR). */
+  response(gateId: string, req: { method: string; path: string; ms: number; dest?: string }, status: number, headers: Record<string, string | string[]>, body: Buffer): Buffer;
+}
+export interface PreviewInfo {
+  gateId: string; runId: string; state: 'starting' | 'ready' | 'failed' | 'stopped' | 'none'; url?: string; open?: string; how?: string; note?: string;
+  /** Où tourne l'application: conteneur (container) de la VM Docker host, ou processus sur la machine node (sans Docker). */
+  where?: 'docker' | 'node'; host?: string; node?: string; container?: string;
+  /** Démarrage: l'étape en cours (construction de l'image, copie du code…). why: pourquoi pas de conteneur (repli sur la machine). */
+  step?: string; why?: string;
+  /** state « none » (aucune application lancée): pourquoi, et le projet (lien vers ses réglages). */
+  reason?: 'disabled' | 'no-repo' | 'no-host' | 'no-node' | 'no-script' | 'not-started'; project?: string;
+}
+/** Où lancer l'application d'une relecture, d'après les réglages du projet: la VM Docker « Test et hébergement » (de préférence
+ *  celle de la 1re application hébergée), la machine qui a le code et qui lance le conteneur (1er serveur de TEST, sinon de DEV),
+ *  le nom de l'application (1re application de cette VM, sinon « app »). Sinon ce qui manque. */
+export function reviewTarget(conf: ProjectConf, nodes: NodeConf[]): { host: string; node: string; app: string } | 'no-host' | 'no-node' {
+  const byId = (id: string) => nodes.find(n => n.id === id);
+  const vms = conf.hosts.filter(h => h.mode === 'test-host' && byId(h.node)?.caps.includes('docker')).map(h => h.node);
+  const host = conf.apps.map(a => a.server).find(s => vms.includes(s)) ?? vms[0];
+  if (!host) return 'no-host';
+  const code = (id: string) => { const n = byId(id); return !!n && !n.caps.every(c => c === 'docker'); };
+  const node = conf.test.servers.find(code) ?? conf.dev.servers.find(code);
+  if (!node) return 'no-node';
+  const app = conf.apps.find(a => a.server === host && /^[a-z0-9][a-z0-9_-]{0,39}$/.test(a.name))?.name ?? 'app';
+  return { host, node, app };
+}
+/** Ce que la relecture prévoit pour son application (moteur: PipelineEngine.previewPlan). */
+export type PlanOf = (gateId: string) => ({ mode: 'explicit' | 'auto' | 'none'; project: string; reason?: PreviewInfo['reason']; target?: { host: string; node: string } }) | null;
+type DockerHttp = (host: string, container: string, port: number, request: string) => Promise<{ code: number; stdout: string; stderr: string }>;
+interface DockTarget { host: string; container: string; port: number }
+const CTR_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const sleep = (ms: number) => new Promise(res => setTimeout(res, ms));
+/** Run de l'aperçu pas encore parti: la machine qui doit le lancer est hors ligne ou en pause. */
+/** Fin du run de l'aperçu: « Échec » seulement s'il a échoué; arrêté à la demande (relance, décision): « Arrêtée ». */
+const endState = (open: boolean, r?: RunRow | null): 'failed' | 'stopped' => open && (!r || r.state === 'failed' || r.state === 'lost') ? 'failed' : 'stopped';
+const WAIT = 'En attente de la machine';
+const waiting = (r: RunRow) => `${WAIT} ${r.node_id ?? 'de test'}…`;
+/** Raisons d'échec connues, dites simplement. */
+const plainNote = (n: string | null | undefined) => !n ? n : /branche absente/.test(n) ? 'la branche n\'est pas encore sur le dépôt : aucune étape du workflow ne l\'a poussée' : n;
 
 const ACTIVE = ['pending', 'starting', 'running'];
 const FWD_REQ = ['accept', 'accept-language', 'content-type', 'cookie', 'authorization', 'x-requested-with', 'if-none-match', 'if-modified-since', 'cache-control', 'origin', 'referer'];
@@ -57,11 +104,15 @@ function openInBrowser(url: string) {
   try { const c = spawn(cmd, [url], { stdio: 'ignore', detached: true }); c.on('error', () => {}); c.unref(); } catch { /* pas de navigateur */ }
 }
 
+type Live = { info: PreviewInfo; server?: Server; polling?: boolean; opened?: boolean };
+
 export class PreviewService extends EventEmitter {
-  private live = new Map<string, { info: PreviewInfo; server?: Server; polling?: boolean; opened?: boolean }>();
+  private live = new Map<string, Live>();
   private guides = new Map<string, ReviewGuide | null>();
-  private o: { db: Db; runs: RunManager; openBrowser: boolean; log: (m: string) => void };
-  constructor(o: { db: Db; runs: RunManager; openBrowser: boolean; log: (m: string) => void }) {
+  /** Application d'un run « preview » qui tourne dans un conteneur de la VM Docker: les requêtes y vont par docker-http. */
+  private dock = new Map<string, DockTarget>();
+  private o: { db: Db; runs: RunManager; openBrowser: boolean; log: (m: string) => void; observer?: RelayObserver; dockerHttp?: DockerHttp; plan?: PlanOf };
+  constructor(o: { db: Db; runs: RunManager; openBrowser: boolean; log: (m: string) => void; observer?: RelayObserver; dockerHttp?: DockerHttp; plan?: PlanOf }) {
     super(); this.o = o;
     o.runs.on('run:state', (r: RunRow) => { if (r?.purpose === 'preview') void this.onRun(r); });
   }
@@ -75,67 +126,152 @@ export class PreviewService extends EventEmitter {
     return this.guides.get(gateId)?.open ?? (open && PATH_RE.test(open) ? open : '/');
   }
 
+  /** Où l'application d'un run « preview » doit tourner: conteneur de la VM du projet (tâche avec app), sinon la machine. */
+  private placeOf(r: RunRow): Pick<PreviewInfo, 'where' | 'host' | 'node'> {
+    let t: { app?: string; docker_host?: string } = {}; try { t = JSON.parse(r.task); } catch { /* tâche illisible */ }
+    return { where: t.app && t.docker_host ? 'docker' : 'node', ...(t.docker_host ? { host: t.docker_host } : {}), ...(r.node_id ? { node: r.node_id } : {}) };
+  }
+
   private async onRun(r: RunRow) {
-    const g = this.gateOf(r.id); if (!g) return;
+    const g = this.gateOf(r.id);
+    // plus personne ne la relit: relancée depuis (la relecture suit une autre application), relecture décidée ou workflow
+    // annulé pendant son démarrage (l'arrêt ne l'a pas atteinte). En marche, elle est arrêtée: son état « running » arrive
+    // toujours après son lien à la relecture (lancement et lien sans attente entre les deux)
+    if ((!g || g.state !== 'pending') && ACTIVE.includes(r.state)) { if (r.state === 'running') void this.o.runs.cancel(r.id).catch(() => {}); return; }
+    if (!g) {                                                    // relancée depuis, et finie: son relais et son espace de travail sont rangés
+      for (const c of this.live.values()) if (c.info.runId === r.id) { c.server?.close(); c.server = undefined; }
+      this.dock.delete(r.id); void this.o.runs.cleanup(r.id).catch(() => {});
+      return;
+    }
     let cur = this.live.get(g.id);
     if (!cur || cur.info.runId !== r.id) {                       // nouvelle application pour cette relecture (relance): on repart de zéro
-      cur?.server?.close();
-      cur = { info: { gateId: g.id, runId: r.id, state: 'starting' }, opened: cur?.opened }; this.live.set(g.id, cur); this.emit('change', g.id);
-    }
+      cur?.server?.close(); if (cur) this.dock.delete(cur.info.runId);
+      cur = { info: { gateId: g.id, runId: r.id, state: 'starting', ...this.placeOf(r) }, opened: cur?.opened }; this.live.set(g.id, cur); this.emit('change', g.id);
+    } else if (r.node_id && cur.info.node !== r.node_id) { cur.info = { ...cur.info, node: r.node_id }; this.emit('change', g.id); }
     if (ACTIVE.includes(r.state)) {
-      if (r.state === 'running' && !cur.polling && cur.info.state === 'starting') void this.waitReady(g.id, r.id);
+      const w = r.state === 'pending' ? waiting(r) : undefined;     // partie sur la machine: le message d'attente s'efface
+      if (w ? cur.info.step !== w : cur.info.step?.startsWith(WAIT)) { cur.info = { ...cur.info, step: w }; this.emit('change', g.id); }
+      if (r.state === 'running' && !cur.polling && cur.info.state === 'starting') void this.waitReady(g.id, r.id).catch(() => {});
     } else {
-      cur.server?.close(); cur.server = undefined;
-      cur.info = { ...cur.info, state: g.state === 'pending' && r.state !== 'cancelled' ? 'failed' : 'stopped', url: undefined, note: r.note ?? r.result_text ?? (r.state === 'done' ? undefined : 'voir le journal de la machine (Activité)') };
+      cur.server?.close(); cur.server = undefined; this.dock.delete(r.id);
+      cur.info = { ...cur.info, state: endState(g.state === 'pending', r), url: undefined, step: undefined, note: plainNote(r.note ?? r.result_text) ?? (r.state === 'done' ? undefined : 'voir le journal de la machine (Activité)') };
       this.emit('change', g.id);
       void this.o.runs.cleanup(r.id).catch(() => {});
     }
   }
 
+  /** Ce que preview.json dit du démarrage (étape en cours, conteneur ou machine): affiché tel quel, borné. wait: l'étape à
+   *  montrer quand le script n'en donne plus (conteneur lancé, le hub attend que l'application réponde). */
+  private progress(gateId: string, cur: { info: PreviewInfo }, j: any, wait?: string) {
+    const step = typeof j.step === 'string' ? j.step.slice(0, 200) : wait;
+    const where = j.where === 'docker' || j.where === 'node' ? j.where : cur.info.where;
+    const why = typeof j.why === 'string' ? j.why.slice(0, 300) : cur.info.why;
+    if (step === cur.info.step && where === cur.info.where && why === cur.info.why) return;
+    cur.info = { ...cur.info, step, where, why }; this.emit('change', gateId);
+  }
+  /** Les cibles annoncées par le script (conteneurs de CE run seulement: hub-<propriétaire>-…), dans l'ordre. */
+  private targets(runId: string, j: any): { container: string; port: number }[] {
+    let owner = runId; try { owner = JSON.parse(this.o.runs.get(runId)?.task ?? '{}').owner ?? runId; } catch { /* tâche illisible */ }
+    const list: unknown[] = Array.isArray(j?.docker?.targets) ? j.docker.targets.slice(0, 8) : [];
+    return list.map((x: any) => ({ container: String(x?.container ?? ''), port: Number(x?.port) }))
+      .filter(x => CTR_RE.test(x.container) && x.container.startsWith(`hub-${owner}-`) && Number.isInteger(x.port) && x.port >= 1 && x.port <= 65535);
+  }
+  /** L'application du conteneur répond-elle en HTTP (n'importe quel statut)? Sinon: le code de la commande et sa raison. */
+  private async answers(t: DockTarget): Promise<true | { code: number; why: string }> {
+    try {
+      const r = await this.o.dockerHttp!(t.host, t.container, t.port, JSON.stringify({ method: 'GET', path: '/', headers: [], body: '' }));
+      return r.code === 0 && parseRelay(r.stdout) ? true : { code: r.code, why: (r.stderr.trim().split('\n').pop() || 'réponse illisible').slice(0, 200) };
+    } catch (e) { return { code: -1, why: (e as Error).message.slice(0, 200) }; }
+  }
+
   private async waitReady(gateId: string, runId: string) {
     const cur = this.live.get(gateId)!; if (cur.info.runId !== runId) return; cur.polling = true;
     void this.guide(gateId).catch(() => null);                     // le guide est lu pendant que l'application démarre
+    const t0 = Date.now(); let up = 0; let wait: string | undefined;
+    const failed = (note: string) => { cur.info = { ...cur.info, state: 'failed', step: undefined, note }; this.emit('change', gateId); };
     try {
-      for (let i = 0; i < 240; i++) {
+      for (;;) {
+        // relancée (ou service arrêté) d'abord: après l'arrêt du hub, la base n'est plus lue
+        if (this.live.get(gateId) !== cur || cur.info.runId !== runId) return;
         const run = this.o.runs.get(runId); if (!run || !ACTIVE.includes(run.state)) return;
         const t = await this.o.runs.artifact(runId, 'preview.json').catch(() => null);
         let j: any = null; try { j = t ? JSON.parse(t) : null; } catch { /* écriture en cours */ }
-        if (j?.ready) { await this.serve(gateId, runId, String(j.how ?? '')); return; }
-        await new Promise(res => setTimeout(res, 1000));
+        if (j) this.progress(gateId, cur, j, j.ready ? wait : undefined);
+        if (j?.ready && j.where === 'docker') {
+          // conteneur lancé: le lien n'est annoncé que quand l'application répond (par docker-http, depuis la VM)
+          const host = cur.info.host; const list = this.targets(runId, j);
+          if (!host || !this.o.dockerHttp) { failed('application lancée dans un conteneur, mais le hub ne sait pas sur quelle VM Docker'); return; }
+          if (!list.length) { failed('aucune adresse valable pour joindre l\'application dans son conteneur'); return; }
+          up ||= Date.now();
+          let last: { code: number; why: string } | undefined;
+          for (const x of list) { const a = await this.answers({ host, ...x }); if (a === true) { await this.serve(gateId, runId, String(j.how ?? ''), { host, ...x }, cur); return; } last = a; }
+          // la VM refuse la commande (scripts d'avant la relecture sur Docker) ou n'a pas curl: attendre n'y changerait rien
+          if (last?.code === 64) { failed(`la VM Docker ${host} refuse de relayer l'application (${last.why}) : ses scripts sont trop anciens. Relance l'étape « Scripts du moteur sur la machine » de son installation, puis « Relancer l'application »`); return; }
+          if (last && /curl absent/.test(last.why)) { failed(`curl manque sur la VM Docker ${host} (le hub en a besoin pour joindre l'application) : installe-le (sudo apt-get install -y curl), puis « Relancer l'application »`); return; }
+          // pas encore prête (« injoignable »): le message par défaut; une autre raison (VM injoignable…) est montrée
+          wait = last && !/injoignable/.test(last.why) ? `La VM Docker ne joint pas encore l'application : ${last.why}` : undefined;
+          this.progress(gateId, cur, j, wait);
+          if (Date.now() - up > 10 * 60_000) { failed(`le conteneur tourne mais l'application ne répond pas (${list.map(x => `${x.container} port ${x.port}`).join(', ')}) après 10 minutes${last ? ` : ${last.why}` : ''}`); return; }
+          await sleep(3000); continue;
+        }
+        if (j?.ready) { await this.serve(gateId, runId, String(j.how ?? ''), null, cur); return; }
+        // construction d'une image ou d'une pile compose: bien plus long qu'un site sur la machine
+        if (Date.now() - t0 > (cur.info.where === 'docker' ? 30 : 4) * 60_000) { failed(`l'application ne répond pas après ${cur.info.where === 'docker' ? 30 : 4} minutes`); return; }
+        await sleep(1000);
       }
-      cur.info = { ...cur.info, state: 'failed', note: 'l\'application ne répond pas après 4 minutes' }; this.emit('change', gateId);
     } finally { cur.polling = false; }
   }
 
-  private async serve(gateId: string, runId: string, how: string) {
-    const cur = this.live.get(gateId)!;
-    const server = createServer((req, res) => { void this.relay(runId, req, res); });
+  /** cur: l'application que waitReady attendait. Relancée entre-temps (réponse tardive de l'ancienne): rien n'est servi, le
+   *  lien de la relecture reste celui de la nouvelle quand elle répondra. */
+  private async serve(gateId: string, runId: string, how: string, dock: DockTarget | null, cur: Live) {
+    const mine = () => this.live.get(gateId) === cur && cur.info.runId === runId;
+    if (!mine()) return;
+    const server = createServer((req, res) => { void this.relay(gateId, runId, req, res); });
     await new Promise<void>((res, rej) => { server.once('error', rej); server.listen(0, '127.0.0.1', () => res()); });
+    if (!mine()) { server.close(); return; }
+    if (dock) this.dock.set(runId, dock); else this.dock.delete(runId);
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     cur.server = server; await this.guide(gateId).catch(() => null);
-    cur.info = { ...cur.info, state: 'ready', url, how, open: this.openPath(gateId) };
-    this.o.log(`aperçu prêt pour la relecture (${how}): ${url}`);
+    if (!mine()) return;                                             // relancée pendant la lecture du guide: son relais est déjà fermé
+    cur.info = { ...cur.info, state: 'ready', url, how, open: this.openPath(gateId), step: undefined,
+      ...(dock ? { where: 'docker' as const, host: dock.host, container: dock.container } : { where: 'node' as const, container: undefined }) };
+    this.o.log(`aperçu prêt pour la relecture (${how}${dock ? `, conteneur ${dock.container} sur ${dock.host}` : cur.info.node ? `, sur ${cur.info.node}` : ''}): ${url}`);
     this.emit('change', gateId);
     if (this.o.openBrowser && !cur.opened) { cur.opened = true; openInBrowser(url + cur.info.open); }
   }
 
-  private async relay(runId: string, req: IncomingMessage, res: ServerResponse) {
+  /** Une requête du navigateur, envoyée à l'application de la branche: réponse lue, ou la raison de l'échec. Conteneur de la
+   *  VM Docker: par docker-http (adresse du conteneur sur son réseau); sinon par preview-http (127.0.0.1 de la machine). */
+  private async fetchApp(runId: string, request: string): Promise<{ p: ReturnType<typeof parseRelay>; err: string }> {
+    const d = this.dock.get(runId);
+    const r = d && this.o.dockerHttp ? await this.o.dockerHttp(d.host, d.container, d.port, request) : await this.o.runs.previewHttp(runId, request);
+    const p = r.code === 0 ? parseRelay(r.stdout) : null;
+    return { p, err: p ? '' : (r.stderr || 'réponse illisible').trim().slice(0, 300) };
+  }
+
+  private async relay(gateId: string, runId: string, req: IncomingMessage, res: ServerResponse) {
     try {
+      if (this.o.observer && await this.o.observer.handle(gateId, req, res)) return;
+      const t0 = Date.now();
       const chunks: Buffer[] = []; let size = 0;
       for await (const c of req) { size += (c as Buffer).length; if (size > 8_000_000) { res.writeHead(413); res.end('requête trop grosse'); return; } chunks.push(c as Buffer); }
       const headers = FWD_REQ.filter(k => typeof req.headers[k] === 'string').map(k => [k, req.headers[k] as string]);
       const body = Buffer.concat(chunks);
-      const r = await this.o.runs.previewHttp(runId, JSON.stringify({ method: req.method ?? 'GET', path: req.url ?? '/', headers, body: body.length ? body.toString('base64') : '' }));
-      const p = r.code === 0 ? parseRelay(r.stdout) : null;
-      if (!p) { res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' }); res.end(`Aperçu indisponible: ${(r.stderr || 'réponse illisible').trim().slice(0, 300)}`); return; }
+      const { p, err } = await this.fetchApp(runId, JSON.stringify({ method: req.method ?? 'GET', path: req.url ?? '/', headers, body: body.length ? body.toString('base64') : '' }));
+      if (!p) {
+        this.o.observer?.response(gateId, { method: req.method ?? 'GET', path: req.url ?? '/', ms: Date.now() - t0 }, 502, {}, Buffer.alloc(0));
+        res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' }); res.end(`Aperçu indisponible: ${err}`); return;
+      }
       const out: Record<string, string | string[]> = {};
       for (const [k, v] of p.headers) {
         if (DROP_RES.has(k)) continue;
         const val = k === 'location' ? v.replace(/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?/i, '') || '/' : v;
         if (k === 'set-cookie') ((out[k] ||= []) as string[]).push(val); else out[k] = val;
       }
-      out['content-length'] = String(req.method === 'HEAD' ? 0 : p.body.length);
-      res.writeHead(p.status, out); res.end(req.method === 'HEAD' ? undefined : p.body);
+      const sent = this.o.observer ? this.o.observer.response(gateId, { method: req.method ?? 'GET', path: req.url ?? '/', ms: Date.now() - t0, dest: String(req.headers['sec-fetch-dest'] ?? '') }, p.status, out, p.body) : p.body;
+      out['content-length'] = String(req.method === 'HEAD' ? 0 : sent.length);
+      res.writeHead(p.status, out); res.end(req.method === 'HEAD' ? undefined : sent);
     } catch (e) {
       if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
       res.end(`Aperçu indisponible: ${(e as Error).message}`);
@@ -161,18 +297,24 @@ export class PreviewService extends EventEmitter {
   }
 
   info(gateId: string): PreviewInfo | null {
-    const cur = this.live.get(gateId); if (cur) return cur.info;
     const g = this.o.db.get<{ preview_run: string | null; state: string }>('SELECT preview_run, state FROM gates WHERE id=?', gateId);
-    if (!g?.preview_run) return null;
+    const cur = this.live.get(gateId); if (cur && (!g || cur.info.runId === g.preview_run)) return cur.info;   // relancée: l'ancienne ne compte plus
+    if (!g) return null;
+    if (!g.preview_run) {
+      // aucune application lancée: dire pourquoi (pas de serveur de test, preview: false…), pour que la relecture l'affiche
+      const plan = this.o.plan?.(gateId); if (!plan) return null;
+      const reason = plan.mode === 'none' ? plan.reason : 'not-started';
+      return { gateId, runId: '', state: 'none', reason, project: plan.project || undefined, ...(plan.target ? { where: 'docker' as const, host: plan.target.host, node: plan.target.node } : {}) };
+    }
     const r = this.o.runs.get(g.preview_run);
-    return { gateId, runId: g.preview_run, state: r && ACTIVE.includes(r.state) ? 'starting' : g.state === 'pending' ? 'failed' : 'stopped', note: r?.note ?? undefined };
+    return { gateId, runId: g.preview_run, state: r && ACTIVE.includes(r.state) ? 'starting' : endState(g.state === 'pending', r), note: plainNote(r?.note) ?? undefined,
+      ...(r ? this.placeOf(r) : {}), ...(r?.state === 'pending' ? { step: waiting(r) } : {}) };
   }
 
   /** Après un redémarrage du hub: les aperçus encore en marche retrouvent leur relais. */
   recover() {
-    for (const g of this.o.db.all<{ id: string; preview_run: string }>(`SELECT id, preview_run FROM gates WHERE state='pending' AND preview_run IS NOT NULL`)) {
-      const r = this.o.runs.get(g.preview_run); if (r) void this.onRun(r);
-    }
+    // toutes celles qui tournent encore: celles d'une relecture décidée ou relancée (arrêt qui n'a pas abouti) sont arrêtées
+    for (const r of this.o.db.all<RunRow>(`SELECT * FROM runs WHERE purpose='preview' AND state IN ('pending','starting','running')`)) void this.onRun(r);
   }
   stop() { for (const c of this.live.values()) c.server?.close(); this.live.clear(); }
 }

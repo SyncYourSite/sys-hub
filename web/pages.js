@@ -23,6 +23,7 @@ export function renderActivityPage() {
     h('div', { class: 'page-head' }, h('h2', { text: 'Activité' }), h('span', { class: 'sub', text: 'Ce que font tes machines et tes agents : quelle machine, quel projet, quelle session.' }), h('span', { class: 'grow' }), mode, pause),
     h('div', { class: 'row' }, seg('source', [['', 'Tout'], ['machine', 'Machines'], ['session', 'Sessions Claude'], ['hub', 'Hub']]), seg('level', [['', 'Tous niveaux'], ['warn', 'Alertes'], ['error', 'Erreurs']]), node, q),
     h('div', { class: 'logpage' }, h('div', { class: 'logfeed', id: 'act-feed' }))));
+  follow($('#act-feed'));   // ton défilement compte dès l'affichage (pas seulement à partir du premier événement en direct)
   renderActivityFeed();
 }
 export function renderActivityFeed() {
@@ -34,28 +35,39 @@ export function renderActivityFeed() {
   if (S.act.mode !== 'tech') fillStory(el, rows, MAX_LINES); else fill(el, rows.map((r) => logLine(r)));
   if (stick) el.scrollTop = el.scrollHeight;
 }
+/** Suivre la fin comme un terminal: « collé en bas » ne change que quand on fait défiler soi-même; affiché ou
+ *  redimensionné, le flux revient en bas s'il y était. Mesurer juste avant d'ajouter ne marche pas quand le panneau
+ *  était caché (hauteur 0): il restait en haut, sur les plus vieux événements. */
+function follow(el) {
+  if (el.__follow) return el.__follow;
+  const f = el.__follow = { pinned: el.scrollTop + el.clientHeight >= el.scrollHeight - 40 };
+  el.addEventListener('scroll', () => { f.pinned = el.scrollTop + el.clientHeight >= el.scrollHeight - 40; }, { passive: true });
+  if (typeof ResizeObserver === 'function') new ResizeObserver(() => { if (f.pinned) el.scrollTop = el.scrollHeight; }).observe(el);
+  return f;
+}
 /** Un nouvel élément arrive en direct: colonne de droite et, si on y est, page Activité (sauf si le flux est figé). */
 export function appendLive(it) {
   const live = $('#live-feed');
   if (live) {
-    const stick = live.scrollTop + live.clientHeight >= live.scrollHeight - 40;
+    const f = follow(live);
     appendStory(live, it, 150);
-    if (stick) live.scrollTop = live.scrollHeight;
+    if (f.pinned) live.scrollTop = live.scrollHeight;
   }
   if (S.tab === 'activity' && !S.act.paused) {
     const el = $('#act-feed');
     if (el && matches(it, S.act.filter)) {
-      const stick = el.scrollTop + el.clientHeight >= el.scrollHeight - 40;
+      const f = follow(el);
       if (S.act.mode !== 'tech') appendStory(el, it, MAX_LINES);
       else { if (el.querySelector('.empty')) fill(el); el.append(logLine(it)); while (el.children.length > MAX_LINES) el.firstChild.remove(); }
-      if (stick) el.scrollTop = el.scrollHeight;
+      if (f.pinned) el.scrollTop = el.scrollHeight;
     }
   }
 }
 export function renderLivePanel() {
   const el = $('#live-feed'); if (!el) return;
+  const f = follow(el);
   fillStory(el, S.act.items.slice(-400), 150);
-  el.scrollTop = el.scrollHeight;
+  el.scrollTop = el.scrollHeight; f.pinned = true;
   $('#live-count').textContent = S.connected ? 'en direct' : 'reconnexion…';
 }
 

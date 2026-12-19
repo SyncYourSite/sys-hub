@@ -12,6 +12,7 @@ const WHENS_FOR = (t) => (t === 'input' ? ['always'] : t === 'gate' ? ['ok', 'fi
 const MODELS = [['', 'celui du compte'], ['auto', 'Auto · choisi par l\'analyse selon la taille de la tâche'], ['sonnet', 'Sonnet · équilibré'], ['opus', 'Opus · le plus capable'], ['haiku', 'Haiku · rapide et économique']];
 const TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash(node --test*)', 'Bash(npm test*)', 'Bash(git status*)', 'Bash(git diff*)', 'Bash(git log*)', 'Bash(git add*)', 'Bash(git commit*)', 'Bash(docker *)', 'Bash(docker compose *)', 'WebFetch', 'WebSearch', 'Agent'];
 const ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
+const PROJECT_RE = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;   // comme le hub: acme.github.io, MyApp
 const clone = (o) => JSON.parse(JSON.stringify(o));
 const tOf = (s) => s.type || 'agent';
 const slug = (t) => String(t || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
@@ -61,7 +62,7 @@ function defaults(type) {
   const m = W().meta; const has = (l, x) => l.includes(x) ? x : l[0];
   if (type === 'agent') return { type, role: has(m.roles, 'build') || 'build', node_cap: has(m.caps, 'build') || 'build', model: 'sonnet', tools: ['Read', 'Glob', 'Grep', 'Edit', 'Write'] };
   if (type === 'script') return { type, script: has(m.scripts, 'scan') || 'scan', node_cap: has(m.caps, 'qa') || m.caps[0] || 'qa' };
-  if (type === 'gate') return { type, ...(m.caps.length ? { preview: { node_cap: has(m.caps, 'qa') } } : {}) };
+  if (type === 'gate') return { type };                     // l'application de la branche: sur le serveur de test du projet
   if (type === 'command') return { type, command: 'ship' };
   if (type === 'team') return { type, role: has(m.roles, 'build') || 'build', node_cap: has(m.caps, 'build') || 'build', agents: 3, model: 'sonnet', tools: ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash(git add*)', 'Bash(git commit*)'] };
   return { type };
@@ -155,11 +156,15 @@ function stepInspector(s) {
       field('Machine', sel('wfi-cap', s.node_cap, withCur(m.caps, s.node_cap).map((c) => [c, `une machine « ${c} »`]), (v) => { s.node_cap = v; changed(); })),
       check('wfi-detach', 'Travaille dans sa propre copie', s.detach, (v) => { setOrDel(s, 'detach', v); changed(); }));
   } else if (t === 'gate') {
+    // par défaut (sans « preview »): l'application tourne sur le serveur « Test et hébergement » du projet; false: aucune;
+    // un ancien bloc { node_cap } la lance sur une machine du hub, sans Docker
     const pv = s.preview;
-    rows.push(check('wfi-preview', 'Démarre l\'application de test pour toi', !!pv, (v) => { if (v) s.preview = { node_cap: m.caps.includes('qa') ? 'qa' : m.caps[0] }; else delete s.preview; changed(true); }, 'Le hub lance le site de la branche et ouvre ton navigateur dessus.'));
-    if (pv) rows.push(
-      field('Machine de l\'aperçu', sel('wfi-pcap', pv.node_cap, withCur(m.caps, pv.node_cap).map((c) => [c, `une machine « ${c} »`]), (v) => { pv.node_cap = v; changed(); })),
-      field('Page à ouvrir', h('input', { id: 'wfi-open', value: pv.open || '', placeholder: '/ (sinon celle proposée par l\'agent)', oninput: (e) => { setOrDel(pv, 'open', e.target.value.trim()); changed(); } })));
+    rows.push(check('wfi-preview', 'Lance l\'application de la branche pour toi', pv !== false, (v) => { if (!v) s.preview = false; else if (s.preview === false) delete s.preview; changed(true); },
+      'Sur le serveur « Test et hébergement » du projet : le lien s\'affiche dans la relecture.'));
+    if (pv && typeof pv === 'object') rows.push(
+      field('Machine de l\'aperçu', sel('wfi-pcap', pv.node_cap, withCur(m.caps, pv.node_cap).map((c) => [c, `une machine « ${c} »`]), (v) => { pv.node_cap = v; changed(); }), 'Sans Docker. Pour le serveur du projet, retire cette machine.'),
+      field('Page à ouvrir', h('input', { id: 'wfi-open', value: pv.open || '', placeholder: '/ (sinon celle proposée par l\'agent)', oninput: (e) => { setOrDel(pv, 'open', e.target.value.trim()); changed(); } })),
+      h('button', { class: 'ghost sm', id: 'wfi-pv-auto', onclick: () => { delete s.preview; changed(true); } }, 'Utiliser le serveur du projet'));
   } else if (t === 'command') {
     rows.push(field('Commande', sel('wfi-cmd', s.command, m.commands.map((c) => [c, c === 'ship' ? 'ship : livrer la branche sur GitHub' : c]), (v) => { s.command = v; changed(); })));
   }
@@ -308,11 +313,11 @@ export async function renderWorkflowsEditor() {
 // ---------- dialogues ----------
 function template(name, repo) {
   const m = W().meta; const has = (l, x) => (l.includes(x) ? x : l[0]);
-  const cap = has(m.caps, 'build') || 'build'; const pcap = has(m.caps, 'qa');
+  const cap = has(m.caps, 'build') || 'build';
   return { name, repo, steps: [
     { id: 'task', type: 'input' },
     { id: 'build', type: 'agent', role: has(m.roles, 'build') || 'build', node_cap: cap, model: 'sonnet', push: true, tools: ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash(git status*)', 'Bash(git diff*)', 'Bash(git add*)', 'Bash(git commit*)'] },
-    { id: 'review', type: 'gate', ...(pcap ? { preview: { node_cap: pcap } } : {}) },
+    { id: 'review', type: 'gate' },                         // l'application de la branche: serveur de test du projet
     { id: 'ship', type: 'command', command: 'ship' }],
   edges: [
     { id: 'e_start', from: 'task', to: 'build', label: 'Réalise la tâche ci-dessous, puis écris .hub/review.json pour la relecture.', handoff: { task: true } },
@@ -322,7 +327,7 @@ function template(name, repo) {
 }
 async function newDialog() {
   await loadMeta();
-  const projs = [...new Set([...allProjects().map((p) => p.name), ...projects().map((p) => p.name)])].filter((p) => ID_RE.test(p));
+  const projs = [...new Set([...allProjects().map((p) => p.name), ...projects().map((p) => p.name)])].filter((p) => PROJECT_RE.test(p));
   const cur = S.state.pipelines.find((p) => p.id === W().id);
   const proj = sel('nw-project', (cur && cur.project) || projs[0] || '', projs.map((p) => [p, p]), () => {});
   const file = h('input', { id: 'nw-file', placeholder: 'ex. nouvelle-page', spellcheck: 'false' });

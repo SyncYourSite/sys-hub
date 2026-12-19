@@ -3,7 +3,9 @@ import { randomBytes } from 'node:crypto';
 import type { Db } from './db.ts';
 import type { Transport } from './transport.ts';
 import { redact } from './redactor.ts';
+import { readFileSync } from 'node:fs';
 import { parseLine, toFeed, metaFrom, type Meta } from './stream.ts';
+import { ATTACH_NAME, IMAGES_ONLY, RUN_IMAGES, UPLOAD_ID, attachmentsSection, type Uploads } from './uploads.ts';
 import type { Denial, FeedItem, NodeConf, Question, RunRow, RunState, TaskSpec } from './types.ts';
 
 export interface LaunchSpec {
@@ -20,7 +22,11 @@ export interface RunManagerOptions {
   pollMs?: number; rateLimitPauseMs?: number; healthMs?: number; maxQuestionsPerStep?: number;
   log?: (msg: string) => void;
   /** Dernière chance d'ajuster la tâche avant l'envoi à la machine (ex. y attacher les serveurs MCP par défaut). */
-  taskHook?: (node: NodeConf, task: TaskSpec) => TaskSpec;
+  taskHook?: (node: NodeConf, task: TaskSpec, run: { purpose: string | null }) => TaskSpec;
+  /** Le projet permet-il de continuer les sessions précédentes (Réglages du projet: sessions.reuse)? Absent: oui. */
+  reuse?: (repo: string) => boolean;
+  /** Images envoyées par l'humain: jointes aux runs (attachments), déposées sur la machine avant le start. */
+  uploads?: Uploads;
 }
 
 /** Préparation pas encore prête (ex. image du navigateur en construction): la session reste en attente et réessaie. */
@@ -28,10 +34,28 @@ export class StartLater extends Error { retryMs: number; constructor(msg: string
 /** Préparation impossible: la session échoue avec ce message (démarrage refusé). */
 export class StartRefused extends Error {}
 const PREPARE_MAX_MS = 20 * 60_000;
+/** Les notes d'un run qui n'a jamais tourné sur sa machine (pas de worktree): démarrage refusé, machine injoignable après
+ *  ses essais, dossier du run disparu, annulé avant le démarrage. Écrites en tête de note par ce fichier, et seulement là. */
+const NEVER_STARTED = /^(démarrage refusé|nœud injoignable:|dossier de run absent|annulé avant le démarrage)/;
 
 const ACTIVE: RunState[] = ['starting', 'running'];
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const uniq = <T>(a: T[]) => [...new Set(a)];
+
+// Reprise des sessions d'un projet: un nouvel agent (même projet, même machine, même rôle) continue en copie la session
+// d'un passage récent au lieu de tout redécouvrir. Au-delà de ce contexte ou de cet âge, une session neuve repart propre.
+export const REUSE_MAX_CTX = 100_000;
+export const REUSE_MAX_AGE = 7 * 24 * 3600_000;
+/** Attente maximale, à l'arrêt du hub, d'un démarrage de run en cours. */
+const STOP_WAIT_MS = 10_000;
+/** Une reprise ou une relance ne reprend jamais la décision de son parent (ni ne l'affiche). */
+const noReuse = ({ reuse_session: _s, reuse_from: _f, reuse_ctx: _c, ...t }: TaskSpec): TaskSpec => t;
+/** Session qui fait partie de celles du projet, dans les deux sens (elle en continue une, une autre la continuera): un agent
+ *  d'un workflow (sauf reuse: false) ou une session lancée à la main (reuse: true). Jamais une session à part, hors workflow
+ *  sans reuse: true: proposition de workflow (elle lit le web), analyse d'un problème par l'observateur (preuves venues de la
+ *  page testée)… Ce qu'elles ont lu n'entre ainsi dans la session d'aucun agent du projet (et ses outils). */
+const shared = (r: RunRow, t: TaskSpec) => (t.kind ?? 'agent') === 'agent' && !!r.role && t.reuse !== false && (!!r.pipeline_run_id || t.reuse === true);
+const lastJson = (out: string): any => { try { return JSON.parse(out.trim().split('\n').pop() || '{}'); } catch { return {}; } };
 
 export class RunManager extends EventEmitter {
   private db: Db; private transport: Transport; private getNodes: () => NodeConf[];
@@ -40,6 +64,9 @@ export class RunManager extends EventEmitter {
   private ticking = false; private scheduling = false; private again = false;
   private inflight = new Set<string>(); private rateLimitedUntil = 0; private startFailures = new Map<string, number>();
   private current: Promise<void> = Promise.resolve(); private taskHook?: RunManagerOptions['taskHook'];
+  private reusePolicy?: RunManagerOptions['reuse']; uploads?: Uploads;
+  /** Ordonnancement en cours (lancé par le cycle ou par launch) et arrêt demandé: stop attend les démarrages en cours. */
+  private sched: Promise<void> = Promise.resolve(); private stopped = false;
   private deferred = new Map<string, { until: number; since: number }>();
   /** Préparation asynchrone juste avant l'envoi à la machine (ex. démarrer le navigateur de test sur la VM Docker). */
   prepare?: (run: RunRow, node: NodeConf, task: TaskSpec) => TaskSpec | Promise<TaskSpec>;
@@ -50,13 +77,14 @@ export class RunManager extends EventEmitter {
     this.db = o.db; this.transport = o.transport; this.getNodes = o.nodes;
     this.pollMs = o.pollMs ?? 1000; this.rateLimitPauseMs = o.rateLimitPauseMs ?? 300_000;
     this.healthMs = o.healthMs ?? 0; this.maxQ = o.maxQuestionsPerStep ?? 5;
-    this.log = o.log ?? (() => {}); this.taskHook = o.taskHook;
+    this.log = o.log ?? (() => {}); this.taskHook = o.taskHook; this.reusePolicy = o.reuse; this.uploads = o.uploads;
     for (const n of this.getNodes()) this.db.run('INSERT OR IGNORE INTO nodes(id) VALUES(?)', n.id);
   }
 
   // ---------- cycle de vie du service ----------
   start() {
     if (this.timer) return;
+    this.stopped = false;
     const loop = () => { this.current = this.tick(); };
     this.timer = setInterval(loop, this.pollMs); loop();
     if (this.healthMs > 0) {
@@ -64,9 +92,15 @@ export class RunManager extends EventEmitter {
     }
   }
   async stop() {
+    this.stopped = true;
     if (this.timer) clearInterval(this.timer); this.timer = null;
     if (this.healthTimer) clearInterval(this.healthTimer); this.healthTimer = null;
     await this.current.catch(() => {});
+    // un démarrage en cours (lancé par launch, hors du cycle) se termine avant que le hub ne ferme sa base; borné: une
+    // machine injoignable ne retient pas l'arrêt jusqu'au délai du transport
+    let bound: NodeJS.Timeout | undefined;
+    await Promise.race([this.sched.catch(() => {}), new Promise<void>(r => { bound = setTimeout(r, STOP_WAIT_MS); })]);
+    clearTimeout(bound);
   }
 
   // ---------- lecture ----------
@@ -83,26 +117,67 @@ export class RunManager extends EventEmitter {
   }
 
   // ---------- lancement ----------
-  launch(spec: LaunchSpec): string {
+  launch(spec: LaunchSpec, created?: (id: string) => void): string {
     if (spec.nodeId && !this.node(spec.nodeId)) throw new Error(`nœud inconnu: ${spec.nodeId}`);
     if (!spec.nodeId) {
       if (!spec.cap) throw new Error('nodeId ou cap requis');
       if (!this.getNodes().some(n => n.caps.includes(spec.cap!))) throw new Error(`aucun nœud avec la capacité "${spec.cap}"`);
     }
+    // images jointes: celles d'un agent seulement, 10 au plus, noms sûrs (ceux que la machine revalide)
+    const att = spec.task.attachments;
+    if (att !== undefined) {
+      if (!Array.isArray(att) || att.length > RUN_IMAGES) throw new Error(`${RUN_IMAGES} images au plus par session`);
+      if (att.some(a => !a || !UPLOAD_ID.test(String(a.id)) || !ATTACH_NAME.test(String(a.name)))) throw new Error('image jointe invalide');
+      if (!att.length || (spec.task.kind ?? 'agent') !== 'agent') { const { attachments: _a, ...rest } = spec.task; spec = { ...spec, task: rest }; }
+    }
     const id = `r_${randomBytes(6).toString('hex')}`;
     let owner = id;
     if (spec.task.wt_of) owner = this.get(spec.task.wt_of)?.wt_owner ?? spec.task.wt_of;
-    // propriétaire des conteneurs Docker de la session: son workflow (sinon la session elle-même), gardé par les reprises
-    spec = { ...spec, task: { ...spec.task, owner: spec.task.owner ?? spec.pipelineRunId ?? id } };
+    // propriétaire des conteneurs Docker de la session: son workflow (sinon la session elle-même), gardé par les reprises.
+    // L'application d'une relecture (preview) est à elle seule: gardée tant qu'elle tourne, supprimée après la décision.
+    spec = { ...spec, task: { ...spec.task, owner: spec.task.owner ?? (spec.purpose === 'preview' ? id : spec.pipelineRunId ?? id) } };
     this.db.run(
       `INSERT INTO runs(id,pipeline_run_id,step_id,node_id,cap,repo,branch,role,state,parent_run_id,wt_owner,task,on_denied,created_at,purpose)
        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       id, spec.pipelineRunId, spec.stepId, spec.nodeId, spec.cap, spec.task.repo, spec.task.branch,
       spec.task.role ?? spec.task.script, 'pending', spec.parentRunId, owner, JSON.stringify(spec.task),
       spec.onDenied ?? 'pause', Date.now(), spec.purpose ?? null);
+    if (spec.task.attachments?.length) this.uploads?.link(spec.task.attachments.map(a => a.id), 'run', id);   // gardées avec le run
+    // l'appelant note le run (étape du workflow…) AVANT que quiconque l'apprenne: le suivi des tâches voit déjà la bonne étape
+    try { created?.(id); } catch (e) { this.log(`lancement ${id}: ${(e as Error).message}`); }
     this.emit('run:state', this.get(id));
     void this.schedule();
     return id;
+  }
+
+  /** Images d'une requête (identifiants d'uploads) → pièces jointes d'un run (vérifiées: connues, 6 au plus par requête). */
+  attachmentsOf(images: unknown, max?: number): NonNullable<TaskSpec['attachments']> {
+    if (images === undefined || images === null || (Array.isArray(images) && !images.length)) return [];
+    if (!this.uploads) throw new Error('images indisponibles sur ce hub');
+    return this.uploads.attachments(this.uploads.resolve(images, max));
+  }
+
+  /** Dépose les images jointes sur la machine (attach, base64 sur stdin), juste avant le start: la consigne envoyée ne cite
+   *  que celles qui y sont. Idempotent (un start rejoué les redépose); une image introuvable ou refusée n'empêche jamais le
+   *  démarrage (notée sur le run). Après le premier start, la machine répond « déjà démarré »: elles sont dans le worktree. */
+  private async stage(id: string, node: NodeConf, t: TaskSpec): Promise<string[]> {
+    const ok: string[] = []; const miss: string[] = [];
+    for (const a of (t.kind ?? 'agent') === 'agent' ? t.attachments ?? [] : []) {
+      try {
+        const f = this.uploads?.file(a.id);
+        if (!f || !ATTACH_NAME.test(a.name)) { miss.push(a.title ?? a.name); continue; }
+        const r = await this.transport.exec(node, `attach ${id} ${a.name}`, readFileSync(f.path).toString('base64'));
+        if (r.code === 0) ok.push(a.name); else { miss.push(a.title ?? a.name); this.log(`image ${a.name} pour ${id} : ${r.stderr.trim().slice(0, 200) || `code ${r.code}`}`); }
+      } catch (e) { miss.push(a.title ?? a.name); this.log(`image ${a.name} pour ${id} : ${(e as Error).message}`); }
+    }
+    if (miss.length) this.db.run('UPDATE runs SET note=? WHERE id=?', `image(s) non transmise(s) à l'agent : ${miss.join(', ')}`.slice(0, 500), id);
+    return ok;
+  }
+  /** La tâche envoyée à la machine: ses images déposées, citées à la fin de la consigne (un seul endroit, toutes les voies). */
+  private async sendStart(id: string, node: NodeConf, t: TaskSpec, payload: string) {
+    const staged = await this.stage(id, node, t);
+    const body = staged.length ? JSON.stringify({ ...t, prompt: `${t.prompt ?? ''}${attachmentsSection(staged)}` }) : payload;
+    return this.transport.exec(node, `start ${id}`, body);
   }
 
   private setState(id: string, state: RunState, extra: Record<string, unknown> = {}) {
@@ -116,21 +191,29 @@ export class RunManager extends EventEmitter {
   async schedule(): Promise<void> {
     if (this.scheduling) { this.again = true; return; }
     this.scheduling = true;
-    try { do { this.again = false; await this.scheduleOnce(); } while (this.again); }
-    finally { this.scheduling = false; }
+    const run = (async () => {
+      try { do { this.again = false; await this.scheduleOnce(); } while (this.again && !this.stopped); }
+      finally { this.scheduling = false; }
+    })();
+    this.sched = run;
+    return run;
   }
 
+  // l'application d'une relecture (run « preview ») ne prend pas de place: elle attend la décision humaine, parfois des jours,
+  // et ne doit ni bloquer les agents de la machine ni attendre qu'une place se libère
   private load(nodeId: string) {
-    return this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM runs WHERE node_id=? AND state IN ('starting','running')`, nodeId)!.n;
+    return this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM runs WHERE node_id=? AND state IN ('starting','running') AND (purpose IS NULL OR purpose != 'preview')`, nodeId)!.n;
   }
   private pickNode(run: RunRow): NodeConf | undefined {
-    const cands = run.node_id ? this.getNodes().filter(n => n.id === run.node_id)
+    // un run qui continue le worktree d'un autre part sur la machine de ce worktree, et nulle part ailleurs
+    const want = this.wtOwnerOf(run)?.node_id ?? run.node_id;
+    const cands = want ? this.getNodes().filter(n => n.id === want)
       : this.getNodes().filter(n => run.cap && n.caps.includes(run.cap));
     let best: NodeConf | undefined; let bestLoad = Infinity;
     for (const n of cands) {
       const paused = this.db.get<{ paused: number }>('SELECT paused FROM nodes WHERE id=?', n.id)?.paused;
       if (paused) continue;
-      const l = this.load(n.id);
+      const l = run.purpose === 'preview' ? 0 : this.load(n.id);
       if (l < n.max_parallel && l < bestLoad) { best = n; bestLoad = l; }
     }
     return best;
@@ -138,27 +221,50 @@ export class RunManager extends EventEmitter {
 
   private async scheduleOnce() {
     if (Date.now() < this.rateLimitedUntil) return;
-    for (const run of this.db.all<RunRow>(`SELECT * FROM runs WHERE state='pending' ORDER BY created_at, id`)) {
+    // à horodatage égal, l'ordre d'insertion (rowid): jamais l'ordre aléatoire des identifiants
+    let waiting = false, started = false;
+    for (const run of this.db.all<RunRow>(`SELECT * FROM runs WHERE state='pending' ORDER BY created_at, rowid`)) {
+      if (this.stopped) return;                              // arrêt du hub: plus aucun nouveau démarrage
       if ((this.deferred.get(run.id)?.until ?? 0) > Date.now()) continue;
+      if (this.waitsForWorktree(run)) { waiting = true; continue; }
       const node = this.pickNode(run);
-      if (node) await this.startOn(run.id, node);
+      if (node) { await this.startOn(run.id, node); if (this.get(run.id)?.state !== 'pending') started = true; }
     }
+    if (waiting && started) this.again = true;               // un worktree vient d'être créé: ceux qui l'attendaient partent
   }
+
+  /** Le run dont ce run continue le worktree (wt_of: étapes parallèles d'un workflow, reprise, relance). */
+  private wtOwnerOf(run: RunRow): RunRow | undefined { const w = this.taskOf(run).wt_of; return w ? this.get(w) : undefined; }
+  /** Le worktree à continuer n'existe pas encore (son run attend ou démarre): partir maintenant, c'est « wt_of invalide »
+   *  sur la machine. Ex.: étapes parallèles lancées dans la même milliseconde, la première remise en attente (préparation,
+   *  machine injoignable) ou la file relue après une pause. */
+  private waitsForWorktree(run: RunRow): boolean { const o = this.wtOwnerOf(run); return !!o && (o.state === 'pending' || o.state === 'starting'); }
 
   private async startOn(id: string, node: NodeConf) {
     this.inflight.add(id);                                  // le suivi ne doit pas interroger un run dont le start est en cours
     try { await this.startOnInner(id, node); } finally { this.inflight.delete(id); }
   }
+  /** Annulation demandée pendant le démarrage, avant que la machine n'ait lancé quoi que ce soit: le run s'arrête là. */
+  private abortStart(id: string): boolean {
+    const c = this.get(id); if (!c?.cancelling) return false;
+    this.deferred.delete(id); this.startFailures.delete(id);
+    this.setState(id, 'cancelled', { note: 'annulé avant le démarrage', finished_at: Date.now() });
+    if (c.interrupting) this.emit('run:interrupted', this.get(id)); else this.emit('run:finished', this.get(id));
+    return true;
+  }
   private async startOnInner(id: string, node: NodeConf) {
+    // file relue avant ce démarrage (un autre démarrage attendu entre-temps): annulé ou déjà parti, on n'y touche plus
+    if (this.get(id)?.state !== 'pending') return;
     this.setState(id, 'starting', { node_id: node.id });
     const row = this.get(id)!;
     try {
       let payload = row.task;
-      const t0 = JSON.parse(row.task) as TaskSpec; let t1 = this.taskHook ? this.taskHook(node, t0) : t0;
+      const t0 = JSON.parse(row.task) as TaskSpec; let t1 = this.taskHook ? this.taskHook(node, t0, { purpose: row.purpose ?? null }) : t0;
       if (this.prepare) {
         // synchrone quand il n'y a rien à préparer: pas d'attente de plus avant l'envoi (même déroulé qu'avant)
         try { const p = this.prepare(row, node, t1); t1 = p instanceof Promise ? await p : p; this.deferred.delete(id); }
         catch (e) {
+          if (this.abortStart(id)) return;                    // annulé pendant la préparation: ni attente ni échec
           const d = this.deferred.get(id);
           if (e instanceof StartLater && (!d || Date.now() - d.since < PREPARE_MAX_MS)) {
             this.deferred.set(id, { until: Date.now() + e.retryMs, since: d?.since ?? Date.now() });
@@ -174,18 +280,25 @@ export class RunManager extends EventEmitter {
           throw e;
         }
       }
+      // session précédente du projet à continuer: choisie ET notée dans la tâche avant tout await (relue par un start rejoué
+      // après un crash), pour que deux runs démarrés ensemble ne prennent pas la même
+      t1 = this.withReuse(row, node, t1);
       if (t1 !== t0) { payload = JSON.stringify(t1); this.db.run('UPDATE runs SET task=? WHERE id=?', payload, id); }
-      const r = await this.transport.exec(node, `start ${id}`, payload);
-      let j: any = {}; try { j = JSON.parse(r.stdout.trim().split('\n').pop() || '{}'); } catch { /* sortie illisible */ }
+      if (this.abortStart(id)) return;                       // annulé pendant la préparation: rien n'est envoyé
+      const r = await this.sendStart(id, node, t1, payload);
+      const j = lastJson(r.stdout);                          // sortie illisible: {}
       if (r.code !== 0 || j.error) {
+        // annulé pendant l'envoi: la machine a vu la marque d'annulation avant de lancer quoi que ce soit
+        if (this.abortStart(id)) return;
         this.startFailures.delete(id);
         this.setState(id, 'failed', { note: `démarrage refusé: ${j.error ?? r.stderr.trim() ?? r.code}`, finished_at: Date.now() });
         this.emit('run:finished', this.get(id));
         return;
       }
       this.startFailures.delete(id);
-      this.setState(id, 'running');
+      this.setState(id, 'running', this.reuseCols(t1, j));
     } catch (e) {
+      if (this.abortStart(id)) return;
       const n = (this.startFailures.get(id) ?? 0) + 1; this.startFailures.set(id, n);
       this.log(`start ${id} sur ${node.id}: ${(e as Error).message} (essai ${n})`);
       if (n >= 5) {
@@ -194,6 +307,69 @@ export class RunManager extends EventEmitter {
       } else this.setState(id, 'pending', { note: `nœud injoignable (essai ${n})` });
     }
   }
+
+  // ---------- reprise des sessions d'un projet ----------
+  /** Décide, sans await, si ce run continue (en copie) la session d'un passage précédent: la tâche avec la décision
+   *  (reuse_session, reuse_from, reuse_ctx; jamais dans resume, qu'un ancien nœud essaierait dans le nouveau worktree),
+   *  sinon la tâche telle quelle. Seulement un nouveau passage d'un agent du projet: jamais une reprise, une discussion ni
+   *  une relance (runs enfants: ils continuent ou recommencent le passage de leur parent), ni une session à part. */
+  private withReuse(row: RunRow, node: NodeConf, t: TaskSpec): TaskSpec {
+    if (t.reuse_session) return t;                // déjà décidé (start relancé après une erreur): même décision, le nœud a pu la suivre
+    if (t.resume || t.wt_of || row.parent_run_id || row.purpose || !shared(row, t)) return t;
+    try {
+      if (this.reusePolicy && !this.reusePolicy(t.repo)) return t;
+      const src = this.reuseSource(row, node.id); if (!src) return t;
+      return { ...t, reuse_session: src.session_id!, reuse_from: src.id, reuse_ctx: src.ctx_tokens! };
+    } catch (e) { this.log(`reprise de session pour ${row.id}: ${(e as Error).message}`); return t; }
+  }
+
+  /** La session à continuer: même projet, même machine, même rôle; une session du projet (pas à part, depuis la racine de
+   *  sa chaîne), terminée, dernière de sa chaîne (rien ne l'a reprise depuis), récente, au contexte raisonnable, utilisée par
+   *  aucun run en cours. La plus récente qui n'est pas déjà la source d'un autre run actif (chaque agent d'une équipe garde
+   *  sa lignée), sinon la plus récente quand même (copies indépendantes). */
+  private reuseSource(row: RunRow, nodeId: string): RunRow | undefined {
+    const cands = this.db.all<RunRow>(
+      `SELECT * FROM runs c WHERE c.repo=? AND c.node_id=? AND c.role=? AND c.id<>? AND c.state='done' AND c.session_id IS NOT NULL
+         AND c.waiting_for IS NULL AND c.resolved_by IS NULL AND (c.purpose IS NULL OR c.purpose='chat')
+         AND c.ctx_tokens IS NOT NULL AND c.ctx_tokens<=? AND c.finished_at>=?
+         AND NOT EXISTS (SELECT 1 FROM runs x WHERE x.parent_run_id=c.id)
+         AND NOT EXISTS (SELECT 1 FROM runs x WHERE x.session_id=c.session_id AND x.id<>c.id AND x.created_at>=c.created_at)
+       ORDER BY c.finished_at DESC, c.id DESC LIMIT 50`,
+      row.repo, nodeId, row.role, row.id, REUSE_MAX_CTX, Date.now() - REUSE_MAX_AGE)
+      .filter(c => { try { return shared(c, JSON.parse(c.task) as TaskSpec) && this.plainChain(c); } catch { return false; } });
+    if (!cands.length) return undefined;
+    // runs actifs: les sessions qu'ils utilisent (reprise, discussion) et les sources qu'ils continuent déjà
+    const busy = new Set<string>(); const taken = new Set<string>();
+    for (const a of this.db.all<{ session_id: string | null; resume: unknown; src_run: unknown; src_session: unknown }>(
+      `SELECT session_id, json_extract(task,'$.resume') resume, json_extract(task,'$.reuse_from') src_run, json_extract(task,'$.reuse_session') src_session
+       FROM runs WHERE state IN ('pending','starting','running','waiting_human') AND id<>? AND json_valid(task)`, row.id)) {
+      if (a.session_id) busy.add(a.session_id);
+      if (typeof a.resume === 'string') busy.add(a.resume);
+      if (typeof a.src_run === 'string') taken.add(a.src_run);
+      if (typeof a.src_session === 'string') taken.add(a.src_session);
+    }
+    const free = cands.filter(c => !busy.has(c.session_id!));
+    return free.find(c => !taken.has(c.id) && !taken.has(c.session_id!)) ?? free[0];
+  }
+
+  /** Session partie d'un passage ordinaire: en remontant ses reprises (parent_run_id), seulement des reprises ou des
+   *  discussions jusqu'à une racine sans but. Une proposition de workflow (ou toute session à but) le reste dans ses
+   *  réponses, autorisations et discussions, qui perdent ce but. Chaîne trop longue ou parent disparu: écartée. */
+  private plainChain(c: RunRow): boolean {
+    let r: RunRow | undefined = c;
+    for (let k = 0; r && k < 100; k++) {
+      if (!r.parent_run_id) return !r.purpose;
+      if (r.purpose && r.purpose !== 'chat') return false;
+      r = this.get(r.parent_run_id);
+    }
+    return false;
+  }
+
+  /** La reprise n'est confirmée que par le nœud (« reuse »: « ok »); un ancien nœud ou « none »: session neuve. */
+  private reuseCols(t: TaskSpec, st: any): Record<string, unknown> {
+    return st?.reuse === 'ok' && t.reuse_from ? { reused_from: t.reuse_from, reuse_ctx: t.reuse_ctx ?? null } : {};
+  }
+  private taskOf(row: RunRow): TaskSpec { try { return JSON.parse(row.task) as TaskSpec; } catch { return { repo: row.repo, branch: row.branch }; } }
 
   // ---------- suivi ----------
   async tick(): Promise<void> {
@@ -219,13 +395,18 @@ export class RunManager extends EventEmitter {
       let st = await this.json(node, `status ${id}`);
       if (st.state === 'unknown') {
         if (row.state === 'starting') {                  // crash du hub entre l'insertion et le start: relancer (idempotent)
-          const r = await this.transport.exec(node, `start ${id}`, row.task);
-          if (r.code === 0) this.setState(id, 'running');
+          if (this.abortStart(id)) return;               // …sauf s'il a été annulé entre-temps: rien n'a été lancé
+          const r = await this.sendStart(id, node, this.taskOf(row), row.task);   // même tâche, même décision de reprise
+          if (r.code === 0) this.setState(id, 'running', this.reuseCols(this.taskOf(row), lastJson(r.stdout)));
           return;
         }
         st = { state: 'lost' };
         this.db.run(`UPDATE runs SET note='dossier de run absent sur le nœud' WHERE id=?`, id);
-      } else if (row.state === 'starting') this.setState(id, 'running');
+      } else if (row.state === 'starting') this.setState(id, 'running', this.reuseCols(this.taskOf(row), st));
+      else if (st.reuse === 'none' && row.reused_from) {
+        // claude a refusé la session copiée: le nœud est reparti d'une session neuve (consigne d'origine)
+        this.setState(id, row.state, { reused_from: null, reuse_ctx: null, note: 'session précédente refusée par claude : nouvelle session' });
+      }
       const terminal = ['done', 'failed', 'lost'].includes(st.state);
       await this.drain(row, node, terminal);
       if (Number(st.err_bytes) > (this.get(id)?.err_offset ?? 0)) await this.drainStderr(row, node).catch(() => {});
@@ -274,9 +455,9 @@ export class RunManager extends EventEmitter {
       for (const d of meta.denials) if (!known.has(d.rule)) { known.add(d.rule); all.push({ tool: d.tool, rule: redact(d.rule) }); }
       this.db.run(
         `UPDATE runs SET stream_offset=stream_offset+?, session_id=COALESCE(?,session_id), cost_usd=COALESCE(?,cost_usd),
-         result_text=COALESCE(?,result_text), denials=? WHERE id=?`,
+         result_text=COALESCE(?,result_text), denials=?, ctx_tokens=COALESCE(?,ctx_tokens) WHERE id=?`,
         advance, meta.sessionId, meta.costUsd, meta.resultText === undefined ? null : redact(meta.resultText),
-        all.length ? JSON.stringify(all) : null, row.id);
+        all.length ? JSON.stringify(all) : null, meta.ctxTokens, row.id);
     });
     if (meta.rateLimited) { this.rateLimitedUntil = Date.now() + this.rateLimitPauseMs; this.emit('ratelimit', this.rateLimitedUntil); }
     for (const e of emitted) this.emit('run:event', { runId: row.id, nodeId: row.node_id, ...e });
@@ -286,7 +467,10 @@ export class RunManager extends EventEmitter {
     const row = this.get(id); if (!row || !ACTIVE.includes(row.state)) return;
     const node = this.node(row.node_id)!;
     let state: RunState;
-    if (st.state === 'done') state = 'done';
+    // annulation demandée: annulé, même si claude a fini juste avant (ou n'a jamais démarré: marque vue par la machine).
+    // Une interruption (« interrompre et envoyer ») garde un tour terminé: la reprise part de lui.
+    if (row.cancelling && !row.interrupting) state = 'cancelled';
+    else if (st.state === 'done') state = 'done';
     else if (row.cancelling) state = 'cancelled';
     else state = st.state === 'lost' ? 'lost' : 'failed';
     let waitingFor: string | null = null; let question: string | null = null; let note = row.note;
@@ -334,7 +518,8 @@ export class RunManager extends EventEmitter {
   async cancel(id: string) {
     const row = this.get(id); if (!row) throw new Error('run inconnu');
     if (row.state === 'pending' || row.state === 'waiting_human') {
-      this.setState(id, 'cancelled', { waiting_for: null, finished_at: Date.now() });
+      this.deferred.delete(id);
+      this.setState(id, 'cancelled', { waiting_for: null, finished_at: Date.now(), ...(row.state === 'pending' ? { note: 'annulé avant le démarrage' } : {}) });
       this.db.run(`UPDATE approvals SET state='ignored' WHERE run_id=? AND state='pending'`, id);
       this.emit('run:finished', this.get(id)); return;
     }
@@ -352,14 +537,16 @@ export class RunManager extends EventEmitter {
     }
   }
 
-  resumeRun(parentId: string, o: { prompt: string; extraTools?: string[]; purpose?: string | null }): string {
+  resumeRun(parentId: string, o: { prompt: string; extraTools?: string[]; purpose?: string | null; attachments?: TaskSpec['attachments'] }): string {
     const p = this.get(parentId); if (!p) throw new Error('run inconnu');
     if (!p.session_id) throw new Error('pas de session à reprendre pour ce run');
-    const task = JSON.parse(p.task) as TaskSpec;
+    // les images du parent sont déjà dans le worktree (et dans la session): la reprise n'emporte que les nouvelles
+    const { attachments: _parent, ...task } = noReuse(JSON.parse(p.task) as TaskSpec);
     if ((task.kind ?? 'agent') !== 'agent') throw new Error('seul un run agent peut être repris');
     const nt: TaskSpec = {
       ...task, prompt: o.prompt, resume: p.session_id, wt_of: p.wt_owner ?? p.id, detach: false, continue: true,
       allowedTools: uniq([...(task.allowedTools ?? []), ...(o.extraTools ?? [])]),
+      ...(o.attachments?.length ? { attachments: o.attachments } : {}),
     };
     const child = this.launch({
       task: nt, nodeId: p.node_id!, pipelineRunId: p.pipeline_run_id ?? undefined, stepId: p.step_id ?? undefined,
@@ -384,26 +571,35 @@ export class RunManager extends EventEmitter {
   }
 
   /** L'invite de la console: répond à une question, interrompt un agent qui travaille, ou reprend une session terminée. */
-  async message(runId: string, text: string): Promise<{ id: string; mode: 'answer' | 'interrupt' | 'chat' }> {
+  /** L'invite de la console: répond à une question, interrompt un agent qui travaille, ou reprend une session terminée.
+   *  images: identifiants d'uploads (6 au plus), déposés dans le worktree et cités dans la consigne; un message peut n'être
+   *  fait que d'images. */
+  async message(runId: string, text: string, images?: unknown): Promise<{ id: string; mode: 'answer' | 'interrupt' | 'chat' }> {
     let r = this.get(runId); if (!r) throw new Error('run inconnu');
     for (let i = 0; i < 100 && r.resolved_by; i++) { const n = this.get(r.resolved_by); if (!n) break; r = n; }   // toujours la dernière reprise
-    const t = String(text ?? '').trim(); if (!t) throw new Error('message vide');
+    const att = this.attachmentsOf(images);
+    const t = String(text ?? '').trim() || (att.length ? IMAGES_ONLY : ''); if (!t) throw new Error('message vide');
     if (t.length > 20_000) throw new Error('message trop long');
-    if (r.state === 'waiting_human' && r.waiting_for === 'question') return { id: this.answer(r.id, t), mode: 'answer' };
-    if (r.state === 'waiting_human') throw new Error('cet agent attend une autorisation: autorise ou continue sans, puis écris-lui');
-    if (ACTIVE.includes(r.state)) return { id: await this.interruptAndSend(r.id, t), mode: 'interrupt' };
+    // avant toute interruption: un script en marche (l'application d'une relecture…) serait arrêté pour rien
+    if (r.purpose === 'preview') throw new Error('l\'application de test ne lit pas de messages : ouvre-la depuis sa relecture (À traiter)');
     if ((JSON.parse(r.task) as TaskSpec).kind === 'script') throw new Error('un script ne se discute pas: relance-le');
+    if (r.state === 'waiting_human' && r.waiting_for === 'question') return { id: this.answerWith(r.id, t, att), mode: 'answer' };
+    if (r.state === 'waiting_human') throw new Error('cet agent attend une autorisation: autorise ou continue sans, puis écris-lui');
+    if (ACTIVE.includes(r.state)) return { id: await this.interruptWith(r.id, t, att), mode: 'interrupt' };
     if (!r.session_id) throw new Error('pas de session Claude Code à reprendre pour ce run');
-    return { id: this.resumeRun(r.id, { prompt: t, purpose: 'chat' }), mode: 'chat' };
+    return { id: this.resumeRun(r.id, { prompt: t, purpose: 'chat', attachments: att }), mode: 'chat' };
   }
 
-  answer(runId: string, text: string): string {
+  answer(runId: string, text: string, images?: unknown): string {
+    return this.answerWith(runId, text, this.attachmentsOf(images));
+  }
+  private answerWith(runId: string, text: string, att: NonNullable<TaskSpec['attachments']>): string {
     const r = this.get(runId); if (!r) throw new Error('run inconnu');
     if (r.state !== 'waiting_human' || r.waiting_for !== 'question') throw new Error("ce run n'attend pas de réponse");
-    const t = String(text ?? '').trim(); if (!t) throw new Error('réponse vide');
+    const t = String(text ?? '').trim() || (att.length ? IMAGES_ONLY : ''); if (!t) throw new Error('réponse vide');
     if (t.length > 20_000) throw new Error('réponse trop longue');
     const q = this.questionOf(r)!;
-    return this.resumeRun(runId, { prompt: `Réponse de l'utilisateur à ta question « ${q.question} »:\n${t}\n\nContinue ta tâche.` });
+    return this.resumeRun(runId, { prompt: `Réponse de l'utilisateur à ta question « ${q.question} »:\n${t}\n\nContinue ta tâche.`, attachments: att });
   }
 
   pendingApprovals(runId: string) { return this.db.all<{ id: string; rule: string; tool: string }>(`SELECT id, rule, tool FROM approvals WHERE run_id=? AND state='pending'`, runId); }
@@ -429,23 +625,37 @@ export class RunManager extends EventEmitter {
     this.emit('run:finished', this.get(runId));
   }
 
-  async interruptAndSend(runId: string, message: string): Promise<string> {
-    const r = this.get(runId); if (!r) throw new Error('run inconnu');
+  async interruptAndSend(runId: string, message: string, images?: unknown): Promise<string> {
+    return this.interruptWith(runId, message, this.attachmentsOf(images));
+  }
+  private async interruptWith(runId: string, message: string, att: NonNullable<TaskSpec['attachments']>): Promise<string> {
+    let r = this.get(runId); if (!r) throw new Error('run inconnu');
     if (!ACTIVE.includes(r.state)) throw new Error("le run n'est pas en cours");
-    if (!String(message ?? '').trim()) throw new Error('message vide');
+    message = String(message ?? '').trim() || (att.length ? IMAGES_ONLY : '');
+    if (!message) throw new Error('message vide');
+    // en plein démarrage: attendre qu'il tourne (son worktree existe alors); l'interrompre avant, c'est une reprise sans dossier
+    if (r.state === 'starting') r = await this.waitState(runId, s => s !== 'starting', 60_000);
+    // tout juste lancé: claude n'a pas encore ouvert sa session (rien à reprendre après l'interruption): on l'attend un peu
+    for (const t0 = Date.now(); ACTIVE.includes(r.state) && !r.session_id && Date.now() - t0 < 20_000;) { await sleep(Math.max(10, Math.min(this.pollMs, 100))); r = this.get(runId) ?? r; }
+    if (!ACTIVE.includes(r.state)) throw new Error(r.state === 'pending' ? "l'agent n'a pas encore démarré : réessaie dans un instant" : "le run s'est arrêté avant l'interruption : écris-lui de nouveau");
     this.db.run('UPDATE runs SET interrupting=1, cancelling=1 WHERE id=?', runId);
     await this.transport.exec(this.node(r.node_id)!, `cancel ${runId}`);
     await this.waitState(runId, s => !ACTIVE.includes(s), 40_000);
-    return this.resumeRun(runId, { prompt: `Message de l'utilisateur (tu avais été interrompu):\n${String(message).trim()}\n\nPrends-le en compte et continue.` });
+    return this.resumeRun(runId, { prompt: `Message de l'utilisateur (tu avais été interrompu):\n${message}\n\nPrends-le en compte et continue.`, attachments: att });
   }
 
   /** Relance un run perdu ou en échec avec la même tâche, sur le même nœud, avec un nouvel identifiant. */
   retry(runId: string): string {
     const r = this.get(runId); if (!r) throw new Error('run inconnu');
     if (!['lost', 'failed', 'cancelled'].includes(r.state)) throw new Error('seul un run perdu, en échec ou annulé peut être relancé');
-    const task = JSON.parse(r.task) as TaskSpec;
-    // un run qui avait démarré garde son worktree (et sa branche): git refuse deux worktrees sur la même branche
-    const started = !/démarrage refusé|injoignable|absent/.test(r.note ?? '');
+    // déjà relancé (double clic, page pas à jour): jamais deux sessions dans le même worktree. Une discussion finie ne compte pas.
+    for (let n = r.resolved_by ? this.get(r.resolved_by) : undefined, k = 0; n && k < 100; n = n.resolved_by ? this.get(n.resolved_by) : undefined, k++)
+      if (n.purpose !== 'chat' || !['done', 'failed', 'lost', 'cancelled'].includes(n.state)) throw new Error('ce run a déjà été relancé : rafraîchis la page');
+    const task = noReuse(JSON.parse(r.task) as TaskSpec);
+    // un run qui avait démarré garde son worktree (et sa branche): git refuse deux worktrees sur la même branche. « Jamais
+    // démarré »: la note entière d'un démarrage raté, en tête (jamais un mot pris ailleurs, comme le titre d'une image non
+    // transmise « bouton absent.png »); un « nœud injoignable (essai n) » resté sur un run qui a démarré ensuite ne compte pas
+    const started = !NEVER_STARTED.test(r.note ?? '');
     if (started && !task.detach && !task.wt_of) task.wt_of = r.wt_owner ?? r.id;
     const id = this.launch({ task, nodeId: r.node_id ?? undefined, cap: r.node_id ? undefined : r.cap ?? undefined, pipelineRunId: r.pipeline_run_id ?? undefined, stepId: r.step_id ?? undefined, parentRunId: r.id, onDenied: r.on_denied === 'ignore' ? 'ignore' : 'pause' });
     this.db.run('UPDATE runs SET resolved_by=? WHERE id=?', id, runId);

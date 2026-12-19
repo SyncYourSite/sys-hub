@@ -6,7 +6,7 @@ port: 8787
 transport: ssh            # ssh (réel) | local (tests et démo)
 poll_ms: 1000             # cadence de lecture du flux des agents
 health_ms: 60000          # cadence du health check des nœuds
-scripts: [scan]           # scripts de nœud autorisés dans les pipelines
+scripts: [scan, preview]  # scripts de nœud autorisés (preview: l'application de la branche à chaque relecture)
 brains_repo: git@github.com:toi/brains.git   # cloné par chaque machine avec SES propres accès Git (le hub n'a aucun compte GitHub)
 github_owners: [toi, ton-agence]             # propriétaires GitHub que les machines ont le droit de cloner
 # token: ...              # ou variable HUB_TOKEN (à préférer)

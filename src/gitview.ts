@@ -1,0 +1,385 @@
+// Git d'un projet pour l'interface: arbre des branches et commits, diff d'une branche, nouvelle branche pour une tâche,
+// push, pull request, commit dans l'espace d'un agent. Tout passe par les commandes fixes des serveurs (node/git.sh,
+// run.sh commit): le hub ne garde aucun dépôt ni identifiant Git. Chaque branche est reliée à sa tâche et à l'agent qui
+// y travaille, pour que l'arbre dise « Dev 1 travaille ici sur MS-4 ».
+import type { Transport } from './transport.ts';
+import type { NodeConf, RunRow } from './types.ts';
+import type { Db } from './db.ts';
+import { PROJECT_RE } from './projectconf.ts';
+
+/** Copie locale d'une branche sur un serveur (les agents committent sur le serveur où ils tournent). */
+export interface GitCopy { node: string; sha: string; at: number; ahead: number; behind: number }
+/** Une branche, locale et/ou sur origin. sha / at / subject: la copie locale quand il y en a une, sinon celle d'origin.
+ *  ahead / behind: la copie locale par rapport à origin/<même nom>, sinon (pas sur origin) ses commits sur aucune branche
+ *  d'origin. remoteSha: sa position sur origin. node: le serveur de la copie locale montrée. copies: plusieurs serveurs
+ *  l'ont en local (chaque copie, la montrée comprise). */
+export interface GitBranch { name: string; local: boolean; remote: boolean; sha: string; at: number; subject: string; ahead: number; behind: number; base: boolean;
+  remoteSha?: string; node?: string; copies?: GitCopy[] }
+/** pushed: le commit est sur origin. nodes: pas encore poussé, les serveurs qui l'ont. */
+export interface GitCommit { sha: string; parents: string[]; author: string; at: number; subject: string; pushed: boolean; nodes?: string[] }
+/** node: le serveur de référence; nodes: les serveurs lus (leurs arbres fusionnés). */
+export interface GitGraph { node: string; nodes: string[]; base: string; warn: string | null; branches: GitBranch[]; commits: GitCommit[]; at: number }
+
+const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$/;
+/** Un nom de branche que Git accepte (et sans option ni remontée de dossier), qui ne masque aucune référence: pas de
+ *  « origin/… », « refs/… », « remotes/… » ni de « HEAD » (une branche locale origin/main cacherait la vraie). */
+export const okBranch = (b: string) => BRANCH_RE.test(b) && !b.includes('..') && !b.includes('//') && !b.endsWith('/') && !b.endsWith('.lock') && !b.includes('/.') && !b.endsWith('.')
+  && !/^(origin|refs|remotes)\//.test(b) && !b.split('/').includes('HEAD');
+const lastLine = (s: string) => s.trim().split('\n').filter(Boolean).pop() ?? '';
+/** Au plus n caractères, comptés en points de code: jamais la moitié d'un emoji (même compte que jq côté serveur). */
+const cut = (s: string, n: number) => Array.from(s).slice(0, n).join('');
+// limites de node/git.sh: patch coupé à 600 000 octets, liste coupée à 400 fichiers (git.sh en envoie 401 pour le dire)
+const PATCH_MAX = 600_000, FILES_MAX = 400;
+
+interface Tip { sha: string; at: number; subject: string }
+interface LocalTip extends Tip { ahead: number; behind: number }
+/** Ce qu'un serveur a répondu. unpushed: « #unpushed » de git.sh tel quel (null avec un ancien git.sh); origin: « #origin »,
+ *  les commits de l'arbre où pointe une branche d'origin, toutes (null avec un ancien git.sh); un: les commits de l'arbre
+ *  pas encore poussés (unpushedOf), d'où vient aussi l'avance d'une branche absente d'origin (aheadIn). */
+interface RawGraph { base: string; warn: string | null; fetched: number | null; names: string[]; locals: Map<string, LocalTip>; remotes: Map<string, Tip>; commits: Omit<GitCommit, 'pushed'>[];
+  unpushed: Set<string> | null; origin: Set<string> | null; un: Set<string> }
+// au plus ce nombre de commits dans l'arbre, comme git.sh (git log -n 160): plusieurs serveurs fusionnés n'en font pas plus
+const COMMITS_MAX = 160;
+// « #unpushed » de git.sh: 500 commits au plus (git rev-list --max-count=500). Plein: la liste est peut-être coupée
+const UNPUSHED_MAX = 500;
+// un serveur parmi plusieurs qui ne répond pas dans ce délai est signalé; les autres sont montrés sans l'attendre
+const GRAPH_WAIT_MS = 40_000;
+
+function parseRaw(out: string): RawGraph {
+  let section = ''; let base = 'origin/main'; let warn: string | null = null; let fetched: number | null = null;
+  const names: string[] = []; const locals = new Map<string, LocalTip>(); const remotes = new Map<string, Tip>();
+  const commits: RawGraph['commits'] = []; let unpushed: Set<string> | null = null; let origin: Set<string> | null = null;
+  for (const line of out.split('\n')) {
+    if (!line) continue;
+    if (line.startsWith('#base ')) { base = line.slice(6).trim(); continue; }
+    if (line.startsWith('#warn ')) { warn = line.slice(6).trim(); continue; }
+    if (line.startsWith('#fetched ')) { const t = Number(line.slice(9)); if (Number.isFinite(t) && t > 0) fetched = t * 1000; continue; }
+    if (line === '#branches' || line === '#commits' || line === '#unpushed' || line === '#origin') {
+      section = line.slice(1); if (section === 'unpushed') unpushed ??= new Set(); if (section === 'origin') origin ??= new Set(); continue;
+    }
+    if (section === 'unpushed' || section === 'origin') { if (/^[0-9a-f]{40,64}$/.test(line)) (section === 'origin' ? origin : unpushed)!.add(line); continue; }
+    const f = line.split('\t');
+    if (section === 'branches' && f.length >= 5) {
+      const [ref, sha, at, track] = f; const subject = f.slice(4).join('\t');
+      const local = ref!.startsWith('refs/heads/'); const name = ref!.replace(/^refs\/heads\//, '').replace(/^refs\/remotes\/origin\//, '');
+      if (!local && !ref!.startsWith('refs/remotes/origin/')) continue;
+      if (name === 'HEAD') continue;
+      if (!locals.has(name) && !remotes.has(name)) names.push(name);
+      const tip = { sha: sha!, at: Number(at) * 1000, subject };
+      // « [ahead 2, behind 1] »: git.sh le calcule sur origin/<même nom> (un ancien git.sh donnait le suivi réglé)
+      if (local) { const a = /ahead (\d+)/.exec(track ?? ''); const b = /behind (\d+)/.exec(track ?? ''); locals.set(name, { ...tip, ahead: a ? Number(a[1]) : 0, behind: b ? Number(b[1]) : 0 }); }
+      else remotes.set(name, tip);
+    } else if (section === 'commits' && f.length >= 5) {
+      commits.push({ sha: f[0]!, parents: f[1] ? f[1].split(' ').filter(Boolean) : [], author: f[2]!, at: Number(f[3]) * 1000, subject: f.slice(4).join('\t') });
+    }
+  }
+  const r: RawGraph = { base, warn, fetched, names, locals, remotes, commits, unpushed, origin, un: new Set() };
+  r.un = unpushedOf(r);
+  // ↑n / ↓n de git.sh (git rev-list): comptés en trop quand les dates des commits ne suivent pas l'histoire (git s'arrête
+  // avant d'atteindre un vieux commit daté plus tard, comme pour #unpushed). Recomptés dans l'arbre quand il contient
+  // tout ce qu'il faut, jamais à la hausse: une branche absente d'origin, ses commits pas encore poussés (aheadIn); une
+  // branche sur origin, ses commits que sa copie d'origin n'a pas, et inversement (onlyFrom). Un git.sh récent seulement
+  // (« #unpushed »): un ancien comptait sur le suivi réglé, pas sur origin/<même nom>
+  if (unpushed) {
+    const parents = new Map(commits.map(c => [c.sha, c.parents]));
+    const lower = (t: LocalTip, k: 'ahead' | 'behind', n: number | null) => { if (n !== null && n < t[k]) t[k] = n; };
+    for (const [name, t] of locals) {
+      const o = remotes.get(name);
+      if (!o) { if (t.ahead > 0) lower(t, 'ahead', aheadIn(r, parents, t.sha)); continue; }
+      if (t.ahead > 0) lower(t, 'ahead', onlyFrom(parents, t.sha, o.sha));
+      if (t.behind > 0) lower(t, 'behind', onlyFrom(parents, o.sha, t.sha));
+    }
+  }
+  return r;
+}
+
+/** Les commits qu'atteint a et pas b, comptés dans l'arbre lu, ou null quand a en atteint au-delà (160 commits): on ne
+ *  sait pas alors si b les atteint aussi. a et b sont des branches que lit « git log »: en ordre topologique, elles
+ *  n'atteignent un commit de l'arbre que par des commits de l'arbre (une branche hors de l'arbre n'en atteint aucun). */
+function onlyFrom(parents: Map<string, string[]>, a: string, b: string): number | null {
+  const fromB = new Set<string>(); const st = [b];
+  while (st.length) { const s = st.pop()!; const ps = parents.get(s); if (!ps || fromB.has(s)) continue; fromB.add(s); st.push(...ps); }
+  const seen = new Set<string>(); st.push(a);
+  while (st.length) {
+    const s = st.pop()!; if (seen.has(s) || fromB.has(s)) continue;
+    const ps = parents.get(s); if (!ps) return null;
+    seen.add(s); st.push(...ps);
+  }
+  return seen.size;
+}
+
+/** Les commits pas encore poussés (un) qu'atteint tip, ou null quand l'arbre lu (160 commits) ne permet pas de le dire.
+ *  Un commit poussé arrête la marche (ses ancêtres le sont aussi); hors de l'arbre, un commit que git ne dit pas « pas
+ *  encore poussé » l'est (git ne se trompe qu'en trop), sauf quand sa liste est coupée (500). */
+function aheadIn(r: RawGraph, parents: Map<string, string[]>, tip: string): number | null {
+  const seen = new Set<string>(); const st = [tip]; const all = !!r.unpushed && r.unpushed.size < UNPUSHED_MAX;
+  while (st.length) {
+    const s = st.pop()!; if (seen.has(s)) continue;
+    const ps = parents.get(s);
+    if (!ps) { if (all && !r.unpushed!.has(s)) continue; return null; }
+    if (!r.un.has(s)) continue;
+    seen.add(s); st.push(...ps);
+  }
+  return seen.size;
+}
+
+/** Les commits pas encore poussés d'un serveur, ceux de l'arbre: aucune branche d'origin ne les atteint. Dans l'ordre
+ *  topologique, tous les descendants d'un commit lu sont lus aussi: partie de chaque branche d'origin de l'arbre
+ *  (« #origin »), la marche est exacte. Un git.sh sans « #origin » ne donne que les 60 branches listées: une branche
+ *  d'origin au-delà ferait croire ses commits pas encore poussés; « #unpushed » corrige alors (on garde le commun),
+ *  seulement quand la liste est complète: « git rev-list --not » ne se trompe qu'en trop (dates des commits qui ne
+ *  suivent pas l'histoire), mais coupée à 500 (les plus récents par date), il y manque des commits de l'arbre pas encore
+ *  poussés, qu'elle ferait passer pour poussés. Ancien git.sh (sans « #unpushed »): la fenêtre seule. */
+function unpushedOf(r: RawGraph): Set<string> {
+  const parents = new Map(r.commits.map(c => [c.sha, c.parents])); const seen = new Set<string>();
+  const stack = [...r.remotes.values()].map(t => t.sha).concat([...(r.origin ?? [])]);
+  while (stack.length) { const s = stack.pop()!; const ps = parents.get(s); if (!ps || seen.has(s)) continue; seen.add(s); stack.push(...ps); }
+  const list = !r.origin && r.unpushed && r.unpushed.size < UNPUSHED_MAX ? r.unpushed : null;
+  return new Set(r.commits.filter(c => !seen.has(c.sha) && (!list || list.has(c.sha))).map(c => c.sha));
+}
+
+/** L'ordre de « git log --topo-order » pour des commits venus de plusieurs serveurs: jamais un parent avant ses enfants,
+ *  une ligne d'histoire à la fois (pointes par date, puis une pile: après une fusion, la branche fusionnée d'abord). */
+function topoOrder<T extends { sha: string; parents: string[]; at: number }>(commits: T[]): T[] {
+  const by = new Map(commits.map(c => [c.sha, c])); const indeg = new Map(commits.map(c => [c.sha, 1]));
+  for (const c of commits) for (const p of c.parents) { const n = indeg.get(p); if (n) indeg.set(p, n + 1); }
+  const stack = [...commits].sort((a, b) => b.at - a.at).filter(c => indeg.get(c.sha) === 1).reverse();
+  const out: T[] = [];
+  while (stack.length) {
+    const c = stack.pop()!; out.push(c);
+    for (const p of c.parents) { const n = indeg.get(p); if (!n) continue; indeg.set(p, n - 1); if (n - 1 === 1) stack.push(by.get(p)!); }
+  }
+  return out;
+}
+
+/** Les réponses d'un ou plusieurs serveurs (la référence d'abord) → un seul arbre.
+ *  - origin: chez les serveurs dont le fetch vient de réussir (le plus récent prime), sinon chez le premier;
+ *  - une branche locale: la copie qui a du travail pas encore poussé (la plus récente), sinon celle qui est où est origin,
+ *    sinon la plus récente; node = son serveur, copies = toutes quand plusieurs serveurs l'ont;
+ *  - commits: l'union (ordre topologique refait); pas encore poussé quand un serveur l'a sur une branche locale et
+ *    qu'aucun serveur à jour ne le voit sur origin. */
+function combine(parts: { node: string; raw: RawGraph }[], extra: string[] = []): Omit<GitGraph, 'at'> {
+  const first = parts[0]!; const multi = parts.length > 1 || extra.length > 0;
+  const fresh = parts.filter(p => !p.raw.warn);
+  const originOf = (fresh.length ? fresh : [first]).map((p, i) => ({ p, i })).sort((a, b) => (b.p.raw.fetched ?? 0) - (a.p.raw.fetched ?? 0) || a.i - b.i).map(x => x.p);
+  const remotes = new Map<string, Tip>();
+  for (const p of originOf) for (const [n, t] of p.raw.remotes) if (!remotes.has(n)) remotes.set(n, t);
+  const copies = new Map<string, (LocalTip & { node: string })[]>();
+  for (const p of parts) for (const [n, t] of p.raw.locals) copies.set(n, [...(copies.get(n) ?? []), { ...t, node: p.node }]);
+  const names: string[] = [];
+  for (const p of parts) for (const n of p.raw.names) if ((copies.has(n) || remotes.has(n)) && !names.includes(n)) names.push(n);
+  const baseName = first.raw.base.replace(/^origin\//, '');
+  const branches: GitBranch[] = names.map(name => {
+    const cs = copies.get(name) ?? []; const r = remotes.get(name);
+    const score = (c: LocalTip) => (c.ahead > 0 ? 2 : 0) + (r && c.sha === r.sha ? 1 : 0);
+    const l = [...cs].sort((a, b) => score(b) - score(a) || b.at - a.at)[0]; const top = (l ?? r)!;
+    const b: GitBranch = { name, local: !!l, remote: !!r, sha: top.sha, at: top.at, subject: top.subject, ahead: l?.ahead ?? 0, behind: l?.behind ?? 0, base: name === baseName };
+    if (r) b.remoteSha = r.sha;
+    if (l) b.node = l.node;
+    if (cs.length > 1) b.copies = cs.map(c => ({ node: c.node, sha: c.sha, at: c.at, ahead: c.ahead, behind: c.behind }));
+    return b;
+  }).sort((a, b) => (a.base ? -1 : b.base ? 1 : b.at - a.at));
+  // commits: « sur une branche locale » (local) ou « sur origin » (vu par un serveur dont le fetch vient de réussir)
+  const by = new Map<string, Omit<GitCommit, 'pushed'>>(); const localOn = new Map<string, string[]>(); const onOrigin = new Set<string>();
+  for (const p of parts) {
+    const un = p.raw.un;
+    for (const c of p.raw.commits) { if (!by.has(c.sha)) by.set(c.sha, c); if (!un.has(c.sha) && !p.raw.warn) onOrigin.add(c.sha); }
+    for (const s of un) localOn.set(s, [...(localOn.get(s) ?? []), p.node]);
+  }
+  const list = parts.length > 1 ? topoOrder([...by.values()]).slice(0, COMMITS_MAX) : [...by.values()];
+  const commits: GitCommit[] = list.map(c => {
+    const on = onOrigin.has(c.sha) ? undefined : localOn.get(c.sha);
+    return on ? { ...c, pushed: false, nodes: on } : { ...c, pushed: true };
+  });
+  const warns = [...parts.filter(p => p.raw.warn).map(p => (multi ? `${p.node} : ${p.raw.warn}` : p.raw.warn!)), ...extra];
+  return { node: first.node, nodes: parts.map(p => p.node), base: first.raw.base, warn: warns.length ? warns.join('\n') : null, branches, commits };
+}
+
+/** Sortie de « git.sh graph » d'un serveur → branches (locales et origin fusionnées par nom) et commits (poussés ou non). */
+export function parseGraph(out: string): Omit<GitGraph, 'node' | 'nodes' | 'at'> {
+  const { base, warn, branches, commits } = combine([{ node: '', raw: parseRaw(out) }]);
+  // sans serveur connu ici: ni node sur les branches ni nodes sur les commits (GitView les met)
+  return { base, warn, branches: branches.map(({ node: _n, ...b }) => b), commits: commits.map(({ nodes: _n, ...c }) => c) };
+}
+
+/** Sortie de « git.sh diff » → fichiers (+/−) et patch unifié. */
+export function parseDiff(out: string) {
+  const i = out.indexOf('\n#patch\n'); const head = i >= 0 ? out.slice(0, i) : out; const patch = i >= 0 ? out.slice(i + 8) : '';
+  const [meta = '', list] = head.split('#files\n');
+  const range = /^#range (.+)$/m.exec(meta)?.[1] ?? '';
+  const all = list?.split('\n').filter(Boolean).map(l => { const [a, d, ...p] = l.split('\t'); return { path: p.join('\t'), add: a === '-' ? null : Number(a), del: d === '-' ? null : Number(d) }; }) ?? [];
+  // git.sh dit lui-même si le patch est coupé (« #cut 1 »: il en a lu plus de 600 000 octets). Sans ce mot (ancien git.sh),
+  // repli sur les octets du texte décodé: un patch accentué coupé fait moins de 600 000 caractères
+  const cut = /^#cut ([01])$/m.exec(meta);
+  return { range, files: all.slice(0, FILES_MAX), patch, truncated: all.length > FILES_MAX || (cut ? cut[1] === '1' : Buffer.byteLength(patch) >= PATCH_MAX) };
+}
+
+/** waitMs: délai d'un serveur parmi plusieurs pour son arbre (GRAPH_WAIT_MS; plus court dans les tests) */
+interface Opts { transport: Transport; nodes: () => NodeConf[]; db: Db; log: (m: string) => void; devServers: (project: string) => string[]; waitMs?: number }
+
+// « branche X absente de ce serveur » (push), « dépôt X absent de ce serveur »: essayer le serveur suivant qui peut l'avoir
+const ABSENT = /absente? de ce serveur/;
+
+export class GitView {
+  private o: Opts; private cache = new Map<string, GitGraph>(); private inflight = new Map<string, Promise<GitGraph>>();
+  /** Génération de l'arbre par projet: une lecture partie avant un changement (branche, push, commit) n'est pas gardée. */
+  private gen = new Map<string, number>();
+  /** Dernier arbre lu par projet, même vidé du cache: qui a quelle branche en local (push et diff d'une branche) */
+  private last = new Map<string, GitGraph>();
+  constructor(o: Opts) { this.o = o; }
+  private invalidate(project: string) { this.cache.delete(project); this.inflight.delete(project); this.gen.set(project, (this.gen.get(project) ?? 0) + 1); }
+  private agents() { return this.o.nodes().filter(n => !(n.caps.length && n.caps.every(c => c === 'docker'))); }
+  /** Dernière santé de chaque serveur: dépôts clonés (repos) et état (state: down = hors ligne au dernier contrôle). */
+  private health() {
+    return new Map(this.o.db.all<{ id: string; state: string | null; last_health: string | null }>('SELECT id, state, last_health FROM nodes').map(r => {
+      let j: any = {}; try { j = JSON.parse(r.last_health ?? '{}'); } catch { /* illisible */ } return [r.id, { repos: (j?.repos ?? {}) as Record<string, string>, state: r.state }];
+    }));
+  }
+
+  /** Le serveur qui sert de référence Git pour le projet: un serveur DEV qui a le dépôt, sinon n'importe lequel qui l'a. */
+  nodeFor(project: string): NodeConf {
+    if (!PROJECT_RE.test(project)) throw new Error('projet invalide');
+    const health = this.health();
+    const hasRepo = (n: NodeConf) => health.get(n.id)?.repos[project] === 'ok';
+    const agents = this.agents();
+    const pref = this.o.devServers(project);
+    const pick = agents.find(n => pref.includes(n.id) && hasRepo(n)) ?? agents.find(hasRepo) ?? agents.find(n => pref.includes(n.id)) ?? agents[0];
+    if (!pick) throw new Error('aucun serveur d\'agents');
+    return pick;
+  }
+  /** Les serveurs dont l'arbre est lu: la référence, puis chaque autre serveur d'agents qui a cloné le dépôt (dernière
+   *  santé: « ok », ou « ko » quand origin n'y répond pas): une branche jamais poussée n'existe que sur le serveur de
+   *  l'agent qui l'a travaillée. down: ceux que la dernière santé dit hors ligne (pas attendus, signalés). */
+  sources(project: string): { read: NodeConf[]; down: NodeConf[] } {
+    const ref = this.nodeFor(project); const health = this.health();
+    const cloned = (n: NodeConf) => ['ok', 'ko'].includes(health.get(n.id)?.repos[project] ?? '');
+    const all = [ref, ...this.agents().filter(n => n.id !== ref.id && cloned(n))];
+    const down = all.length > 1 ? all.filter(n => health.get(n.id)?.state === 'down') : [];
+    const read = all.filter(n => !down.includes(n));
+    return read.length ? { read, down } : { read: all, down: [] };
+  }
+  private async exec(n: NodeConf, cmd: string, stdin?: string) {
+    const r = await this.o.transport.exec(n, cmd, stdin);
+    // la raison, pas un conseil de git (« hint: See the 'Note about fast-forwards'… »: un ancien git.sh le laissait en dernier)
+    const why = (s: string) => lastLine(s.split('\n').filter(l => !/^hint:/.test(l)).join('\n'));
+    if (r.code !== 0) throw new Error(why(r.stderr) || why(r.stdout) || `${cmd.split(' ')[0]} : échec`);
+    return r.stdout;
+  }
+  /** L'arbre d'un serveur. wait: au-delà, « ne répond pas » (plusieurs serveurs: les autres ne l'attendent pas). */
+  private async read(n: NodeConf, project: string, wait = 0): Promise<RawGraph> {
+    const p = this.exec(n, `git-graph ${project}`).then(parseRaw);
+    if (!wait) return p;
+    let t: NodeJS.Timeout | undefined;
+    const late = new Promise<never>((_, rej) => { t = setTimeout(() => rej(new Error(`pas de réponse en ${wait / 1000} s`)), wait); t.unref?.(); });
+    try { return await Promise.race([p, late]); } finally { clearTimeout(t); }
+  }
+
+  /** L'arbre Git du projet. Plusieurs serveurs d'agents ont le dépôt: tous lus en même temps et fusionnés (combine); un
+   *  serveur qui ne répond pas est signalé (warn), les autres sont montrés. */
+  async graph(project: string, force = false): Promise<GitGraph> {
+    const hit = this.cache.get(project);
+    if (!force && hit && Date.now() - hit.at < 15_000) return hit;
+    const run = this.inflight.get(project); if (run) return run;   // lecture déjà en route depuis le dernier changement: partagée
+    const g0 = this.gen.get(project) ?? 0;
+    const p: Promise<GitGraph> = (async () => {
+      const { read, down } = this.sources(project); const multi = read.length > 1;
+      const res = await Promise.all(read.map(n => this.read(n, project, multi ? this.o.waitMs ?? GRAPH_WAIT_MS : 0).then(raw => ({ n, raw, e: null }), (e: Error) => ({ n, raw: null, e }))));
+      const ok = res.filter(x => x.raw).map(x => ({ node: x.n.id, raw: x.raw! }));
+      if (!ok.length) throw res[0]!.e!;
+      const extra = [...res.filter(x => x.e).map(x => `${x.n.id} ne répond pas (${x.e!.message}) : ses branches locales ne sont pas montrées`),
+        ...down.map(n => `${n.id} hors ligne : ses branches locales ne sont pas montrées`)];
+      const g: GitGraph = { at: Date.now(), ...combine(ok, extra) };
+      // périmée avant d'arriver (branche, push, commit entre-temps): ni gardée, ni prise pour savoir qui a quelle branche
+      const fresh = (this.gen.get(project) ?? 0) === g0;
+      if (fresh || !this.last.has(project)) this.last.set(project, g);
+      if (fresh) this.cache.set(project, g);
+      return g;
+    })().finally(() => { if (this.inflight.get(project) === p) this.inflight.delete(project); });
+    this.inflight.set(project, p); return p;
+  }
+  /** Les serveurs à essayer pour une branche (push, diff), chacun une fois:
+   *  1. nodeId, le serveur demandé (la copie choisie dans l'interface, ou l'espace de travail de la tâche): toujours le
+   *     premier, même quand le dernier arbre lu (peut-être périmé: un agent a commité depuis) dit qu'il n'a rien à pousser;
+   *  2. les copies qui ont des commits pas encore poussés d'après le dernier arbre (celle qu'il montre d'abord);
+   *  3. les autres copies locales, puis la référence et les autres serveurs qui ont le dépôt.
+   *  asked: nodeId quand c'est un serveur d'agents connu; ahead: les serveurs du 2. */
+  private candidates(project: string, branch: string, nodeId?: string | null): { list: NodeConf[]; asked: string | null; ahead: Set<string> } {
+    const agents = this.agents(); const list: NodeConf[] = [];
+    const add = (id?: string | null) => { const n = id ? agents.find(x => x.id === id) : undefined; if (n && !list.includes(n)) list.push(n); };
+    const b = this.last.get(project)?.branches.find(x => x.name === branch);
+    const cs = !b?.local ? [] : b.copies ?? (b.node ? [{ node: b.node, ahead: b.ahead }] : []);
+    const ahead = cs.filter(c => c.ahead > 0).sort((x, y) => Number(y.node === b!.node) - Number(x.node === b!.node) || y.ahead - x.ahead).map(c => c.node);
+    add(nodeId); const asked = list[0]?.id ?? null;
+    ahead.forEach(add); add(b?.local ? b.node : null); cs.forEach(c => add(c.node));
+    for (const n of this.sources(project).read) add(n.id);
+    return { list, asked, ahead: new Set(ahead) };
+  }
+  /** Changements d'une branche. nodeId: le serveur de la copie demandée (sa copie locale peut être en avance sur origin);
+   *  s'il ne l'a pas ou ne répond pas, un serveur qui l'a en local, puis la référence (qui lit aussi origin). */
+  async diff(project: string, branch: string, nodeId?: string | null) {
+    if (!okBranch(branch)) throw new Error('branche invalide');
+    const ref = this.nodeFor(project); const errs = new Map<string, Error>();
+    for (const n of this.candidates(project, branch, nodeId).list) {
+      try { return { node: n.id, branch, ...parseDiff(await this.exec(n, `git-diff ${project} ${branch}`)) }; } catch (e) { errs.set(n.id, e as Error); }
+    }
+    throw errs.get(ref.id) ?? [...errs.values()][0] ?? new Error('aucun serveur d\'agents');
+  }
+  async createBranch(project: string, branch: string) {
+    if (!okBranch(branch) || /^(main|master|HEAD)$/.test(branch)) throw new Error('nom de branche invalide');
+    const n = this.nodeFor(project); await this.exec(n, `git-branch ${project} ${branch}`);
+    this.invalidate(project); this.o.log(`branche ${branch} créée sur ${n.id} (${project})`);
+    return { node: n.id, branch };
+  }
+  /** Pousse une branche depuis le serveur qui l'a: nodeId (la copie choisie dans l'interface, ou l'espace de travail de la
+   *  tâche) d'abord, toujours; sinon les copies que le dernier arbre dit en avance, les autres copies, la référence.
+   *  - branche absente de ce serveur: le suivant (jamais après un push refusé);
+   *  - rien à pousser d'ici (git.sh: « changed »: false, déjà sur origin): le serveur demandé le dit (upToDate), sans
+   *    pousser la copie d'un autre; sans serveur demandé, la copie suivante que l'arbre dit en avance (arbre périmé);
+   *  - ancien git.sh (sans « changed »): le premier push réussi fait foi. */
+  async push(project: string, branch: string, nodeId?: string | null): Promise<{ node: string; branch: string; pushed: true; upToDate?: true }> {
+    if (/^(main|master)$/.test(branch)) throw new Error('pas de push direct sur main : ouvre une pull request');
+    if (!okBranch(branch)) throw new Error('nom de branche refusé par le hub (lettres, chiffres et « . _ / - », ni origin/…, ni HEAD) : pousse-la depuis le serveur');
+    const { list, asked, ahead } = this.candidates(project, branch, nodeId);
+    const tried: string[] = []; let first: Error | null = null; let same: string | null = null;
+    for (const n of list) {
+      if (same && !ahead.has(n.id)) continue;
+      let out: string;
+      try { out = await this.exec(n, `git-push ${project} ${branch}`); } catch (e) {
+        const err = e as Error;
+        if (ABSENT.test(err.message)) { first ??= err; tried.push(n.id); continue; }
+        // une copie déjà sur origin, puis celle d'un autre serveur qui ne passe pas: les deux sont dites
+        if (same) { this.invalidate(project); throw new Error(`rien à pousser depuis ${same} (déjà sur origin) ; depuis ${n.id} : ${err.message}`); }
+        throw err;
+      }
+      let j: { changed?: unknown } = {}; try { j = JSON.parse(lastLine(out)); } catch { /* ancien git.sh: pas de « changed » */ }
+      if (j.changed === false) { same ??= n.id; if (n.id === asked) break; continue; }
+      this.invalidate(project); this.o.log(`branche ${branch} poussée depuis ${n.id} (${project})`);
+      return { node: n.id, branch, pushed: true };
+    }
+    if (same) { this.invalidate(project); this.o.log(`branche ${branch} déjà à jour sur origin depuis ${same} (${project})`); return { node: same, branch, pushed: true, upToDate: true }; }
+    throw tried.length > 1 ? new Error(`branche ${branch} absente des serveurs ${tried.join(', ')} : rien à pousser`) : (first ?? new Error('aucun serveur d\'agents'));
+  }
+  async pr(project: string, branch: string, title: string, body: string) {
+    if (!okBranch(branch)) throw new Error('branche invalide');
+    const t = cut(String(title ?? '').replace(/\s+/g, ' ').trim(), 240); if (!t) throw new Error('titre requis');
+    const n = this.nodeFor(project);
+    const out = await this.exec(n, `git-pr ${project} ${branch}`, JSON.stringify({ title: t, body: cut(String(body ?? ''), 16_000) }));
+    const url = /https?:\/\/\S+\/pull\/\d+/.exec(out)?.[0] ?? null;
+    this.o.log(`pull request ${url ?? ''} ouverte pour ${branch} (${project})`.replace('  ', ' '));
+    return { node: n.id, branch, url };
+  }
+  /** Commit de tout l'espace de travail d'une session (refusé tant que l'agent y travaille). */
+  async commit(run: RunRow, message: string) {
+    // une session du même espace (reprise après une réponse, discussion, relance) tourne: elle écrit peut-être encore
+    const g = run.wt_owner ?? run.id;
+    if (['pending', 'starting', 'running'].includes(run.state) || this.o.db.get(`SELECT 1 FROM runs WHERE (id=? OR wt_owner=?) AND state IN ('pending','starting','running')`, g, g))
+      throw new Error('l\'agent travaille encore dans cet espace : attends qu\'il ait fini');
+    const n = this.o.nodes().find(x => x.id === run.node_id); if (!n) throw new Error('serveur de la session inconnu');
+    const msg = cut(String(message ?? '').trim(), 2000); if (!msg) throw new Error('message requis');
+    const out = await this.exec(n, `commit ${run.id}`, msg);
+    let j: { committed?: boolean; sha?: string; reason?: string } = {}; try { j = JSON.parse(lastLine(out)); } catch { /* sortie illisible */ }
+    this.invalidate(run.repo);
+    if (j.committed) this.o.log(`commit ${j.sha} dans la branche ${run.branch} (${run.repo})`);
+    return { committed: !!j.committed, sha: j.sha ?? null, reason: j.reason ?? null, branch: run.branch };
+  }
+}

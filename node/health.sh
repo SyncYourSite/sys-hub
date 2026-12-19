@@ -29,7 +29,9 @@ wt_list=$(ls -1 "$WORK/.wt" 2>/dev/null | grep -E '^[A-Za-z0-9_-]{8,64}$' | head
 
 repos='{}'
 for d in "$WORK"/*/; do
-  [[ -e "$d/.git" ]] || continue
+  # un clone, comme pour repo.sh: son .git est un vrai dossier. Un espace de travail d'un autre dépôt (« git worktree add
+  # ../x » fait à la main: un fichier .git) ou un .git en lien n'est pas un projet: il ne s'affiche pas dans le hub
+  [[ -d "$d/.git" && ! -L "${d%/}/.git" ]] || continue
   n=$(basename "$d")
   if to 10 git -C "$d" ls-remote --heads origin >/dev/null 2>&1; then s=ok; else s=ko; fi
   repos=$(jq -c --arg n "$n" --arg s "$s" '.[$n]=$s' <<<"$repos")

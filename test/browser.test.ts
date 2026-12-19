@@ -52,9 +52,11 @@ describe('navigateur de test (VM Docker, faux docker)', () => {
       assert.equal(b.run(['browser-start', 'p_x;ls', 'r_bbbbbb222222']).status, 1);
       assert.equal(b.run(['browser-start', 'p_aaaaaa111111', '../r_b']).status, 1);
       assert.equal(b.run(['browser-pipe', 'r_b b']).status, 1);
-      // workflow fini: le nettoyeur supprime le navigateur avec le reste (et son jeton)
+      // workflow fini: le nettoyeur supprime le navigateur avec le reste (et son jeton), et l'image d'une version précédente
+      const d0 = b.docker(); d0.images.push('syshub/browser:000000000000'); writeFileSync(join(b.st, 'docker.json'), JSON.stringify(d0));
       b.run(['active'], JSON.stringify({ owners: [] }), { HUB_DOCKER_GRACE: '0' });
       assert.equal(b.docker().containers.length, 0); assert.ok(!existsSync(tf), 'jeton supprimé avec le conteneur');
+      assert.deepEqual(b.docker().images, [tag], 'ancienne image du navigateur supprimée, image actuelle gardée');
     } finally { b.done(); }
   });
 
@@ -143,12 +145,13 @@ describe('navigateur de test (VM Docker, faux docker)', () => {
       await fetch(`${base}/input?t=${tok}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ t: 'nav', url: 'about:blank' }) });
       const ws = (await (await fetch(`http://127.0.0.1:${cdp}/json/version`)).json()).webSocketDebuggerUrl as string;
       const sock = new WebSocket(ws); await new Promise(r => { sock.onopen = r; });
-      sock.send(JSON.stringify({ id: 1, method: 'Target.createTarget', params: { url: 'data:text/html,<h1 style="font-size:80px">Bonjour</h1>' } }));
+      sock.send(JSON.stringify({ id: 1, method: 'Target.createTarget', params: { url: 'data:text/html,<title>Page de test</title><h1 style="font-size:80px">Bonjour</h1>' } }));
       const deadline = Date.now() + 15_000;
       const seen = () => { const i = buf.indexOf('event: page\ndata: {"url":"data:text/html'); return i >= 0 && buf.indexOf('event: frame\ndata: {"d":"/9j/', i) > i; };
       while (!seen() && Date.now() < deadline) { const { value, done } = await rd.read(); if (done) break; buf += Buffer.from(value!).toString(); }
       sock.close(); ac.abort();
       assert.ok(seen(), 'la visionneuse suit le nouvel onglet et envoie son image (JPEG)');
+      await waitFor(async () => (await (await fetch(`${base}/state?t=${tok}`)).json()).title === 'Page de test', 10_000, 'titre de la page relu au chargement');
     } finally { v.kill('SIGTERM'); await sleep(300); }
   });
 });

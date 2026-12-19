@@ -1,0 +1,63 @@
+# SyS Hub with Docker Compose. Guide: docs/deploy.md (English) · docs/deploy.fr.md (français).
+#
+#   cp .env.example .env && chmod 600 .env     then set HUB_TOKEN in .env (openssl rand -hex 32)
+#   docker compose up -d --build               then open http://127.0.0.1:8790 and paste the token
+#
+# The demo (fake agents, no .env, no account) has its own file and its own Compose project, so that removing it can
+# never remove the hub or its volumes:
+#   docker compose -f compose.demo.yaml up
+#
+# Ports are published on 127.0.0.1 only. To reach the hub from another computer, put HTTPS in front of it
+# (compose.override.example.yaml). Never publish the hub's own port on a public address.
+
+name: sys-hub
+
+services:
+  hub:
+    build:
+      context: .
+      target: hub
+    image: sys-hub:local
+    # No image is published yet, so Compose builds it from this folder: start with "docker compose up -d --build". Without
+    # --build, the very first "up" looks on Docker Hub, prints "pull access denied", then builds it anyway.
+    # Not "pull_policy: build": "docker compose run" would then rebuild each time and print the build log on its output,
+    # which breaks the backups piped from it (docs/deploy.md, section 7).
+    # A published image would replace the build and image keys above:
+    # image: ghcr.io/syncyoursite/sys-hub:latest
+    env_file: .env
+    environment:
+      # Fixed inside the container (the volumes and the published port depend on them): .env cannot change these.
+      HUB_HOST: 0.0.0.0
+      HUB_PORT: "8790"
+      HUB_DATA: /data
+      HUB_BRAINS: /brains
+      # Required: without it, Compose stops before it starts anything.
+      HUB_TOKEN: "${HUB_TOKEN:?set it in .env (cp .env.example .env && chmod 600 .env, then generate one with openssl rand -hex 32), see docs/deploy.md. The demo needs no token: docker compose -f compose.demo.yaml up}"
+    ports:
+      - "127.0.0.1:${HUB_PORT_PUBLISHED:-8790}:8790"
+    volumes:
+      - hub-data:/data        # SQLite database, the hub's key for each machine, known_hosts, uploads, task files
+      - hub-brains:/brains    # the Brains: a Git clone of your Brains repository
+      - hub-home:/home/node   # ~/.ssh: the Brains deploy key and github.com's host key
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    restart: unless-stopped
+    stop_grace_period: 30s
+    # Health check: built into the image (GET /healthz every 15 s).
+    # Your ssh-agent for the setup wizard: see compose.override.example.yaml.
+
+volumes:
+  hub-data:
+  hub-brains:
+  hub-home:

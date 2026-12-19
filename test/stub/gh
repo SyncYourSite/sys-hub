@@ -24,5 +24,7 @@ case "${1:-} ${2:-}" in
   "repo list") [[ -f "$D/hosts" ]] || exit 1
     echo '[{"nameWithOwner":"octo-stub/site-vitrine","description":"Site","isPrivate":false,"updatedAt":"2026-12-01T10:00:00Z"},{"nameWithOwner":"octo-stub/api","description":"API privée","isPrivate":true,"updatedAt":"2026-11-01T10:00:00Z"}]' ;;
   "repo view") [[ -f "$D/hosts" && "${3:-}" == octo-stub/* ]] ;;
+  "pr create") [[ -f "$D/hosts" ]] || { echo "To get started with GitHub CLI, please run:  gh auth login" >&2; exit 4; }
+    printf '%s\n' "$*" >>"$D/pr-calls"; echo "https://github.com/octo-stub/demo/pull/1" ;;
   *) echo "gh (stub): commande non simulée: $*" >&2; exit 2 ;;
 esac

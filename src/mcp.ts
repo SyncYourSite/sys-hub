@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { parse as parseYaml, stringify as yamlStringify } from 'yaml';
+import { parse as parseYaml, parseDocument, stringify as yamlStringify } from 'yaml';
 import type { Db } from './db.ts';
 import type { Transport } from './transport.ts';
 import type { NodeConf } from './types.ts';
@@ -203,6 +203,31 @@ export class McpSync extends EventEmitter {
       .map(([n]) => n);
   }
 
+  /** Parmi ces serveurs MCP, ceux qui sont vraiment installés sur la machine (config ciblée et appliquée « ok »). */
+  availableFor(nodeId: string, names: string[]): string[] {
+    if (!this.valid || !names.length) return [];
+    const st = this.nodeState(nodeId); if (!st || st.hash !== this.expected(nodeId).hash) return [];
+    return names.filter(n => { const s = this.cur.servers[n]; return !!s && (!s.nodes || s.nodes.includes(nodeId)) && st.servers[n] === 'ok'; });
+  }
+
+  /** Sur quelles machines un serveur MCP est installé (null = toutes). Le fichier garde ses commentaires. */
+  async setNodes(name: string, nodes: string[] | null) {
+    if (!this.cur.exists) return { errors: ['pas encore de config MCP (page Connexions)'], warnings: [] };
+    const doc = parseDocument(this.cur.yaml);
+    if (!doc.hasIn(['servers', name])) return { errors: [`serveur MCP inconnu: ${name}`], warnings: [] };
+    if (nodes === null) doc.deleteIn(['servers', name, 'nodes']); else doc.setIn(['servers', name, 'nodes'], doc.createNode([...new Set(nodes)]));
+    return this.put(String(doc));
+  }
+  /** Ajoute un serveur du catalogue (Xcode, simulateur iOS, navigateur…), sur les machines choisies seulement. */
+  async addPreset(key: string, nodes: string[]) {
+    const p = Object.hasOwn(MCP_CATALOG, key) ? MCP_CATALOG[key] : undefined; if (!p) return { errors: [`modèle MCP inconnu: ${key}`], warnings: [] };
+    const doc = parseDocument(this.cur.exists && this.cur.yaml.trim() ? this.cur.yaml : mcpTemplate());
+    if (!doc.has('servers') || !doc.get('servers')) doc.set('servers', doc.createNode({}));
+    if (doc.hasIn(['servers', key])) return this.setNodes(key, nodes.length ? nodes : null);
+    doc.setIn(['servers', key], doc.createNode({ ...p.server, default: false, ...(nodes.length ? { nodes } : {}), note: p.note }));
+    return this.put(String(doc));
+  }
+
   /** Envoie la config à une machine et mémorise ce qu'elle en a retenu. Les envois sur une même machine sont sérialisés:
    *  un envoi demandé pendant un autre repart ensuite avec la config la plus récente (jamais de résultat périmé renvoyé). */
   push(nodeId: string): Promise<McpNodeState> {
@@ -284,6 +309,15 @@ export class McpSync extends EventEmitter {
     return { exists: this.cur.exists, valid: this.valid, errors: this.cur.errors, warnings: this.cur.warnings, yaml: this.cur.yaml, servers: this.cur.servers, nodes };
   }
 }
+
+/** Serveurs MCP prêts à l'emploi (page Réglages du projet → Outils & MCP). Chaque machine doit encore les autoriser dans
+ *  ~/hub/mcp.allow (ligne indiquée dans « allow »): elle garde le dernier mot. */
+export const MCP_CATALOG: Record<string, { label: string; note: string; allow: string; needs?: string; server: McpServer }> = {
+  xcode: { label: 'Xcode (XcodeBuildMCP)', note: 'compiler, lancer et tester une app iOS ou macOS dans le simulateur', allow: 'xcode cmd npx', needs: 'un Mac avec Xcode et Node.js', server: { command: 'npx', args: ['-y', 'xcodebuildmcp@2.7.0', 'mcp'] } },   // 2.x: serveur MCP seulement avec « mcp »
+  'ios-sim': { label: 'Simulateur iOS', note: 'démarrer un simulateur, installer l\'app, toucher l\'écran, faire des captures', allow: 'ios-sim cmd npx', needs: 'un Mac avec Xcode et Node.js', server: { command: 'npx', args: ['-y', 'ios-simulator-mcp@2.2.1'] } },
+  playwright: { label: 'Navigateur (Playwright)', note: 'ouvrir et tester l\'application dans un navigateur', allow: 'playwright cmd npx', needs: 'Node.js', server: { command: 'npx', args: ['-y', '@playwright/mcp@0.0.87'] } },
+  context7: { label: 'Documentation à jour (Context7)', note: 'la documentation récente des bibliothèques utilisées', allow: 'context7 cmd npx', needs: 'Node.js', server: { command: 'npx', args: ['-y', '@upstash/context7-mcp@4.9.14'] } },
+};
 
 export const mcpTemplate = (servers: Record<string, McpServer> = { brains: { preset: 'brains', default: true } }) =>
   `# Config MCP — faite une fois ici, appliquée automatiquement sur toutes les machines par le hub.\n# Aucun secret: seulement des références \${NOM}, résolues avec ~/hub/mcp.env sur chaque machine.\n${yamlStringify({ version: 1, servers })}`;

@@ -12,6 +12,8 @@ export interface SandboxOpts {
   nodes?: { id: string; caps: string[]; max_parallel?: number }[];
   repos?: string[];
   pollMs?: number;
+  /** variables en plus pour les nœuds (ex. STUB_ECHO=0 dans la démo) */
+  env?: Record<string, string>;
 }
 export interface Sandbox {
   root: string; brains: string; data: string; stubState: string; stubLog: string; cfg: HubConfig;
@@ -52,7 +54,9 @@ export function buildSandbox(o: SandboxOpts = {}): Sandbox {
       id: n.id, caps: n.caps, max_parallel: n.max_parallel ?? 2,
       local: {
         hub_home, work_home, brains_home: brains, path_prepend: join(PKG_ROOT, 'test', 'stub'),
-        env: { ...GIT_ENV, HUB_LOGIN_NOPTY: '1', STUB_STATE: stubState, STUB_LOG: stubLog, CLAUDE_HOME_DIR: join(root, 'nodes', n.id, 'claude-home'), HUB_VSCODE_DATA: join(root, 'nodes', n.id, 'vscode-data'), GIT_CLONE_PREFIX: `${join(root, 'origin')}/` },
+        // CLAUDE_CONFIG_DIR: sessions de claude (faux claude, reprise des sessions par run.sh) dans le bac à sable, jamais
+        // dans le vrai ~/.claude de la machine qui fait tourner les tests ou la démo
+        env: { ...GIT_ENV, ...(o.env ?? {}), HUB_LOGIN_NOPTY: '1', STUB_STATE: stubState, STUB_LOG: stubLog, CLAUDE_HOME_DIR: join(root, 'nodes', n.id, 'claude-home'), CLAUDE_CONFIG_DIR: join(root, 'nodes', n.id, 'claude-config'), HUB_VSCODE_DATA: join(root, 'nodes', n.id, 'vscode-data'), GIT_CLONE_PREFIX: `${join(root, 'origin')}/` },
       },
     };
   });

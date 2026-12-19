@@ -185,8 +185,21 @@ export interface SetupDeps {
   brainsRepo?: string; owners?: string[];
 }
 
+const DOCKER_CLIENT = `if as_agent 'command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1'; then echo client=présent; exit 0; fi
+pre=0; command -v docker >/dev/null 2>&1 && pre=1
+command -v apt-get >/dev/null 2>&1 || { echo "apt-get absent : installe le client docker et son plugin compose sur cette machine" >&2; exit 3; }
+sudo -n apt-get update -qq
+sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends docker.io docker-compose-v2 docker-buildx >/dev/null
+if [ "$pre" = 0 ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then sudo -n systemctl disable --now docker.socket docker.service containerd.service >/dev/null 2>&1 || true; fi
+as_agent 'docker compose version >/dev/null 2>&1' || { echo "docker compose introuvable après l'installation" >&2; exit 4; }
+echo client=installé`;
+
+type Cloned = Awaited<ReturnType<SetupDeps['clone']>>;
 export class SetupEngine extends EventEmitter {
   private d: SetupDeps; private running = new Set<string>();
+  /** Un projet supprimé dans le hub, ajouté de nouveau par l'étape « Dépôts du projet » (src/projectdel.ts s'y branche): une
+   *  suppression de sa copie déjà en route est attendue avant de cloner, puis le projet n'est plus caché. Sans lui: le clonage. */
+  readd: (name: string, clone: () => Promise<Cloned>) => Promise<Cloned> = (_name, clone) => clone();
   constructor(d: SetupDeps) { super(); this.d = d; }
 
   private get knownHosts() { return join(this.d.data, 'known_hosts'); }
@@ -212,6 +225,16 @@ export class SetupEngine extends EventEmitter {
       '  IdentitiesOnly yes', `  UserKnownHostsFile ${q(this.knownHosts)}`, '  StrictHostKeyChecking yes', '  ForwardAgent no', ''].join('\n'));
     mkdirSync(dirname(this.vscodeConfig), { recursive: true, mode: 0o700 });
     writeFileSync(this.vscodeConfig, `# Écrit par sys-hub: machines ouvrables dans VS Code (Remote-SSH). Régénéré à chaque activation.\n\n${blocks.join('\n')}`);
+  }
+  /** Machine de dev: le client docker et son plugin compose, pour joindre la VM Docker. Pas de démon local: s'il est installé ici
+   *  (paquet docker.io), il est arrêté et désactivé, les conteneurs tournent sur la VM. Une machine qui avait déjà docker n'est pas touchée. */
+  async dockerClient(id: string): Promise<{ installed: boolean }> {
+    const node = this.d.nodes().find(n => n.id === id); if (!node) throw new Error('machine inconnue');
+    const r = await this.adminRun(node, DOCKER_CLIENT, { timeoutMs: 900_000 });
+    if (r.code !== 0) throw new Error(`client docker non installé sur ${id} : ${(r.stderr + r.stdout).trim().split('\n').filter(Boolean).pop() ?? `code ${r.code}`}`);
+    const installed = /^client=installé$/m.test(r.stdout);
+    if (installed) this.d.log(id, 'info', 'client docker et compose installés (démon local désactivé : les conteneurs tournent sur la VM Docker)');
+    return { installed };
   }
   async enableVscode(id: string) {
     const node = this.d.nodes().find(n => n.id === id); if (!node) throw new Error('machine inconnue');
@@ -497,8 +520,12 @@ ${gitHost ? `echo gitfp="$(ssh-keygen -F ${gitHost} 2>/dev/null | grep -v "^#" |
         const done: string[] = [];
         for (const slug of repos) {
           const name = slug.split('/')[1]!;
-          const r: { state?: string; error?: string } = await this.d.clone(id, name, slug).catch(e => ({ error: (e as Error).message }));
+          // un projet supprimé dans le hub, ajouté de nouveau ici: plus caché, sa copie gardée (readd, src/projectdel.ts)
+          const r: { state?: string; error?: string; busy?: boolean } = await this.readd(name, () => this.d.clone(id, name, slug))
+            .catch(e => ({ error: (e as Error).message, busy: (e as { status?: number }).status === 409 }));
           if (r.state === 'cloned' || r.state === 'exists') { done.push(`${slug} (${r.state === 'cloned' ? 'cloné' : 'déjà là'})`); continue; }
+          // sa suppression est en cours dans le hub: ni un problème d'accès, ni un échec muet
+          if (r.busy) return { state: 'manual', detail: `${slug} : ${r.error}`, data: { slug } };
           if (/non autorise/.test(r.error ?? '')) return { state: 'manual', detail: `Le propriétaire de ${slug} n'est pas autorisé sur cette machine: ajoute-le aux propriétaires GitHub autorisés puis relance.`, data: { needs: 'owners', slug } };
           return { state: 'manual', detail: `${slug}: la machine n'arrive pas à cloner (accès Git de la machine ? clé de déploiement ?). Ajoute sa clé à ce dépôt (lecture) puis relance.${r.error ? ' ' + r.error.slice(0, 160) : ''}`, data: { needs: 'repo_access', slug } };
         }

@@ -15,17 +15,36 @@ const ID = '[A-Za-z0-9_-]{8,64}';
 const NAME = '[A-Za-z0-9][A-Za-z0-9._-]*';
 // Défense en profondeur: le hub n'envoie que ces commandes (entry.sh les revalide côté nœud).
 const WHITELIST = [
-  new RegExp(`^(start|status|cancel|push|cleanup|preview-http) ${ID}$`),
+  new RegExp(`^(start|status|cancel|push|cleanup|preview-http|commit) ${ID}$`),
+  // Git d'un projet (arbre, diff, nouvelle branche, push, pull request): nom de dépôt puis nom de branche sans « .. »
+  new RegExp(`^git-graph ${NAME}$`),
+  // ni « origin/… », « refs/… », « remotes/… », ni HEAD en composant: git.sh et entry.sh les refusent aussi
+  new RegExp(`^git-(diff|branch|push|pr) ${NAME} (?!.*\\.\\.)(?!(?:origin|refs|remotes)/)(?!(?:.*/)?HEAD(?:/|$))[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$`),
   new RegExp(`^(tail|stderr) ${ID} [0-9]+$`),
   new RegExp(`^artifact ${ID} [a-z0-9][a-z0-9._-]*$`),
+  // image jointe par l'humain (base64 sur stdin), déposée pour le prochain start du run: nom choisi par le hub
+  new RegExp(`^attach ${ID} [0-9]{1,2}-[a-z0-9]{4,16}\\.(png|jpg|gif|webp)$`),
   new RegExp(`^clone ${NAME} ${NAME}/${NAME}$`),
+  // copie d'un projet supprimé dans le hub: vérification (lecture seule) puis suppression du clone et de ses worktrees
+  new RegExp(`^repo-(check|remove) (?!.*\\.\\.)${NAME}$`),
   /^sync$/, /^health( deep)?$/, /^claude-login$/, /^vscode-(install|start|stop|status|pipe|focus|requests)$/, /^github-(install|status|login|cancel|token|logout|repos)$/,
   /^logs( [0-9]{1,3})?$/, /^mcp-apply$/, /^mcp-status$/,
-  /^docker-(active|reap|stacks|status|allow|revoke)$/, /^docker-stop [pr]_[a-z0-9]{6,40}$/, /^docker-log( [0-9]{1,4})?$/, /^docker-client-(key|config|status|remove)$/, /^docker-browser-start [pr]_[a-z0-9]{6,40} r_[a-z0-9]{6,40}$/, /^docker-browser-(pipe|stop) r_[a-z0-9]{6,40}$/, /^docker-browser-image$/,
+  /^docker-(active|reap|stacks|status|allow|revoke|watch)$/, /^docker-stop [pr]_[a-z0-9]{6,40}$/, /^docker-log( [0-9]{1,4})?$/, /^docker-client-(key|config|status|remove)$/, /^docker-browser-start [pr]_[a-z0-9]{6,40} r_[a-z0-9]{6,40}$/, /^docker-browser-(pipe|stop) r_[a-z0-9]{6,40}$/, /^docker-browser-image$/,
+  // relecture: relais HTTP vers l'application de la branche, dans un conteneur du hub sur la VM Docker
+  /^docker-http [A-Za-z0-9][A-Za-z0-9_.-]{0,127} [1-9][0-9]{0,4}$/,
 ];
 
 export function assertCommand(cmd: string): void {
   if (!WHITELIST.some(re => re.test(cmd))) throw new Error(`commande refusée par le hub: ${JSON.stringify(cmd.slice(0, 80))}`);
+}
+
+/** Copie d'un projet supprimé (src/projectdel.ts): la supprimer (gros dépôt, espaces de travail avec node_modules, disque
+ *  lent) peut durer plus que le délai du transport; la vérifier juste avant, une minute. Le hub donne les mêmes délais. */
+export const REPO_REMOVE_MS = 180_000; export const REPO_CHECK_MS = 60_000;
+const LONGER: [RegExp, number][] = [[/^repo-remove /, REPO_REMOVE_MS], [/^repo-check /, REPO_CHECK_MS]];
+/** Délai d'une commande: celui du transport, au moins le sien pour celles qui durent plus. */
+export function timeoutFor(command: string, base: number): number {
+  const x = LONGER.find(([re]) => re.test(command)); return x ? Math.max(base, x[1]) : base;
 }
 
 function collect(child: ReturnType<typeof spawn>, stdin: string | undefined, timeoutMs: number): Promise<ExecResult> {
@@ -39,6 +58,8 @@ function collect(child: ReturnType<typeof spawn>, stdin: string | undefined, tim
       clearTimeout(timer);
       resolve({ code: code ?? -1, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') });
     });
+    // une commande qui se termine sans lire son entrée (refusée par un nœud plus ancien…): EPIPE ignoré, son code fait foi
+    child.stdin!.on('error', () => {});
     if (stdin !== undefined) child.stdin!.write(stdin);
     child.stdin!.end();
   });
@@ -59,7 +80,7 @@ export class LocalTransport implements Transport {
     };
     if (l.path_prepend) env.PATH = `${l.path_prepend}:${process.env.PATH}`;
     const child = spawn('bash', [join(l.hub_home, 'bin', 'entry.sh')], { env, stdio: ['pipe', 'pipe', 'pipe'] });
-    return collect(child, stdin, this.timeoutMs);
+    return collect(child, stdin, timeoutFor(command, this.timeoutMs));
   }
   private env(node: NodeConf, command: string): NodeJS.ProcessEnv {
     const l = node.local; if (!l) throw new Error(`nœud ${node.id}: pas de configuration locale`);
@@ -123,7 +144,7 @@ export class SshTransport implements Transport {
   async exec(node: NodeConf, command: string, stdin?: string): Promise<ExecResult> {
     assertCommand(command);
     const child = spawn('ssh', this.buildArgs(node, command), { stdio: ['pipe', 'pipe', 'pipe'] });
-    return collect(child, stdin, this.o.timeoutMs ?? 60_000);
+    return collect(child, stdin, timeoutFor(command, this.o.timeoutMs ?? 60_000));
   }
   spawn(node: NodeConf, command: string): ChildProcess {
     assertCommand(command);

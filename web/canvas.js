@@ -26,8 +26,10 @@ function defaultPos(steps, edges, dx, dy) {
 }
 export const current = () => (S.snap ? { steps: S.snap.steps, edges: S.snap.spec.edges, name: S.snap.pipeline } : S.defn && S.defn.pipeline ? { steps: S.defn.pipeline.steps, edges: S.defn.pipeline.edges, name: S.defn.pipeline.name } : null);
 
-const runLabel = (r) => `${new Date(r.created_at).toLocaleString('fr-CH', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })} · ${({ running: 'en cours', waiting: 'attend ta décision', done: 'terminé', stuck: 'bloqué', cancelled: 'annulé' })[r.state] || r.state}${r.repo ? ` · ${r.repo}` : ''} · ${r.task.slice(0, 40)}`;
-export const canvasKey = () => `${S.pipelineId}|${S.runId || ''}|${S.tab}|${S.runId ? view() : ''}`;
+const runLabel = (r) => `${new Date(r.created_at).toLocaleString('fr-CH', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })} · ${({ running: 'en cours', waiting: 't\'attend', done: 'terminé', stuck: 'bloqué', cancelled: 'annulé' })[r.state] || r.state}${r.repo ? ` · ${r.repo}` : ''} · ${r.task.slice(0, 40)}`;
+// le nom du workflow en fait partie: ouvert depuis le cockpit (« Voir »), la définition arrive après le premier dessin,
+// et la liste « Lancement » n'est complète qu'avec elle
+export const canvasKey = () => `${S.pipelineId}|${S.runId || ''}|${S.tab}|${S.runId ? view() : ''}|${(S.defn && S.defn.pipeline && S.defn.pipeline.name) || ''}`;
 export function buildCanvasPage() {
   const main = $('#main'); const board = !!S.runId && view() === 'board';
   const pipes = S.state.pipelines;
@@ -35,7 +37,8 @@ export function buildCanvasPage() {
   // le projet choisi à l'étape ① est celui sur lequel travaillent les prochains lancements
   const proj = projOf(); const defRepo = (S.defn && S.defn.pipeline && S.defn.pipeline.repo) || '';
   S.repo = projects().some((p) => p.name === proj) ? proj : defRepo || proj;
-  const mine = S.state.pipelineRuns.filter((r) => S.defn && S.defn.pipeline && r.pipeline === S.defn.pipeline.name);
+  // le lancement ouvert est toujours dans la liste, même avant que la définition du workflow soit chargée
+  const mine = S.state.pipelineRuns.filter((r) => r.id === S.runId || (S.defn && S.defn.pipeline && r.pipeline === S.defn.pipeline.name));
   const rSel = h('select', { id: 'run-sel', onchange: (e) => { S.runId = e.target.value || ''; S.snap = null; S.selectedEdge = null; S.cvTarget = null; S.hooks.refresh(); } },
     h('option', { value: '', text: 'aucun : modifier le workflow', selected: !S.runId }),
     mine.map((r) => h('option', { value: r.id, selected: r.id === S.runId, text: runLabel(r) })));
@@ -329,7 +332,7 @@ function gateCard(s, prev, key, when) {
   return h('div', { class: 'gcard' },
     h('div', { class: 'q', text: 'À toi : teste le résultat, puis décide.' }),
     stepRow(1, 'Ouvre l\'application de test', h('div', { class: 'grow' },
-      h('span', { class: `gprev ${tone}`, text: prev ? `${prev.nodeId || ''} · ${ptxt}` : ptxt }),
+      h('span', { class: `gprev ${tone}`, text: prev ? `${prev.previewHost || prev.nodeId || ''} · ${ptxt}` : ptxt }),
       h('button', { class: 'primary', id: `gate-open-${s.id}`, text: 'Ouvrir la relecture', title: 'Application de test, ce que l\'agent a changé, sa liste de vérifications', onclick: open }))),
     stepRow(2, 'Suis le guide de l\'agent', h('div', { class: 'hint', text: 'Dans la relecture : ce qu\'il a changé et quoi vérifier, case par case.' })),
     stepRow(3, 'Décide', gateUI(g.id, key)));

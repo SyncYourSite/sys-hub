@@ -8,10 +8,13 @@
 #   allow|revoke  stdin: clé publique ssh-ed25519 d'une machine de dev (accès réduit à « docker system dial-stdio »)
 #   log           fin du journal du nettoyeur
 #   status        versions de docker et compose (JSON)
+#   watch         flux en direct tant que le hub lit: une ligne JSON par changement de conteneur (t:"e") et par mesure (t:"s")
 #   browser-image                  construit l'image du navigateur de test (une fois par version des fichiers)
 #   browser-start <owner> <clé>    navigateur de test d'un agent (conteneur « syshub-browser-<clé> »), idempotent
 #   browser-pipe <clé>             relie une connexion du hub à la page de visionnage du conteneur (stdin/stdout)
 #   browser-stop <clé>             supprime ce navigateur
+#   http <conteneur> <port>        relais HTTP de la relecture (requête JSON sur stdin) vers l'application, dans un conteneur du hub, par son
+#                                  adresse sur le réseau Docker: rien n'est publié sur la VM
 # Propriétaire d'un conteneur: l'étiquette syshub.owner, sinon le projet compose « hub-<propriétaire>[-…] » (le hub règle
 # COMPOSE_PROJECT_NAME pour chaque agent). Un conteneur sans propriétaire est un orphelin: la VM ne sert qu'aux agents, il
 # est supprimé aussi (étiquette syshub.keep=true pour garder un service à toi).
@@ -52,7 +55,7 @@ containers() {
       created: ((.Created // "") | sub("\\.[0-9]+"; "") | (try fromdateiso8601 catch 0)),
       project: ($l["com.docker.compose.project"] // null), service: ($l["com.docker.compose.service"] // null),
       owner: ($l["syshub.owner"] // ([($l["com.docker.compose.project"] // "") | capture("^hub-(?<o>[pr]_[a-z0-9]+)") | .o] | first)),
-      keep: ($l["syshub.keep"] == "true"), browser: ($l["syshub.browser"] // null),
+      keep: ($l["syshub.keep"] == "true"), browser: ($l["syshub.browser"] // null), app: ($l["syshub.app"] // null),
       ports: [ (.NetworkSettings.Ports // {}) | to_entries[] | select(.value != null) | .key as $k | .value[] | select(.HostIp != "::") | "\(.HostPort):\($k)" ] } ]'
 }
 
@@ -71,12 +74,22 @@ remove_group() {  # $1 = propriétaire (ou « - » pour un orphelin), $2 = raiso
     [[ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$p")" ]] && continue
     docker network ls -q --filter "label=com.docker.compose.project=$p" | while read -r x; do docker network rm "$x" >/dev/null 2>&1; done
     docker volume ls -q --filter "label=com.docker.compose.project=$p" | while read -r x; do docker volume rm -f "$x" >/dev/null 2>&1; done
+    # images construites par la pile (compose build les étiquette); les images téléchargées (nginx…) restent en cache
+    docker image ls -q --filter "label=com.docker.compose.project=$p" | sort -u | while read -r x; do docker image rm "$x" >/dev/null 2>&1; done
   done <<<"$projects"
   if [[ "$owner" =~ $OWNER_RE ]]; then                     # réseaux et volumes créés à la main avec l'étiquette du propriétaire
     docker network ls -q --filter "label=syshub.owner=$owner" | while read -r x; do docker network rm "$x" >/dev/null 2>&1; done
     docker volume ls -q --filter "label=syshub.owner=$owner" | while read -r x; do docker volume rm -f "$x" >/dev/null 2>&1; done
+    docker image ls -q --filter "label=syshub.owner=$owner" | sort -u | while read -r x; do docker image rm "$x" >/dev/null 2>&1; done
   fi
+  docker image prune -f >/dev/null 2>&1                        # couches orphelines laissées par les reconstructions
+  docker builder prune -f --filter until=24h >/dev/null 2>&1   # cache de construction de plus d'un jour
   local nm; for nm in ${names//,/ }; do [[ "$nm" == syshub-browser-* ]] && rm -f "$BDIR/${nm#syshub-browser-}.token"; done
+  if [[ ",$names" == *",syshub-browser-"* ]]; then             # anciennes images du navigateur, une fois plus aucun conteneur dessus
+    local cur; cur=$(browser_tag 2>/dev/null) || cur=""
+    [[ -n "$cur" ]] && docker image ls --filter label=syshub.browser-image=1 --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | while read -r x; do
+      [[ -n "$x" && "$x" != "$cur" ]] && docker image rm "$x" >/dev/null 2>&1; done
+  fi
   log "supprimé owner=$owner raison=\"$why\" conteneurs=$names"
   jq -nc --arg o "$owner" --arg w "$why" --arg n "$names" '{owner:$o, reason:$w, containers:($n | split(",") | map(select(length > 0)))}'
 }
@@ -161,7 +174,23 @@ browser_start() {
   jq -nc --arg n "$name" --arg t "$tok" --arg i "$tag" '{container:$n, token:$t, image:$i, created:true}'
 }
 
+# ---------- relecture: l'application de la branche, dans un conteneur ----------
+# Seulement un conteneur du hub (étiquette syshub.owner valide), en marche, sur une adresse de son réseau; la requête et la
+# réponse passent par http-relay.sh (même format que preview-http des machines).
+http_relay() {
+  local ctr="$arg" port="$arg2" info ip
+  [[ "$ctr" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || die "conteneur invalide"
+  [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || die "port invalide (1 à 65535)"
+  info=$(docker inspect --type container "$ctr" 2>/dev/null) || die "conteneur introuvable : $ctr"
+  [[ "$(jq -r '.[0].Config.Labels["syshub.owner"] // ""' <<<"$info")" =~ $OWNER_RE ]] || die "conteneur sans propriétaire du hub (étiquette syshub.owner) : refusé"
+  [[ "$(jq -r '.[0].State.Status // ""' <<<"$info")" == running ]] || die "conteneur arrêté : $ctr"
+  ip=$(jq -r '[(.[0].NetworkSettings.Networks // {})[] | .IPAddress // "" | select(length > 0)] | first // ""' <<<"$info")
+  [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || die "conteneur sans adresse sur un réseau Docker : $ctr"
+  exec "$HUB/bin/http-relay.sh" "http://$ip:$port"
+}
+
 case "$cmd" in
+  http) http_relay ;;
   browser-image) build_image ;;
   browser-start) browser_start ;;
   browser-pipe)
@@ -199,6 +228,21 @@ case "$cmd" in
     log "accès docker $([[ $cmd == allow ]] && echo donné || echo retiré): ${key##* }"
     jq -nc --arg c "$cmd" '{ok:true, action:$c}' ;;
   log) tail -n "$( [[ "$arg" =~ ^[0-9]{1,4}$ ]] && echo "$arg" || echo 200)" "$LOG" 2>/dev/null || true ;;
+  watch)
+    trap 'pkill -P $$ 2>/dev/null; exit 0' TERM HUP INT           # le hub arrête le flux: rien ne reste derrière
+    # changements de conteneurs (pas les « exec »: Playwright MCP passe par docker exec à chaque commande de l'agent)
+    docker events --format '{{json .}}' --filter type=container --filter event=create --filter event=start --filter event=die \
+        --filter event=destroy --filter event=pause --filter event=unpause --filter event=oom --filter event=health_status 2>/dev/null \
+      | jq -c --unbuffered '{t:"e", action:.Action, id:(.Actor.ID // "")[0:12], name:(.Actor.Attributes.name // ""),
+          owner:(.Actor.Attributes["syshub.owner"] // null), project:(.Actor.Attributes["com.docker.compose.project"] // null),
+          exit:(.Actor.Attributes.exitCode // null), time:.time}' &
+    # mesures: docker stats réécrit l'écran à chaque tour (séquence ESC[H): elle marque le début d'une nouvelle série
+    docker stats --format '{{json .}}' 2>/dev/null \
+      | jq -R -c --unbuffered 'capture("^(?<f>(\u001b\\[[0-9;]*[A-Za-z])*)(?<j>\\{.*\\})") | (.f | test("\u001b\\[H")) as $new | (.j | fromjson)
+          | {t:"s", new:$new, id:.ID, name:.Name, cpu:.CPUPerc, mem:.MemUsage, memp:.MemPerc, net:.NetIO, pids:.PIDs}' &
+    # le hub ferme la connexion (plus personne ne regarde): l'écriture suivante échoue, on arrête tout
+    while kill -0 %1 2>/dev/null && kill -0 %2 2>/dev/null; do sleep 1; done
+    pkill -P $$ 2>/dev/null; exit 0 ;;
   status)
     dv=$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo absent)
     cv=$(docker compose version --short 2>/dev/null || echo absent)

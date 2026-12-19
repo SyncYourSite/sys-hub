@@ -1,10 +1,11 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import type { AddressInfo } from 'node:net';
-import { readFileSync } from 'node:fs';
+import { connect, type AddressInfo } from 'node:net';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeHub, settle, waitFor, agentTask, sleep, type TestHub } from './helpers.ts';
 import { createServerFor } from '../src/server.ts';
+import { Obsidian } from '../src/obsidian.ts';
 
 async function boot(token?: string) {
   const t = makeHub({ nodes: [{ id: 'dev', caps: ['build'], max_parallel: 2 }, { id: 'qa1', caps: ['qa'], max_parallel: 2 }], token });
@@ -51,6 +52,40 @@ describe('API HTTP', () => {
     assert.equal((await fetch(c.base + '/api/reindex', { method: 'POST', headers: J(), body: '{pas json' })).status, 400);
     assert.equal((await fetch(c.base + '/api/reindex', { method: 'POST', headers: J(), body: JSON.stringify({ x: 'a'.repeat(1_100_000) }) })).status, 413);
     assert.equal((await fetch(c.base + '/api/nimporte/quoi')).status, 404);
+  });
+
+  it('en-tête Host ou adresse illisible: 400, sans jeton sur n\'importe quelle route, et le hub reste debout', async () => {
+    // fetch refuse un tel en-tête: la requête part telle quelle sur une socket
+    const raw = (target: string, host: string) => new Promise<string>((res, rej) => {
+      const s = connect(c.port, '127.0.0.1', () => s.end(`GET ${target} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`));
+      let out = ''; s.setEncoding('utf8'); s.on('data', d => { out += d; }); s.on('end', () => res(out)); s.on('error', rej);
+    });
+    for (const [target, host] of [['/healthz', 'a b'], ['/api/state', 'a b'], ['/', 'a b'], ['http://[/healthz', '127.0.0.1']]) {
+      const r = await raw(target, host);
+      assert.match(r, /^HTTP\/1\.1 400 /, `${target} (Host: ${host}) → ${r.split('\r\n')[0] || '(réponse vide : le hub est tombé)'}`);
+      assert.match(r, /x-content-type-options: nosniff/i, 'mêmes en-têtes de sécurité que les autres réponses');
+    }
+    const h = await fetch(c.base + '/healthz');
+    assert.equal(h.status, 200, 'toujours debout'); assert.deepEqual(await h.json(), { ok: true });
+  });
+
+  it('relais Obsidian (dans le processus du hub): une adresse illisible répond 400, sans jeton, et le relais reste debout', async () => {
+    // le relais seul, sans conteneur: port libre, conteneur injoignable (port 1)
+    const dir = join(c.t.sb.root, 'obs-relais'); mkdirSync(dir, { recursive: true });
+    const o = new Obsidian({ brains: dir, data: dir, hubPort: 0, proxyPort: 0, innerPort: 1, log: () => {} });
+    await (o as unknown as { serve: () => Promise<void> }).serve();
+    const port = (o as unknown as { boundPort: number }).boundPort;
+    const raw = (target: string) => new Promise<string>((res, rej) => {
+      const s = connect(port, '127.0.0.1', () => s.end(`GET ${target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`));
+      let out = ''; s.setEncoding('utf8'); s.on('data', d => { out += d; }); s.on('end', () => res(out)); s.on('error', rej);
+    });
+    try {
+      for (const target of ['http://[/x', 'http://[/?tkn=abc']) {
+        const r = await raw(target);
+        assert.match(r, /^HTTP\/1\.1 400 /, `${target} → ${r.split('\r\n')[0] || '(réponse vide : le hub est tombé)'}`);
+      }
+      assert.match(await raw('/'), /^HTTP\/1\.1 403 /, 'toujours debout: sans le jeton ni le cookie, refusé comme avant');
+    } finally { o.stopAll(); }
   });
 
   it('run ad hoc: création, fil, détail, annulation; entrées invalides refusées', async () => {

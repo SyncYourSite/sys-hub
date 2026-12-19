@@ -5,32 +5,77 @@ HUB="${HUB_HOME:-$HOME/hub}"; WORK="${WORK_HOME:-$HOME/work}"; BRAINS="${BRAINS_
 cmd="$1"; id="$2"; arg="${3:-}"; RUN="$HUB/runs/$id"
 
 wt() { cat "$RUN/wt" 2>/dev/null || true; }
-start_fail() { rm -rf "$RUN"; echo "{\"error\":\"$1\"}"; exit 65; }
+# images jointes déposées par « attach » pour ce run (hors de son dossier: start efface un dossier de run sans pid)
+STAGE="$HUB/attach/$id"
+start_fail() { rm -rf "$RUN" "$STAGE"; echo "{\"error\":\"$1\"}"; exit 65; }
 
 status() {
   [[ -d "$RUN" ]] || { echo '{"state":"unknown"}'; return; }
+  # seule la marque d'une annulation arrivée avant le start: rien n'a jamais tourné ici
+  if [[ -f "$RUN/cancel" && ! -f "$RUN/task.json" && ! -f "$RUN/pid" && ! -f "$RUN/exit_code" ]]; then echo '{"state":"unknown"}'; return; fi
   bytes=0; [[ -f "$RUN/stream.jsonl" ]] && bytes=$(wc -c <"$RUN/stream.jsonl" | tr -d ' ')
   eb=0; [[ -f "$RUN/stderr.log" ]] && eb=$(wc -c <"$RUN/stderr.log" | tr -d ' ')
+  # reprise de la session précédente (fichier écrit par start, « none » aussi si claude l'a refusée ensuite)
+  ru=""; [[ -f "$RUN/reuse" ]] && ru=$(head -c 8 "$RUN/reuse" | tr -dc 'a-z')
+  case "$ru" in ok|none) ru=",\"reuse\":\"$ru\"" ;; *) ru="" ;; esac
   # vivant AVANT de lire exit_code: le wrapper écrit exit_code puis meurt; dans l'autre ordre, un run qui finit
   # entre les deux tests passerait pour « perdu »
   alive=0; [[ -f "$RUN/pid" ]] && kill -0 "$(cat "$RUN/pid")" 2>/dev/null && alive=1
   if [[ -f "$RUN/exit_code" ]]; then
     code=$(cat "$RUN/exit_code"); [[ "$code" =~ ^[0-9]+$ ]] || code=1
     st=$([[ "$code" == 0 ]] && echo done || echo failed)
-    echo "{\"state\":\"$st\",\"exit_code\":$code,\"bytes\":$bytes,\"err_bytes\":$eb}"
+    echo "{\"state\":\"$st\",\"exit_code\":$code,\"bytes\":$bytes,\"err_bytes\":$eb$ru}"
   elif (( alive )); then
-    echo "{\"state\":\"running\",\"bytes\":$bytes,\"err_bytes\":$eb}"
+    echo "{\"state\":\"running\",\"bytes\":$bytes,\"err_bytes\":$eb$ru}"
   else
-    echo "{\"state\":\"lost\",\"bytes\":$bytes,\"err_bytes\":$eb}"
+    echo "{\"state\":\"lost\",\"bytes\":$bytes,\"err_bytes\":$eb$ru}"
   fi
+}
+
+# Reprise du contexte (décision du hub: reuse_session, la session d'un passage récent du même projet, même machine, même
+# rôle): la session est recopiée dans le dossier des sessions de claude de CE worktree, puis continuée en copie
+# (--fork-session) avec un court préambule en tête de la consigne. La copie reste après la session (une session copiée
+# peut encore avoir besoin de sa source). Lancée dans un sous-shell, sans piège ERR ni -e: le moindre échec donne une
+# session neuve (raison sur la sortie), jamais un démarrage raté. Sortie 0: session prête.
+reuse_prep() {
+  trap - ERR; set +e
+  export LC_ALL=C                                         # octets: le calcul du dossier doit être celui de claude
+  local sid="$1" cfg="${CLAUDE_CONFIG_DIR:-$HOME/.claude}" help="" f="" src="" wtp="" dir="" dst=""
+  [[ "$sid" =~ ^[A-Za-z0-9][A-Za-z0-9-]{7,79}$ ]] || { echo "identifiant de session invalide"; return 1; }
+  help=$(claude --help 2>/dev/null)                       # entier: un grep -q coupé au milieu casserait le tube (pipefail)
+  [[ "$help" == *--fork-session* ]] || { echo "ce claude ne sait pas continuer une session en copie (--fork-session) : mets-le à jour"; return 1; }
+  for f in "$cfg"/projects/*/"$sid".jsonl; do             # la plus récente si la session a déjà été recopiée ailleurs
+    if [[ -f "$f" ]] && { [[ -z "$src" ]] || [[ "$f" -nt "$src" ]]; }; then src="$f"; fi
+  done
+  [[ -n "$src" ]] || { echo "session $sid absente de cette machine"; return 1; }
+  wtp=$(cd "$WT" && pwd -P) || { echo "dossier de travail illisible"; return 1; }
+  # dossier de claude pour ce cwd: chaque caractère hors [A-Za-z0-9] devient « - ». Sûr en ASCII seulement; au-delà de 200
+  # caractères, claude raccourcit le nom avec un hachage: session neuve plutôt qu'une reprise introuvable
+  case "$wtp" in *[![:print:]]*) echo "chemin du dossier de travail hors ASCII"; return 1 ;; esac
+  dir=${wtp//[!A-Za-z0-9]/-}
+  (( ${#dir} <= 200 )) || { echo "chemin du dossier de travail trop long"; return 1; }
+  dst="$cfg/projects/$dir"
+  mkdir -p "$dst" || { echo "dossier des sessions impossible à créer"; return 1; }
+  if [[ ! -e "$dst/$sid.jsonl" ]]; then cp "$src" "$dst/$sid.jsonl" || { echo "copie de la session impossible"; return 1; }; fi
+  if [[ -d "${src%.jsonl}" && ! -e "$dst/$sid" ]]; then cp -R "${src%.jsonl}" "$dst/$sid" || { echo "copie de la session impossible"; return 1; }; fi
+  cp "$RUN/prompt.txt" "$RUN/prompt.fresh.txt" || { echo "consigne illisible"; return 1; }   # si claude refuse la session
+  { printf '## Nouvelle tâche (même projet)\n'
+    printf 'Tu continues ta session précédente sur ce projet : garde ce que tu sais déjà (organisation du code, conventions, commandes utiles), mais ce qui suit est une NOUVELLE tâche.\n'
+    printf -- "- Ta copie de travail est maintenant %s, sur la branche %s : n'utilise plus les chemins, la branche ni les fichiers .hub/ de ta tâche précédente.\n" "$wtp" "$branch"
+    printf -- '- Relis un fichier avant de le modifier : le code a pu changer depuis.\n\n'
+    cat "$RUN/prompt.fresh.txt"; } >"$RUN/prompt.reuse" && mv -f "$RUN/prompt.reuse" "$RUN/prompt.txt" \
+    || { echo "consigne impossible à écrire"; return 1; }
+  return 0
 }
 
 start() {
   if [[ -d "$RUN" ]]; then                                # idempotent
     if [[ -f "$RUN/pid" || -f "$RUN/exit_code" ]]; then status; return; fi
+    # annulé avant que ce start ne tourne (marque de cancel): rien n'est lancé, la marque reste (un start rejoué la revoit)
+    if [[ -f "$RUN/cancel" ]]; then cat >/dev/null; rm -rf "$STAGE"; echo '{"error":"annulé avant le démarrage"}'; exit 65; fi
     rm -rf "$RUN"                                          # reste d'un start interrompu avant le lancement: on repart propre
   fi
-  mkdir -p "$RUN"; trap 'rm -rf "$RUN"' ERR               # un start qui échoue ne laisse rien
+  mkdir -p "$RUN"; trap 'rm -rf "$RUN" "$STAGE"' ERR      # un start qui échoue ne laisse rien
   cat >"$RUN/task.json"
   kind=$(jq -r '.kind // "agent"' "$RUN/task.json")
   repo=$(jq -r .repo "$RUN/task.json"); branch=$(jq -r .branch "$RUN/task.json")
@@ -41,13 +86,14 @@ start() {
   mre='^[a-z0-9][]a-z0-9.[-]{0,63}$'                      # alias (sonnet) ou nom complet, suffixe [1m] permis
   [[ -z "$model" || "$model" =~ $mre ]] || start_fail "modele invalide"
   [[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$role" =~ ^[a-z0-9_-]+$ && "$script" =~ ^[a-z0-9_-]+$ ]] || start_fail "parametres invalides"
-  [[ "$branch" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && "$branch" != *..* ]]     || start_fail "branche invalide"
+  # ni « origin/… », « refs/… », « remotes/… » ni HEAD: une branche locale origin/main masquerait la vraie sur ce serveur
+  [[ "$branch" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && "$branch" != *..* && ! "$branch" =~ ^(origin|refs|remotes)/ && "/$branch/" != */HEAD/* ]] || start_fail "branche invalide"
   rolefile=""
   if [[ "$kind" == script ]]; then
     [[ -x "$HUB/scripts/$script.sh" ]] || start_fail "script inconnu"
   elif [[ "$kind" == agent ]]; then
     rolefile="$BRAINS/global/claude/roles/$role.md"
-    [[ -f "$rolefile" ]] || start_fail "role inconnu"
+    [[ -f "$rolefile" ]] || start_fail "rôle inconnu sur cette machine : $role (Brains pas à jour ? publie-les depuis l'onglet Brains)"
   else
     start_fail "kind invalide"
   fi
@@ -66,16 +112,32 @@ start() {
   else
     WT="$WORK/.wt/$id"
     git -C "$WORK/$repo" fetch origin --prune
+    # références complètes: une branche locale nommée « origin/… » (créée à la main) ne peut pas les masquer.
+    # --no-track puis le suivi réglé au mieux: il s'écrit dans .git/config, que les runs voisins écrivent au même instant
+    # (push -u d'un dev, worktree d'un autre): « could not lock config file » ne doit pas faire échouer le démarrage
     if git -C "$WORK/$repo" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
-      if [[ "$detach" == true ]]; then git -C "$WORK/$repo" worktree add --detach "$WT" "origin/$branch"
-      else git -C "$WORK/$repo" worktree add -B "$branch" "$WT" "origin/$branch"; fi
+      if [[ "$detach" == true ]]; then git -C "$WORK/$repo" worktree add --detach "$WT" "refs/remotes/origin/$branch"
+      else git -C "$WORK/$repo" worktree add --no-track -B "$branch" "$WT" "refs/remotes/origin/$branch"
+        git -C "$WT" branch -q --set-upstream-to="refs/remotes/origin/$branch" 2>/dev/null || true; fi
     else
       [[ "$detach" == true ]] && start_fail "branche absente (detach)"   # ne jamais tester la base à la place du code
-      git -C "$WORK/$repo" worktree add -b "$branch" "$WT" "origin/$base"
+      # base absente d'origin (branche de tâche jamais poussée): repli sur main, sinon master
+      from="refs/remotes/origin/$base"
+      if ! git -C "$WORK/$repo" show-ref --verify --quiet "$from"; then
+        for b in main master; do git -C "$WORK/$repo" show-ref --verify --quiet "refs/remotes/origin/$b" && { from="refs/remotes/origin/$b"; break; }; done
+      fi
+      git -C "$WORK/$repo" worktree add --no-track -b "$branch" "$WT" "$from"
+      git -C "$WT" branch -q --set-upstream-to="$from" 2>/dev/null || true
     fi
   fi
   echo "$WT" >"$RUN/wt"
   mkdir -p "$WT/.hub"; rm -f "$WT/.hub/question.json"
+  # images jointes par l'humain: dans .hub/attachments/ du worktree (jamais commitées: .hub/ est exclu de git)
+  if [[ -d "$STAGE" ]]; then
+    mkdir -p "$WT/.hub/attachments"
+    for f in "$STAGE"/*; do if [[ -f "$f" ]]; then mv -f "$f" "$WT/.hub/attachments/"; fi; done
+    rm -rf "$STAGE"
+  fi
   # verdict: effacé pour un nouveau passage (pas de résidu), gardé quand la session continue le même passage (après une
   # autorisation, une réponse, une discussion): sinon le verdict déjà écrit disparaît avant que le hub le lise
   [[ "$(jq -r '.continue // false' "$RUN/task.json")" == true ]] || rm -f "$WT/.hub/verdict.json"
@@ -129,11 +191,18 @@ start() {
     [[ -n "$plugin" ]] && allowed="${allowed:+$allowed,}Skill"
   fi
   # Docker partagé (VM dédiée, accès donné depuis le hub): les conteneurs de l'agent tournent là-bas, au nom de son
-  # workflow; le hub les fait supprimer quand plus aucun agent de ce workflow ne travaille.
-  if [[ "$kind" == agent && -f "$HUB/docker/env" ]] && grep -qx 'DOCKER_HOST=ssh://syshub-docker' "$HUB/docker/env"; then
+  # workflow; le hub les fait supprimer quand plus aucun agent de ce workflow ne travaille. L'application d'une relecture
+  # (script preview avec « app ») y tourne aussi, au nom de son run: supprimée quand la relecture est décidée.
+  app=$(jq -r '.app // empty' "$RUN/task.json")
+  [[ -z "$app" || ( "$kind" == script && "$script" == preview && "$app" =~ ^[a-z0-9][a-z0-9_-]{0,39}$ ) ]] || start_fail "application invalide"
+  dock=0
+  if [[ ( "$kind" == agent || -n "$app" ) && -f "$HUB/docker/env" ]] && grep -qx 'DOCKER_HOST=ssh://syshub-docker' "$HUB/docker/env"; then
     owner=$(jq -r '.owner // empty' "$RUN/task.json"); [[ "$owner" =~ ^[pr]_[a-z0-9]{6,40}$ ]] || owner="$id"
     daddr=$(sed -n 's/^HUB_DOCKER_ADDR=\([A-Za-z0-9.-]\{1,253\}\)$/\1/p' "$HUB/docker/env" | head -1)
-    export DOCKER_HOST=ssh://syshub-docker HUB_DOCKER_OWNER="$owner" COMPOSE_PROJECT_NAME="hub-$owner" HUB_DOCKER_ADDR="$daddr"
+    export DOCKER_HOST=ssh://syshub-docker HUB_DOCKER_OWNER="$owner" COMPOSE_PROJECT_NAME="hub-$owner" HUB_DOCKER_ADDR="$daddr"; dock=1
+  fi
+  if [[ -n "$app" ]]; then export HUB_PREVIEW_APP="$app" HUB_BRANCH="$branch"; fi
+  if [[ "$kind" == agent && $dock == 1 ]]; then
     cat >>"$rolefile" <<DOCK
 
 ## Docker (VM partagée)
@@ -164,30 +233,62 @@ Tu as un vrai navigateur (Chromium) pour tester ce que tu construis : outils \`m
 - Une app lancée seulement sur cette machine (npm run dev) n'est pas joignable depuis le navigateur : lance-la dans Docker.
 BROW
   fi
-  export WT RUN allowed resume rolefile kind script HUB mcp_cfg plugin adddirs model
+  # Session précédente du projet à continuer (décision du hub), seulement pour une session neuve dans un nouveau worktree,
+  # une fois le démarrage accepté. Résultat dans $RUN/reuse (ok | none, lu par status), la raison d'un « none » dans start.log.
+  reuse_sid=$(jq -r '.reuse_session // empty | tostring' "$RUN/task.json"); reuse_ok=0; why=""
+  if [[ "$kind" == agent && -n "$reuse_sid" ]]; then
+    if [[ -n "$resume" || -n "$wt_of" ]]; then why="la tâche reprend déjà une session"
+    elif why=$(reuse_prep "$reuse_sid"); then reuse_ok=1; fi
+    if (( reuse_ok )); then echo ok >"$RUN/reuse"
+    else echo none >"$RUN/reuse"; printf 'session précédente non reprise : %s\n' "${why:-raison inconnue}" >>"$RUN/start.log"; fi
+  fi
+  (( reuse_ok )) || reuse_sid=""
+  # annulé pendant ce démarrage (marque écrite par cancel): le worktree reste (une relance le reprend), claude ne part pas
+  if [[ -f "$RUN/cancel" ]]; then
+    trap - ERR; : >>"$RUN/stream.jsonl"; echo 130 >"$RUN/exit_code.tmp" && mv -f "$RUN/exit_code.tmp" "$RUN/exit_code"
+    status; return
+  fi
+  export WT RUN allowed resume rolefile kind script HUB mcp_cfg plugin adddirs model reuse_sid
   set -m                                                  # job control: groupe de processus propre, SIGINT non ignoré
   nohup bash -c '
     trap : INT                                            # le wrapper survit au SIGINT et écrit exit_code
     cd "$WT"
-    if [[ "$kind" == script ]]; then
+    if [[ -f "$RUN/cancel" ]]; then (exit 130)            # annulé pendant le lancement: claude ne démarre pas
+    elif [[ "$kind" == script ]]; then
       [[ -f "$RUN/args" ]] && export HUB_ARGS="$RUN/args"
       "$HUB/scripts/$script.sh" >"$RUN/stream.jsonl" 2>"$RUN/stderr.log"
     else
-      args=(-p "$(cat "$RUN/prompt.txt")" --output-format stream-json --verbose
-            --allowedTools "$allowed" --permission-prompts none
-            --append-system-prompt-file "$rolefile")
-      [[ -n "$resume" ]] && args+=(--resume "$resume")
-      [[ -n "$model" ]] && args+=(--model "$model")
-      [[ -n "$mcp_cfg" ]] && args+=(--mcp-config "$mcp_cfg" --strict-mcp-config)
-      [[ -n "$plugin" ]] && args+=(--plugin-dir "$plugin")
-      while IFS= read -r d; do [[ -n "$d" ]] && args+=(--add-dir "$d"); done <<<"$adddirs"
+      mkargs() {                                          # $1: consigne; $2: session précédente à continuer en copie (ou vide)
+        args=(-p "$(cat "$1")" --output-format stream-json --verbose
+              --allowedTools "$allowed" --permission-prompts none
+              --append-system-prompt-file "$rolefile")
+        [[ -n "$resume" ]] && args+=(--resume "$resume")
+        [[ -n "$2" ]] && args+=(--resume "$2" --fork-session)
+        [[ -n "$model" ]] && args+=(--model "$model")
+        [[ -n "$mcp_cfg" ]] && args+=(--mcp-config "$mcp_cfg" --strict-mcp-config)
+        [[ -n "$plugin" ]] && args+=(--plugin-dir "$plugin")
+        while IFS= read -r d; do [[ -n "$d" ]] && args+=(--add-dir "$d"); done <<<"$adddirs"
+      }
+      # session neuve de secours, préparée avant mcp.env (qui pourrait redéfinir ces variables)
+      if [[ -n "$reuse_sid" ]]; then mkargs "$RUN/prompt.fresh.txt" ""; fresh=("${args[@]}"); fi
+      mkargs "$RUN/prompt.txt" "$reuse_sid"
       # secrets des serveurs MCP: fichier LOCAL a la machine (jamais envoye par le hub), charge seulement sil existe
       if [[ -n "$mcp_cfg" && -f "$HUB/mcp.env" ]]; then set -a; . "$HUB/mcp.env"; set +a; fi
-      claude "${args[@]}" >"$RUN/stream.jsonl" 2>"$RUN/stderr.log"
+      claude "${args[@]}" >"$RUN/stream.jsonl" 2>"$RUN/stderr.log"; code=$?
+      # session copiée refusée par claude (introuvable…) avant même de démarrer (code 1, pas de init): rien n a été fait,
+      # on repart d une session neuve avec la consigne d origine; status dira alors reuse none. Flux en ajout: le hub a pu
+      # déjà lire ce que le premier essai avait écrit (ses positions de lecture restent justes)
+      if [[ -n "$reuse_sid" && $code == 1 ]] && ! grep -qF "\"subtype\":\"init\"" "$RUN/stream.jsonl" 2>/dev/null; then
+        echo none >"$RUN/reuse"; echo "session précédente refusée par claude : nouvelle session" >>"$RUN/start.log"
+        claude "${fresh[@]}" >>"$RUN/stream.jsonl" 2>>"$RUN/stderr.log"; code=$?
+      fi
+      (exit $code)
     fi
     echo $? >"$RUN/exit_code.tmp" && mv -f "$RUN/exit_code.tmp" "$RUN/exit_code"   # atomique: jamais lu à moitié écrit
   ' >/dev/null 2>&1 </dev/null &
   echo $! >"$RUN/pid"; set +m; trap - ERR
+  # cancel écrit sa marque PUIS lit le pid; ici le pid est écrit PUIS la marque relue: l'un des deux voit l'autre
+  if [[ -f "$RUN/cancel" ]]; then kill -INT -- "-$(cat "$RUN/pid")" 2>/dev/null || true; fi
   status
 }
 
@@ -199,28 +300,53 @@ case "$cmd" in
   artifact) f="$(wt)/.hub/$arg"
             [[ -f "$f" ]] || { echo '{"missing":true}'; exit 3; }
             head -c 200000 "$f" ;;
-  cancel)   pid=$(cat "$RUN/pid"); kill -INT -- "-$pid" 2>/dev/null || true
-            for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-            kill -0 "$pid" 2>/dev/null && kill -TERM -- "-$pid" 2>/dev/null || true
+  cancel)   # la marque d'abord: un start pas encore lancé (ou en cours) la voit et ne lance pas claude, ou l'arrête aussitôt
+            mkdir -p "$RUN"; : >"$RUN/cancel"
+            pid=$(cat "$RUN/pid" 2>/dev/null || true)
+            if [[ "$pid" =~ ^[0-9]+$ ]]; then
+              kill -INT -- "-$pid" 2>/dev/null || true
+              for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+              kill -0 "$pid" 2>/dev/null && kill -TERM -- "-$pid" 2>/dev/null || true
+            fi
             echo '{"cancelled":true}' ;;
+  attach)   # image jointe (base64 sur stdin) pour le prochain start de ce run; nom revalidé, taille plafonnée
+            [[ "$arg" =~ ^[0-9]{1,2}-[a-z0-9]{4,16}\.(png|jpg|gif|webp)$ ]] || { echo "nom d'image invalide" >&2; exit 64; }
+            if [[ -f "$RUN/pid" || -f "$RUN/exit_code" ]]; then cat >/dev/null; echo '{"attached":false,"reason":"run déjà démarré"}'; exit 0; fi
+            mkdir -p "$STAGE"; chmod 700 "$HUB/attach" "$STAGE" 2>/dev/null || true
+            # dépôts abandonnés (hub tombé entre « attach » et « start »): plus d'un jour, effacés
+            find "$HUB/attach" -mindepth 1 -maxdepth 1 -type d -mtime +1 -exec rm -rf {} + 2>/dev/null || true
+            tmp="$STAGE/.$arg.$$"
+            head -c 7100000 >"$tmp.b64"                     # 5 Mo en base64, et un peu de marge
+            # base64 -d (GNU, BusyBox, macOS récent) sinon -D (ancien macOS)
+            if ! base64 -d <"$tmp.b64" >"$tmp" 2>/dev/null && ! base64 -D <"$tmp.b64" >"$tmp" 2>/dev/null; then
+              rm -f "$tmp" "$tmp.b64"; echo "image illisible (base64)" >&2; exit 65
+            fi
+            rm -f "$tmp.b64"; size=$(wc -c <"$tmp" | tr -d ' ')
+            if (( size < 8 || size > 5242880 )); then rm -f "$tmp"; echo "image vide ou trop grosse ($size octets)" >&2; exit 65; fi
+            mv -f "$tmp" "$STAGE/$arg"
+            printf '{"attached":true,"size":%s}\n' "$size" ;;
   push)     b=$(jq -r .branch "$RUN/task.json"); git -C "$(wt)" push -u origin "$b"; echo '{"pushed":true}' ;;
+  commit)   # commit demandé depuis le hub (bouton « Commit » d'une tâche): message sur stdin, tout l'espace de travail
+            w="$(wt)"; [[ -n "$w" && -d "$w" ]] || { echo "espace de travail absent" >&2; exit 3; }
+            # fusion, rebase ou cherry-pick laissé en plan: « add -A » marquerait les conflits comme réglés et le commit
+            # garderait les marqueurs <<<<<<< dans les fichiers
+            # les fichiers d'état de git, pas « rev-parse MERGE_HEAD »: une branche nommée MERGE_HEAD répondrait à sa place
+            if (cd "$w" && { [[ -n "$(git ls-files -u)" ]] || [[ -f "$(git rev-parse --git-path MERGE_HEAD)" ]] || [[ -f "$(git rev-parse --git-path CHERRY_PICK_HEAD)" ]] \
+                || [[ -f "$(git rev-parse --git-path REVERT_HEAD)" ]] || [[ -d "$(git rev-parse --git-path rebase-merge)" || -d "$(git rev-parse --git-path rebase-apply)" ]]; }) >/dev/null 2>&1; then
+              echo "fusion ou rebase en cours dans cet espace (conflits à régler) : rien n'est commité" >&2; exit 3
+            fi
+            git -C "$w" symbolic-ref -q HEAD >/dev/null || { echo "copie détachée (testeur) : rien à commiter ici" >&2; exit 3; }
+            # le hub envoie 2000 caractères au plus (jusqu'à 4 octets chacun): jamais coupé, ni au milieu d'un caractère
+            msg=$(head -c 8000 | tr -d '\000'); [[ -n "${msg//[[:space:]]/}" ]] || { echo "message vide" >&2; exit 64; }
+            git -C "$w" add -A
+            if git -C "$w" diff --cached --quiet; then echo '{"committed":false,"reason":"rien à enregistrer"}'; exit 0; fi
+            git -C "$w" commit -q -m "$msg"
+            printf '{"committed":true,"sha":"%s"}\n' "$(git -C "$w" rev-parse --short HEAD)" ;;
   preview-http)                                          # relais HTTP vers l'aperçu de relecture (127.0.0.1 de cette machine seulement)
             [[ "$(jq -r '.script // empty' "$RUN/task.json")" == preview ]] || { echo "pas un aperçu" >&2; exit 3; }
             f="$(wt)/.hub/preview.json"; [[ -f "$f" ]] || { echo "aperçu pas encore prêt" >&2; exit 3; }
-            port=$(jq -r '.port // empty' "$f"); [[ "$port" =~ ^[0-9]{2,5}$ ]] || { echo "port invalide" >&2; exit 3; }
-            tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-            head -c 12000000 >"$tmp/req.json"
-            method=$(jq -r '.method // "GET"' "$tmp/req.json"); path=$(jq -r '.path // "/"' "$tmp/req.json")
-            [[ "$method" =~ ^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$ ]] || { echo "méthode refusée" >&2; exit 64; }
-            [[ "$path" =~ ^/[^[:space:][:cntrl:]]*$ && "$path" != //* ]] || { echo "chemin refusé" >&2; exit 64; }
-            H=()
-            while IFS= read -r -d '' x; do H+=(-H "$x"); done < <(jq -j '.headers[]? | select(type == "array" and ((.[0] | tostring) | test("^[A-Za-z0-9-]{1,64}$")) and ((.[1] | tostring) | test("^[^\\r\\n]{0,8000}$"))) | "\(.[0]): \(.[1])\u0000"' "$tmp/req.json")
-            args=(-sS --max-time 60 --max-filesize 40000000 -D "$tmp/h" -o "$tmp/b")
-            if [[ "$method" == HEAD ]]; then args+=(-I); else args+=(-X "$method"); fi
-            if [[ -n "$(jq -r '.body // empty' "$tmp/req.json")" ]]; then jq -r '.body' "$tmp/req.json" | base64 -d >"$tmp/in"; args+=(--data-binary "@$tmp/in"); fi
-            curl "${args[@]}" ${H[@]+"${H[@]}"} "http://127.0.0.1:$port$path" || { echo "application injoignable" >&2; exit 7; }
-            [[ -f "$tmp/b" ]] || : >"$tmp/b"
-            cat "$tmp/h"; printf '\n--SYSHUB-BODY--\n'; base64 <"$tmp/b" ;;
+            port=$(jq -r '.port // empty' "$f"); [[ "$port" =~ ^[1-9][0-9]{1,4}$ ]] || { echo "port invalide" >&2; exit 3; }
+            exec "$HUB/bin/http-relay.sh" "http://127.0.0.1:$port" ;;   # même format que le relais de la VM Docker
   cleanup)  [[ -z "$(jq -r '.wt_of // empty' "$RUN/task.json")" ]] || { echo '{"cleanup":"not-owner"}'; exit 0; }
             repo=$(jq -r .repo "$RUN/task.json")
             git -C "$WORK/$repo" worktree remove --force "$(wt)"; echo '{"cleaned":true}' ;;

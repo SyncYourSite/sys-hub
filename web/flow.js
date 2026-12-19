@@ -25,6 +25,44 @@ const ICONS = {
   laptop: ['M5 5h14v10H5z', 'M2 19h20'],
   merge: ['M8.5 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0', 'M8.5 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0', 'M20.5 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0', 'M6 8.5v7', 'M6 8.5c.4 2.6 3.6 3.5 9.5 3.5'],
   team: ['M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6', 'M3 20c0-3.3 2.7-5.6 6-5.6s6 2.3 6 5.6', 'M16 5.2a3 3 0 0 1 0 5.6', 'M18 14.6c1.9.6 3 2.6 3 5.4'],
+  // coque et cockpit (traits de 24 px, même épaisseur que les autres)
+  layout: ['M4 4h16v16H4z', 'M4 10h16', 'M10 10v10'],
+  kanban: ['M4 4h16v16H4z', 'M9.3 4v16', 'M14.7 4v16', 'M6 7h1.5', 'M11.3 7h1.5', 'M16.7 7h1.5'],
+  pulse: ['M3 12h4l2-6 4 12 2-6h6'],
+  bell: ['M6 16V11a6 6 0 0 1 12 0v5l2 2H4z', 'M10 21h4'],
+  branch: ['M6 3v12', 'M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6', 'M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6', 'M18 9a9 9 0 0 1-9 9'],
+  commit: ['M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6', 'M3 12h6', 'M15 12h6'],
+  pr: ['M6 3a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5', 'M6 8v13', 'M18 21a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5', 'M18 16V9a3 3 0 0 0-3-3h-4', 'M13 3l-2.5 3L13 9'],
+  plus: ['M12 5v14', 'M5 12h14'],
+  chevron: ['M8 10l4 4 4-4'],
+  chevrons: ['M8 9l4-4 4 4', 'M8 15l4 4 4-4'],
+  right: ['M10 7l5 5-5 5'],
+  plug: ['M9 3v5', 'M15 3v5', 'M6 8h12v3a6 6 0 0 1-12 0z', 'M12 17v4'],
+  brain: ['M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 3 3h0a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z', 'M15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-3 3h0a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z'],
+  stop: ['M7 7h10v10H7z'],
+  refresh: ['M20 11a8 8 0 0 0-14.6-4.5L4 8', 'M4 4v4h4', 'M4 13a8 8 0 0 0 14.6 4.5L20 16', 'M20 20v-4h-4'],
+  expand: ['M14 4h6v6', 'M20 4l-7 7', 'M10 20H4v-6', 'M4 20l7-7'],
+  phone: ['M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z', 'M11 18h2'],
+  cpu: ['M7 7h10v10H7z', 'M10 10h4v4h-4z', 'M10 3v4', 'M14 3v4', 'M10 17v4', 'M14 17v4', 'M3 10h4', 'M3 14h4', 'M17 10h4', 'M17 14h4'],
+  folder: ['M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z'],
+  file: ['M6 3h8l4 4v14H6z', 'M14 3v4h4'],
+  check: ['M5 12.5l4.5 4.5L19 7.5'],
+  x: ['M6 6l12 12', 'M18 6L6 18'],
+  trash: ['M4 7h16', 'M9 7V4.5h6V7', 'M6.5 7l1 12.5h9l1-12.5', 'M10 11v5', 'M14 11v5'],
+  search: ['M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14', 'M20 20l-4-4'],
+  upload: ['M12 16V4', 'M7 9l5-5 5 5', 'M4 20h16'],
+  tool: ['M14.7 6.3a4 4 0 0 0-5.4 5.2L3 17.8V21h3.2l6.3-6.3a4 4 0 0 0 5.2-5.4l-2.6 2.6-2.4-.6-.6-2.4z'],
+  // tâches (cartes, panneau, activité)
+  paperclip: ['M20.5 11.2l-8.4 8.4a5.2 5.2 0 0 1-7.4-7.4l8.4-8.4a3.5 3.5 0 0 1 4.9 4.9l-8.4 8.4a1.7 1.7 0 0 1-2.5-2.5l7.8-7.8'],
+  comment: ['M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H10l-5 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z'],
+  flag: ['M5 21V4', 'M5 4h12l-2.5 4.5L17 13H5'],
+  lines: ['M4 6h16', 'M4 12h16', 'M4 18h10'],
+  cloud: ['M7 18.5a4.5 4.5 0 0 1-.6-9 6 6 0 0 1 11.6 1.6 3.7 3.7 0 0 1-.5 7.4z'],
+  dots: ['M5 12h.01', 'M12 12h.01', 'M19 12h.01'],
+  image: ['M4 5h16v14H4z', 'M4 16l5-5 4 4 3-3 4 4', 'M15.5 9h.01'],
+  pencil: ['M4 20h4L19 9l-4-4L4 16z', 'M13.5 6.5l4 4'],
+  clock: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M12 7v5l3 2'],
+  send: ['M4 12l16-8-5 16-3-7z', 'M12 13L20 4'],
 };
 export function icon(name, cls = '') {
   const el = svg('svg', { class: `ico ${cls}`.trim(), viewBox: '0 0 24 24', 'aria-hidden': 'true' });
@@ -104,6 +142,9 @@ export function explainStuck(reason, stuckStep = null) {
   if ((m = /^flèche \S+ \((\S+) → (\S+)\) bloquée: (\d+)/.exec(r))) return { step: m[1], retry: false, text: `« ${m[1]} » a renvoyé le travail à « ${m[2]} » ${m[3]} fois sans succès : la limite est atteinte. Lis les consoles pour comprendre, puis relance avec une tâche plus précise.` };
   if ((m = /^push impossible à l'étape (\S+): (.*)/.exec(r))) return { step: m[1], retry: false, text: `Impossible de pousser la branche de « ${m[1]} » sur GitHub : ${m[2]}` };
   if ((m = /^aucune flèche pour le résultat "(.+)" depuis (\S+)/.exec(r))) return { step: m[2], retry: false, text: `« ${m[2]} » a fini avec le résultat « ${m[1]} », mais le workflow ne prévoit rien pour ce cas.` };
+  // étape qui n'a pas pu partir (rien n'a tourné): « Relancer » la fait partir une fois les réglages corrigés
+  if ((m = /^(\S+) : les réglages du projet ne prévoient aucun agent pour cette équipe/.exec(r))) return { step: stuckStep || m[1], retry: true, text: `L'équipe « ${m[1]} » n'a aucun agent dans les réglages du projet. Mets-en au moins un dans Réglages du projet, puis relance.` };
+  if ((m = /^(\S+) : aucun serveur (?:de l'équipe \((.*?)\) )?n'a la capacité « (.+?) »/.exec(r))) return { step: stuckStep || m[1], retry: true, text: m[2] ? `Aucun serveur de l'équipe (${m[2]}) n'a la capacité « ${m[3]} » demandée par « ${m[1]} ». Ajoute-en un dans Réglages du projet, puis relance.` : `Aucun serveur n'a la capacité « ${m[3]} » demandée par « ${m[1]} ». Ajoute-la à un serveur, puis relance.` };
   return { step: null, retry: false, text: r };
 }
 

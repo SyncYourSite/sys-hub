@@ -15,7 +15,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [22, 24]
+        # 22.18 is the minimum in package.json (engines); 26 is the LTS line of the Docker image.
+        node: ['22.18', 22, 24, 26]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -26,3 +27,95 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run test:fast
+
+  docker:
+    name: Docker image and Compose
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash   # -eo pipefail: a failed curl fails the step even when piped
+    steps:
+      - uses: actions/checkout@v4
+      - name: The demo, with no .env
+        run: |
+          test ! -e .env
+          # the command of docs/deploy.md (section 2), detached, without --build: its first start builds the image here and
+          # never looks for it on Docker Hub (no "pull access denied"); BuildKit's own lines (#1, #2…) are left out of the check
+          docker compose -f compose.demo.yaml up -d --wait --wait-timeout 180 2>&1 | tee up-demo.log
+          if grep -vE '^#[0-9]+ ' up-demo.log | grep -E 'Pulling|pull access denied'; then echo "Compose looked for sys-hub:demo on a registry"; exit 1; fi
+          curl -fsS http://127.0.0.1:8799/healthz
+          curl -fsS http://127.0.0.1:8799/ | grep -q '<title>SyS Hub</title>'
+          # the fake agents get to work: three machines up, runs started
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8799/api/state | jq -e '(.runs | length) > 0 and ([.nodes[] | select(.state == "ok")] | length) == 3' > /dev/null; then ok=1; break; fi
+            sleep 2
+          done
+          test "${ok:-0}" = 1
+      - name: The hub refuses to start with an empty token; the demo does not need one
+        run: |
+          if docker compose config --quiet 2> err.txt; then echo "Compose accepted a missing .env"; exit 1; fi
+          cat err.txt
+          # the error says how to get a token, with a .env that only you can read, and how to try the demo instead
+          grep -q 'HUB_TOKEN' err.txt
+          grep -qF 'cp .env.example .env && chmod 600 .env' err.txt
+          grep -q 'docker compose -f compose.demo.yaml up' err.txt
+          cp .env.example .env && chmod 600 .env
+          if docker compose config --quiet 2> err.txt; then echo "Compose accepted an empty HUB_TOKEN"; exit 1; fi
+          cat err.txt
+          grep -q 'HUB_TOKEN' err.txt
+          grep -q 'docker compose -f compose.demo.yaml up' err.txt
+          # the .env that "cp .env.example .env" leaves (token still empty) must not block the demo
+          docker compose -f compose.demo.yaml config --quiet
+      - name: The HTTPS example is valid
+        run: HUB_TOKEN=unused HUB_DOMAIN=hub.example.com docker compose -f compose.yaml -f compose.override.example.yaml config --quiet
+      - name: Hub, with a generated token
+        run: |
+          # the quick start of docs/deploy.md, as on a fresh clone (no .env yet): a random token, in a .env that only its
+          # owner can read from the moment it exists (works with GNU and BSD sed)
+          rm -f .env
+          (umask 077 && sed "s/^HUB_TOKEN=.*/HUB_TOKEN=$(openssl rand -hex 32)/" .env.example > .env)
+          test "$(stat -c %a .env)" = 600
+          grep -qE '^HUB_TOKEN=[0-9a-f]{64}$' .env
+          # the first start of docs/deploy.md (section 3): built here with --build, never looked for on Docker Hub
+          docker compose up -d --build --wait --wait-timeout 180 2>&1 | tee up-hub.log
+          if grep -vE '^#[0-9]+ ' up-hub.log | grep -E 'Pulling|pull access denied'; then echo "Compose looked for sys-hub:local on a registry"; exit 1; fi
+          . ./.env
+          curl -fsS http://127.0.0.1:8790/healthz
+          curl -fsS http://127.0.0.1:8790/ | grep -q '<title>SyS Hub</title>'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8790/api/state)" = 401
+          curl -fsS -H "x-hub-token: $HUB_TOKEN" http://127.0.0.1:8790/api/state | jq -e '.config.transport == "ssh"'
+          test "$(docker compose exec -T hub id -u)" = 1000
+          docker compose exec -T hub hubctl backup /data/backups/ci.sqlite
+      - name: State survives a re-created container
+        run: |
+          . ./.env
+          curl -fsS -X POST -H "x-hub-token: $HUB_TOKEN" -H 'content-type: application/json' \
+            -d '{"project":"acme","title":"CI persistence check"}' http://127.0.0.1:8790/api/tasks > /dev/null
+          docker compose up -d --force-recreate --wait --wait-timeout 120
+          curl -fsS -H "x-hub-token: $HUB_TOKEN" 'http://127.0.0.1:8790/api/tasks?project=acme' | jq -e 'any(.items[]; .title == "CI persistence check")'
+      - name: Removing the demo leaves the hub and its volumes alone
+        run: |
+          . ./.env
+          docker compose -f compose.demo.yaml down -v
+          test "$(docker compose ps --status running --services)" = hub
+          docker volume inspect sys-hub_hub-data sys-hub_hub-brains sys-hub_hub-home > /dev/null
+          curl -fsS -H "x-hub-token: $HUB_TOKEN" 'http://127.0.0.1:8790/api/tasks?project=acme' | jq -e 'any(.items[]; .title == "CI persistence check")'
+      - name: The image has Debian's security updates
+        run: |
+          # what "docker compose build --no-cache" promises in docs/deploy.md (section 6): nothing left from the security archive
+          docker run --rm --user 0 --entrypoint sh sys-hub:local -c \
+            'apt-get update -qq > /dev/null && apt list --upgradable 2> /dev/null | grep -e "-security" || true' > upgradable.txt
+          if [ -s upgradable.txt ]; then echo "Security updates missing from the image:"; cat upgradable.txt; exit 1; fi
+      - name: Logs
+        if: failure()
+        run: |
+          docker compose -f compose.demo.yaml logs --no-color
+          [ -e .env ] || cp .env.example .env
+          HUB_TOKEN=${HUB_TOKEN:-unused} docker compose logs --no-color
+      - name: Clean up
+        if: always()
+        run: |
+          docker compose -f compose.demo.yaml down -v
+          [ -e .env ] || cp .env.example .env
+          HUB_TOKEN=${HUB_TOKEN:-unused} docker compose down -v

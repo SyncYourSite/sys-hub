@@ -18,6 +18,9 @@ CREATE TABLE IF NOT EXISTS runs(
   created_at INT, finished_at INT);
 CREATE INDEX IF NOT EXISTS runs_state ON runs(state);
 CREATE INDEX IF NOT EXISTS runs_pipe ON runs(pipeline_run_id);
+CREATE INDEX IF NOT EXISTS runs_reuse ON runs(repo, node_id, role);
+CREATE INDEX IF NOT EXISTS runs_session ON runs(session_id);
+CREATE INDEX IF NOT EXISTS runs_parent ON runs(parent_run_id);
 CREATE TABLE IF NOT EXISTS run_events(
   run_id TEXT, seq INT, ts INT, type TEXT, json TEXT, PRIMARY KEY(run_id, seq));
 CREATE TABLE IF NOT EXISTS pipeline_runs(
@@ -52,16 +55,62 @@ CREATE TABLE IF NOT EXISTS browsers(
 CREATE TABLE IF NOT EXISTS pipeline_ext(
   pipeline_run_id TEXT, source TEXT, ext_id TEXT, ext_key TEXT, ext_url TEXT, title TEXT,
   PRIMARY KEY(pipeline_run_id, source, ext_id));
+-- projets supprimés: cachés de la liste; pending = serveurs (JSON) qui ont encore une copie (hors ligne ou en échec)
+CREATE TABLE IF NOT EXISTS removed_projects(name TEXT PRIMARY KEY, at INT, pending TEXT);
+CREATE TABLE IF NOT EXISTS tasks(
+  id TEXT PRIMARY KEY, project TEXT NOT NULL, num INT NOT NULL, title TEXT NOT NULL, description TEXT, status TEXT NOT NULL, priority TEXT,
+  parent_id TEXT, team_ref TEXT, pipeline TEXT, pipeline_run_id TEXT, branch TEXT, assignee TEXT, blocked TEXT,
+  ext_source TEXT, ext_id TEXT, ext_url TEXT, position REAL, created_at INT, updated_at INT, done_at INT, origin TEXT, deleted_at INT);
+CREATE INDEX IF NOT EXISTS tasks_project ON tasks(project, status);
+CREATE INDEX IF NOT EXISTS tasks_pr ON tasks(pipeline_run_id);
+CREATE UNIQUE INDEX IF NOT EXISTS tasks_team ON tasks(team_ref);
+CREATE TABLE IF NOT EXISTS task_runs(
+  pipeline_run_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, created_at INT);
 CREATE TABLE IF NOT EXISTS proposals(
   id TEXT PRIMARY KEY, kind TEXT, state TEXT, project TEXT, repo TEXT, node_id TEXT, run_id TEXT, goal TEXT,
   payload TEXT, errors TEXT, warnings TEXT, created_at INT, decided_at INT);
+CREATE TABLE IF NOT EXISTS observations(
+  id TEXT PRIMARY KEY, gate_id TEXT NOT NULL, project TEXT, at INT, kind TEXT NOT NULL, message TEXT, detail TEXT, url TEXT,
+  count INT DEFAULT 1, shot TEXT, task_id TEXT);
+CREATE INDEX IF NOT EXISTS observations_gate ON observations(gate_id, kind, at);
+CREATE TABLE IF NOT EXISTS task_files(
+  id TEXT PRIMARY KEY, task_id TEXT NOT NULL, name TEXT, mime TEXT, path TEXT, created_at INT);
+CREATE INDEX IF NOT EXISTS task_files_task ON task_files(task_id);
+-- images envoyées par l'humain (<data>/uploads/<id>.<ext>); gardées tant que quelque chose les cite: upload_refs
+-- (comment, gate, run) ou task_attachments; les autres partent après 24 h
+CREATE TABLE IF NOT EXISTS uploads(
+  id TEXT PRIMARY KEY, mime TEXT NOT NULL, size INT NOT NULL, sha256 TEXT NOT NULL, name TEXT, created_at INT NOT NULL);
+CREATE INDEX IF NOT EXISTS uploads_sha ON uploads(sha256);
+CREATE TABLE IF NOT EXISTS upload_refs(
+  upload_id TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL, created_at INT, PRIMARY KEY(upload_id, kind, ref));
+CREATE INDEX IF NOT EXISTS upload_refs_ref ON upload_refs(kind, ref);
+CREATE TABLE IF NOT EXISTS task_attachments(
+  task_id TEXT NOT NULL, upload_id TEXT NOT NULL, added_at INT NOT NULL, PRIMARY KEY(task_id, upload_id));
+CREATE INDEX IF NOT EXISTS task_attachments_upload ON task_attachments(upload_id);
+-- discussion d'une tâche: commentaires (images, où ils ont été envoyés) et historique (statuts, workflow, relecture)
+CREATE TABLE IF NOT EXISTS task_comments(
+  id TEXT PRIMARY KEY, task_id TEXT NOT NULL, ts INT NOT NULL, text TEXT NOT NULL, images TEXT, sent TEXT);
+CREATE INDEX IF NOT EXISTS task_comments_task ON task_comments(task_id, ts);
+CREATE TABLE IF NOT EXISTS task_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, ts INT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, by TEXT, data TEXT);
+CREATE INDEX IF NOT EXISTS task_events_task ON task_events(task_id, ts);
 `;
 
 /** Colonnes ajoutées après la v0.1: on les ajoute aux bases existantes. */
 const MIGRATIONS: [table: string, column: string, ddl: string][] = [
   ['nodes', 'mcp_state', 'TEXT'], ['nodes', 'mcp_hash', 'TEXT'],
   ['runs', 'purpose', 'TEXT'], ['runs', 'err_offset', 'INT DEFAULT 0'], ['gates', 'preview_run', 'TEXT'], ['runs', 'cleaned_at', 'INT'],
-  ['pipeline_runs', 'stuck_step', 'TEXT'], ['pipeline_runs', 'skip', 'TEXT'],
+  ['pipeline_runs', 'stuck_step', 'TEXT'], ['pipeline_runs', 'skip', 'TEXT'], ['pipeline_runs', 'stuck_entry', 'TEXT'],
+  ['tasks', 'origin', 'TEXT'], ['tasks', 'deleted_at', 'INT'],
+  // reprise des sessions d'un projet: contexte du fil principal, session continuée (confirmée par le nœud) et contexte repris
+  ['runs', 'ctx_tokens', 'INT'], ['runs', 'reused_from', 'TEXT'], ['runs', 'reuse_ctx', 'INT'],
+  // images jointes à une décision de relecture (identifiants d'uploads, JSON), et à la manche d'équipe qui la reçoit
+  ['gates', 'images', 'TEXT'], ['team_rounds', 'images', 'TEXT'],
+  // capture jointe à l'ancienne (observateur): l'upload qui la porte en pièce jointe de la tâche
+  ['task_files', 'upload_id', 'TEXT'],
+  // images arrivées à une étape qui ne les regarde pas (script, relecture): elles attendent sa fin ou ta décision, puis
+  // partent vers l'étape suivante, jusqu'au premier agent. JSON { étape: [identifiants d'uploads] }
+  ['pipeline_runs', 'carry', 'TEXT'],
 ];
 
 export class Db {

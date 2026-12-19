@@ -1,0 +1,26 @@
+# The build context holds only what the image needs (an allowlist). Everything else stays out: .git, node_modules,
+# .env, hub.yml, data/, lab/ (and lab/.state), test-output/, docs/ (screenshots), databases, scratch files…
+*
+!package.json
+!package-lock.json
+!LICENSE
+!src/
+!web/
+!node/
+!examples/
+!test/stub/
+
+# Never, even inside the allowed folders.
+**/node_modules
+**/.DS_Store
+**/*.db
+**/*.db-journal
+**/*.sqlite
+**/*.sqlite-*
+**/.env
+**/.env.*
+**/hub.yml
+**/*.log
+**/*.tmp
+**/*.swp
+**/*~

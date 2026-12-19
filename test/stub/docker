@@ -2,14 +2,34 @@
 // Faux docker pour les tests et la démo: un état JSON ($STUB_STATE/docker.json), jamais le vrai Docker de la machine.
 // Couvre ce dont se servent node/docker-host.sh et node/docker-client.sh: ps, inspect, rm, network/volume ls|rm, version,
 // et le navigateur de test: build, image inspect|ls|rm, run -d, start, exec (pipe.mjs relié au port « _view_port » du conteneur).
-import { readFileSync, writeFileSync, existsSync, appendFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+// Application d'une relecture (conteneurs étiquetés syshub.preview): create, cp (tar sur stdin), start, run, logs, compose
+// config|up, et un VRAI petit serveur par conteneur sur 127.0.0.1:<port libre>, que inspect annonce comme port exposé et
+// comme adresse sur le réseau Docker: docker-http (VM Docker) le joint comme un vrai conteneur.
+import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync, renameSync, openSync, closeSync, rmSync, statSync } from 'node:fs';
+import { join, resolve, dirname, basename } from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
+import { parse as parseYaml } from 'yaml';
 const dir = process.env.STUB_STATE || '/tmp'; const file = join(dir, 'docker.json');
-const st = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { containers: [], networks: [], volumes: [] };
+const load = () => (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { containers: [], networks: [], volumes: [] });
+// verrou de l'état: les commandes qui le changent le lisent et l'écrivent seules (deux relectures et un agent lancés en
+// même temps ne s'écrasent pas); verrou abandonné (processus tué) repris après 10 s, jamais d'attente sans fin
+const lock = () => {
+  const lf = `${file}.lock`; const t0 = Date.now(); const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try { closeSync(openSync(lf, 'wx')); return () => { try { rmSync(lf, { force: true }); } catch { /* déjà libéré */ } }; }
+    catch (e) { if (e.code !== 'EEXIST' || Date.now() - t0 > 30_000) return () => {}; }
+    try { if (Date.now() - statSync(lf).mtimeMs > 10_000) rmSync(lf, { force: true }); } catch { /* libéré entre-temps */ }
+    Atomics.wait(pause, 0, 0, 15);
+  }
+};
+if (['compose', 'rm', 'network', 'volume', 'image', 'build', 'create', 'run', 'start'].includes(process.argv[2])) process.on('exit', lock());
+const st = load();
 st.images ||= [];
-const save = () => writeFileSync(file, JSON.stringify(st, null, 1));
+// écriture atomique: d'autres faux docker (et les processus des conteneurs) lisent l'état en même temps
+const write = (x) => { const t = `${file}.${process.pid}.tmp`; writeFileSync(t, JSON.stringify(x, null, 1)); renameSync(t, file); };
+const save = () => write(st);
 let a = process.argv.slice(2);
 appendFileSync(join(dir, 'docker.calls'), a.join(' ') + '\n');
 if (a[0] === '--host' || a[0] === '-H') a = a.slice(2);
@@ -17,28 +37,94 @@ const out = (s) => process.stdout.write(s.endsWith('\n') || !s ? s : s + '\n');
 const filt = (args) => { const f = []; for (let i = 0; i < args.length; i++) if (args[i] === '--filter') f.push(args[++i]); return f; };
 const match = (labels, f) => f.every((x) => { const m = /^label=([^=]+)(?:=(.*))?$/.exec(x); if (!m) return true; return m[2] === undefined ? m[1] in labels : labels[m[1]] === m[2]; });
 const find = (id) => st.containers.find((c) => c.Id.startsWith(id) || c.Name === `/${id}`);
+const newId = () => Array.from({ length: 64 }, () => '0123456789abcdef'[Math.floor(Math.random() * 16)]).join('');
+const freePort = () => new Promise((res) => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
+const ctrDir = (id) => join(dir, 'ctr', id);
+// serveur de fichiers d'une image construite (Dockerfile, service compose avec build): le contexte de construction
+const SERVE = `const h=require('http'),f=require('fs'),p=require('path');h.createServer((q,s)=>{let x=p.join(process.cwd(),p.normalize(decodeURIComponent(q.url.split('?')[0])));try{if(f.statSync(x).isDirectory())x=p.join(x,'index.html');const b=f.readFileSync(x);s.writeHead(200,{'content-type':x.endsWith('.html')?'text/html; charset=utf-8':'application/octet-stream'});s.end(b)}catch{s.writeHead(404);s.end('introuvable')}}).listen(+process.env.PORT,process.env.HOST)`;
+const isPreview = (c) => (c.Config.Labels || {})['syshub.preview'] !== undefined;
+// le processus d'un conteneur d'aperçu (« docker __keep <id> »), détaché comme un vrai conteneur sur sa VM
+const keep = (c) => { const p = spawn(process.execPath, [fileURLToPath(import.meta.url), '__keep', c.Id], { detached: true, stdio: 'ignore', env: process.env }); c._pid = p.pid; p.unref(); };
+const kill = (c) => { if (!c._pid) return; try { process.kill(-c._pid, 'SIGTERM'); } catch { try { process.kill(c._pid, 'SIGTERM'); } catch { /* déjà fini */ } } };
+/** Conteneur d'aperçu: un port libre de la machine joue le port exposé, 127.0.0.1 l'adresse sur le réseau Docker. */
+async function previewCtr({ name, image, labels, env, cmd, dir: cwd, net, exposed }) {
+  const id = newId(); const port = cmd !== undefined ? await freePort() : null;
+  const ports = port ? [port] : exposed;
+  return { Id: id, Name: `/${name}`, Created: new Date().toISOString(), State: { Status: 'created' },
+    Config: { Image: image, Labels: labels, Env: env, ExposedPorts: Object.fromEntries(ports.map((p) => [`${p}/tcp`, {}])), ...(cmd ? { Cmd: cmd } : {}) },
+    NetworkSettings: { Ports: {}, Networks: { [net || 'bridge']: { IPAddress: '127.0.0.1' } } },
+    ...(port ? { _port: port, _cmd: cmd, _dir: cwd ?? join(ctrDir(id), 'app') } : {}) };
+}
+const parseEnv = (list) => Object.fromEntries((list || []).map((x) => [x.split('=')[0], x.split('=').slice(1).join('=')]));
 if (a[0] === '--version') { out('Docker version 27.0.0-stub, build stub'); process.exit(0); }
 switch (a[0]) {
   case 'version': out('27.0.0-stub'); break;
-  case 'compose': if (a[1] === 'version') out('2.29.0-stub'); else { process.stderr.write('compose: non simulé\n'); process.exit(1); } break;
+  case 'compose': {
+    if (a[1] === 'version') { out('2.29.0-stub'); break; }
+    let i = 1; let project = ''; const files = []; let pdir = '';
+    for (; i < a.length && a[i].startsWith('-'); i++) {
+      if (a[i] === '-p' || a[i] === '--project-name') project = a[++i]; else if (a[i] === '-f' || a[i] === '--file') files.push(a[++i]);
+      else if (a[i] === '--project-directory') pdir = a[++i];
+    }
+    const f = resolve(files[0] ?? 'compose.yaml'); const base = pdir ? resolve(pdir) : dirname(f);
+    let y; try { y = parseYaml(readFileSync(f, 'utf8')) ?? {}; } catch (e) { process.stderr.write(`${f}: ${e.message}\n`); process.exit(1); }
+    const sub = a[i];
+    if (sub === 'config') {
+      // comme « docker compose config --format json »: ports en objets, expose en textes, build.context absolu
+      const port = (p) => { if (typeof p === 'object') return p; const [hp, proto] = String(p).split('/'); const parts = hp.split(':'); return { mode: 'ingress', target: Number(parts[parts.length - 1]), ...(parts.length > 1 ? { published: parts[parts.length - 2] } : {}), protocol: proto || 'tcp' }; };
+      const services = Object.fromEntries(Object.entries(y.services ?? {}).map(([k, sv]) => [k, { ...sv,
+        ...(sv.ports ? { ports: sv.ports.map(port) } : {}), ...(sv.expose ? { expose: sv.expose.map(String) } : {}),
+        ...(sv.volumes ? { volumes: sv.volumes.map((v) => { if (typeof v === 'object') return v; const [src, dst] = String(v).split(':'); return /^[./~]/.test(src) ? { type: 'bind', source: resolve(base, src), target: dst } : { type: 'volume', source: src, target: dst }; }) } : {}),
+        ...(sv.build ? { build: typeof sv.build === 'string' ? { context: resolve(base, sv.build), dockerfile: 'Dockerfile' } : { ...sv.build, context: resolve(base, sv.build.context ?? '.') } } : {}) }]));
+      out(JSON.stringify({ name: project || basename(base).toLowerCase(), services, networks: { default: { name: `${project || basename(base).toLowerCase()}_default` } } })); break;
+    }
+    if (sub === 'up') {
+      if (st.composeFail) { process.stderr.write('compose up: échec simulé\n'); process.exit(1); }
+      project ||= y.name || basename(base).toLowerCase(); const net = `${project}_default`; const P = 'com.docker.compose.project';
+      if (!st.networks.some((n) => n.name === net)) st.networks.push({ name: net, labels: { [P]: project } });
+      for (const [svc, sv] of Object.entries(y.services ?? {})) {
+        const name = `${project}-${svc}-1`; const old = st.containers.find((c) => c.Name === `/${name}`); if (old) { kill(old); st.containers = st.containers.filter((c) => c !== old); }
+        const own = Array.isArray(sv.labels) ? Object.fromEntries(sv.labels.map((x) => [x.split('=')[0], x.split('=').slice(1).join('=')])) : (sv.labels ?? {});
+        const labels = { ...own, [P]: project, 'com.docker.compose.service': svc };
+        let image = sv.image ?? `${project}-${svc}`; let cmd; let cwd;
+        if (sv.build) {
+          const ctx = resolve(base, typeof sv.build === 'string' ? sv.build : sv.build.context ?? '.'); image = sv.image ?? `${project}-${svc}`;
+          if (!st.images.includes(image)) st.images.push(image);
+          (st.imageLabels ||= {})[image] = { ...(sv.build.labels ?? {}), [P]: project }; cmd = null; cwd = ctx;
+        } else if (!st.images.includes(image)) st.images.push(image);
+        const c = await previewCtr({ name, image, labels, env: Object.entries(sv.environment ?? {}).map(([k, v]) => `${k}=${v}`), cmd, dir: cwd, net, exposed: (sv.expose ?? []).map(Number) });
+        c.State = { Status: 'running' }; st.containers.push(c); save();
+        if (isPreview(c) && c._port) { keep(c); save(); }
+        out(` Container ${name}  Started`);
+      }
+      break;
+    }
+    process.stderr.write(`compose ${sub}: non simulé\n`); process.exit(1);
+  }
   case 'ps': {
     const all = a.some((x) => /^-[a-zA-Z]*a/.test(x) || x === '--all'); const f = filt(a);
     out(st.containers.filter((c) => (all || c.State.Status === 'running') && match(c.Config.Labels || {}, f)).map((c) => (a.includes('--no-trunc') ? c.Id : c.Id.slice(0, 12))).join('\n'));
     break;
   }
   case 'inspect': {
-    const fi = a.indexOf('--format'); const fmt = fi >= 0 ? a[fi + 1] : null;
-    const ids = a.slice(1).filter((x, i, arr) => x !== '--format' && arr[i - 1] !== '--format');
+    let fmt = null; const ids = [];
+    for (let i = 1; i < a.length; i++) { if (a[i] === '--format' || a[i] === '-f') fmt = a[++i]; else if (a[i] === '--type') i++; else ids.push(a[i]); }
     const cs = ids.map(find).filter(Boolean);
     if (!cs.length) { process.stderr.write(`Error: No such object: ${ids.join(' ')}\n`); process.exit(1); }
     if (fmt === '{{.State.Status}}') { out(cs.map((c) => c.State.Status).join('\n')); break; }
+    if (fmt === '{{json .Config.ExposedPorts}}') { out(cs.map((c) => JSON.stringify(c.Config.ExposedPorts ?? null)).join('\n')); break; }
     if (!fmt) { out(JSON.stringify(cs)); break; }
     if (fmt === '{{.Name}}') { out(cs.map((c) => c.Name).join('\n')); break; }
     const m = /^\{\{index \.Config\.Labels "([^"]+)"\}\}$/.exec(fmt);
     if (m) { out(cs.map((c) => (c.Config.Labels || {})[m[1]] ?? '').join('\n')); break; }
     process.stderr.write(`format non simulé: ${fmt}\n`); process.exit(1);
   }
-  case 'rm': { const ids = a.slice(1).filter((x) => !x.startsWith('-')); for (const id of ids) { const c = find(id); if (c) st.containers = st.containers.filter((x) => x !== c); } save(); out(ids.join('\n')); break; }
+  case 'rm': { const ids = a.slice(1).filter((x) => !x.startsWith('-')); for (const id of ids) { const c = find(id); if (c) { kill(c); st.containers = st.containers.filter((x) => x !== c); } } save(); out(ids.join('\n')); break; }
+  case 'logs': {
+    const n = a.includes('--tail') ? Number(a[a.indexOf('--tail') + 1]) : 1000; const c = find(a[a.length - 1]);
+    if (!c) { process.stderr.write(`Error: No such container: ${a[a.length - 1]}\n`); process.exit(1); }
+    const f = `${ctrDir(c.Id)}.log`; out(existsSync(f) ? readFileSync(f, 'utf8').split('\n').filter(Boolean).slice(-n).join('\n') : ''); break;
+  }
   case 'network': case 'volume': {
     const key = a[0] === 'network' ? 'networks' : 'volumes';
     if (a[1] === 'ls') out(st[key].filter((x) => match(x.labels || {}, filt(a))).map((x) => x.name).join('\n'));
@@ -46,31 +132,110 @@ switch (a[0]) {
     break;
   }
   case 'image': {
-    if (a[1] === 'inspect') { if (!st.images.includes(a[2])) { process.stderr.write(`Error: No such image: ${a[2]}\n`); process.exit(1); } out(JSON.stringify([{ RepoTags: [a[2]] }])); }
-    else if (a[1] === 'ls') out(st.images.join('\n'));
-    else if (a[1] === 'rm') { st.images = st.images.filter((x) => x !== a[2]); save(); }
+    if (a[1] === 'inspect') {
+      let fmt = null; const names = []; for (let i = 2; i < a.length; i++) { if (a[i] === '-f' || a[i] === '--format') fmt = a[++i]; else names.push(a[i]); }
+      const t = names[0]; if (!st.images.includes(t)) { process.stderr.write(`Error: No such image: ${t}\n`); process.exit(1); }
+      // EXPOSE du Dockerfile, relevé à la construction
+      if (fmt === '{{json .Config.ExposedPorts}}') { const e = st.imageExpose?.[t] ?? []; out(e.length ? JSON.stringify(Object.fromEntries(e.map((p) => [`${p}/tcp`, {}]))) : 'null'); }
+      else out(JSON.stringify([{ RepoTags: [t] }]));
+    }
+    // étiquettes des images: st.imageLabels[tag]; une image du navigateur porte syshub.browser-image=1
+    else if (a[1] === 'ls') { const f = filt(a); out(st.images.filter((t) => match(st.imageLabels?.[t] ?? (t.startsWith('syshub/browser:') ? { 'syshub.browser-image': '1' } : {}), f)).join('\n')); }
+    else if (a[1] === 'rm') { const rm = a.slice(2).filter((x) => !x.startsWith('-')); st.images = st.images.filter((x) => !rm.includes(x)); save(); }
+    else if (a[1] === 'prune') out('Total reclaimed space: 0B');
     break;
   }
+  case 'builder': out('Total: 0B'); break;
+  // flux en direct (docker-host.sh watch): les événements de st.events puis on attend; une série st.stats toutes les 200 ms,
+  // précédée de ESC[H comme le vrai « docker stats » (sans --no-stream)
+  case 'events': for (const e of st.events ?? []) out(JSON.stringify(e)); setInterval(() => {}, 1 << 30); break;
+  case 'stats': { const frame = () => process.stdout.write('\x1b[H' + (st.stats ?? []).map((s) => JSON.stringify(s)).join('\n') + '\n\x1b[J'); process.stdout.on('error', () => process.exit(0)); frame(); setInterval(frame, 200); break; }
   case 'build': {
     if (st.buildFail) { process.stderr.write('E: Unable to locate package chromium\n'); process.exit(1); }
-    const tag = a[a.indexOf('-t') + 1]; if (!st.images.includes(tag)) st.images.push(tag); save(); out(`Successfully tagged ${tag}`); break;
+    const tag = a[a.indexOf('-t') + 1]; if (!st.images.includes(tag)) st.images.push(tag);
+    // étiquettes (--label), contexte et EXPOSE du Dockerfile: une image d'application de relecture
+    const labels = {}; let df = 'Dockerfile'; let ctx = '.';
+    for (let i = 1; i < a.length; i++) {
+      if (a[i] === '--label') { const x = a[++i]; labels[x.split('=')[0]] = x.split('=').slice(1).join('='); }
+      else if (a[i] === '-f' || a[i] === '--file') df = a[++i]; else if (a[i] === '-t' || a[i] === '--tag') i++;
+      else if (!a[i].startsWith('-')) ctx = a[i];
+    }
+    if (Object.keys(labels).length) { st.imageLabels ||= {}; st.imageLabels[tag] = labels; }
+    const dfile = resolve(ctx, df);
+    if (existsSync(dfile)) {
+      const exp = [...readFileSync(dfile, 'utf8').matchAll(/^\s*EXPOSE\s+(.+)$/gim)].flatMap((m) => m[1].trim().split(/\s+/)).map((x) => Number(x.split('/')[0])).filter(Boolean);
+      (st.imageExpose ||= {})[tag] = exp; (st.imageCtx ||= {})[tag] = resolve(ctx);
+    }
+    save(); out(`Successfully tagged ${tag}`); break;
   }
-  case 'run': {
-    let i = 1; const labels = {}; const env = []; let name = '';
+  case 'create': case 'run': {
+    let i = 1; const labels = {}; const env = []; let name = ''; const expose = [];
     for (; i < a.length && a[i].startsWith('-'); i++) {
       const [k, v] = a[i].includes('=') ? [a[i].slice(0, a[i].indexOf('=')), a[i].slice(a[i].indexOf('=') + 1)] : [a[i], undefined];
       const val = () => v ?? a[++i];
       if (k === '--name') name = val(); else if (k === '--label' || k === '-l') { const x = val(); labels[x.split('=')[0]] = x.split('=').slice(1).join('='); }
       else if (k === '-e' || k === '--env') env.push(val());
-      else if (['--shm-size', '--memory', '--pids-limit', '--cap-drop', '--security-opt', '--add-host', '--restart', '--network', '-p'].includes(k)) { if (v === undefined) i++; }
+      else if (k === '--expose') expose.push(Number(val()));
+      else if (['--shm-size', '--memory', '--pids-limit', '--cap-drop', '--security-opt', '--add-host', '--restart', '--network', '-p', '-w', '--workdir', '--user', '-u', '--entrypoint'].includes(k)) { if (v === undefined) i++; }
     }
-    const image = a[i]; if (!st.images.includes(image) && !st.pullable) { process.stderr.write(`Unable to find image '${image}'\n`); process.exit(125); }
+    const image = a[i];
+    // create: l'image est téléchargée au besoin (node:22-alpine du conteneur générique)
+    if (a[0] === 'create' && !st.images.includes(image)) st.images.push(image);
+    if (!st.images.includes(image) && !st.pullable) { process.stderr.write(`Unable to find image '${image}'\n`); process.exit(125); }
     if (st.containers.some((c) => c.Name === `/${name}`)) { process.stderr.write(`Conflict. The container name "/${name}" is already in use\n`); process.exit(125); }
+    if (labels['syshub.preview'] !== undefined) {
+      // application de relecture: create = sa commande (code copié ensuite par docker cp), run = image construite (Dockerfile)
+      const cmd = a[0] === 'create' ? a.slice(i + 1) : null;
+      const exposed = [...expose, ...(st.imageExpose?.[image] ?? [])];
+      const c = await previewCtr({ name, image, labels, env, cmd, exposed, dir: a[0] === 'run' ? st.imageCtx?.[image] : undefined });
+      st.containers.push(c); save();
+      if (a[0] === 'run') { c.State.Status = 'running'; keep(c); save(); }
+      out(c.Id); break;
+    }
     const id = Array.from({ length: 64 }, () => '0123456789abcdef'[Math.floor(Math.random() * 16)]).join('');
     st.containers.push({ Id: id, Name: `/${name}`, Created: new Date().toISOString(), State: { Status: 'running' }, Config: { Image: image, Labels: labels, Env: env }, NetworkSettings: { Ports: {} }, ...(st.viewPort ? { _view_port: st.viewPort } : {}) });
     save(); out(id); break;
   }
-  case 'start': { const c = find(a[1]); if (!c) { process.stderr.write('No such container\n'); process.exit(1); } c.State.Status = 'running'; save(); out(a[1]); break; }
+  case 'start': {
+    const c = find(a[1]); if (!c) { process.stderr.write('No such container\n'); process.exit(1); }
+    const was = c.State.Status; c.State = { Status: 'running' }; save();
+    if (isPreview(c) && c._port && was !== 'running') { keep(c); save(); }
+    out(a[1]); break;
+  }
+  case 'cp': {
+    // docker cp - <conteneur>:<dossier>: archive tar sur stdin, extraite dans le disque du conteneur
+    const [src, dst] = a.slice(1).filter((x) => x === '-' || !x.startsWith('-'));
+    const m = /^([^:]+):(.+)$/.exec(dst || ''); const c = m && find(m[1]);
+    if (src !== '-' || !c) { process.stderr.write(`cp non simulé ou conteneur absent: ${a.slice(1).join(' ')}\n`); process.exit(1); }
+    const target = join(ctrDir(c.Id), m[2].replace(/^\/+/, '')); mkdirSync(target, { recursive: true });
+    const r = spawnSync('tar', ['-x', '-C', target, '-f', '-'], { input: readFileSync(0) });
+    if (r.status !== 0) { process.stderr.write(`tar: ${r.stderr}\n`); process.exit(1); }
+    break;
+  }
+  case '__keep': {
+    // processus d'un conteneur d'aperçu: sa commande (conteneur générique), sinon un serveur des fichiers de l'image; il
+    // s'arrête quand le conteneur est supprimé ou arrêté, quand l'état disparaît (fin du test), ou au bout de 30 minutes
+    const id = a[1]; const c0 = st.containers.find((c) => c.Id === id); if (!c0?._port) process.exit(1);
+    mkdirSync(c0._dir, { recursive: true }); mkdirSync(join(dir, 'ctr'), { recursive: true });
+    const log = openSync(`${ctrDir(id)}.log`, 'a');
+    const cmd = c0._cmd?.length ? c0._cmd : ['node', '-e', SERVE];
+    const env = { ...process.env, ...parseEnv(c0.Config.Env), PORT: String(c0._port), HOST: '127.0.0.1' };
+    const child = spawn(cmd[0] === 'node' ? process.execPath : cmd[0], cmd.slice(1), { cwd: c0._dir, env, stdio: ['ignore', log, log], detached: true });
+    const stop = () => { try { process.kill(-child.pid, 'SIGTERM'); } catch { /* déjà fini */ } process.exit(0); };
+    process.on('SIGTERM', stop); process.on('SIGINT', stop);
+    child.on('exit', (code) => {
+      const release = lock();
+      try { const s = load(); const c = s.containers.find((x) => x.Id === id); if (c && c.State.Status === 'running') { c.State = { Status: 'exited', ExitCode: code ?? 1 }; write(s); } } catch { /* état illisible */ }
+      release(); process.exit(0);
+    });
+    const t0 = Date.now();
+    setInterval(() => {
+      if (!existsSync(file) || Date.now() - t0 > 30 * 60_000) stop();
+      let s; try { s = JSON.parse(readFileSync(file, 'utf8')); } catch { return; }
+      const c = s.containers.find((x) => x.Id === id); if (!c || c.State.Status !== 'running') stop();
+    }, 500);
+    break;
+  }
   case 'exec': {
     let i = 1; while (i < a.length && a[i].startsWith('-')) i++;
     const c = find(a[i] || ''); if (!c || c.State.Status !== 'running') { process.stderr.write(`Error: No such container: ${a[i]}\n`); process.exit(1); }

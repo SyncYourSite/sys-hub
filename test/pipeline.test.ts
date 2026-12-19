@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeHub, waitFor, events, branchExists, gitOut, sleep, type TestHub } from './helpers.ts';
 import type { RunRow } from '../src/types.ts';
+import { NO_FIX_WHY } from '../src/pipeline.ts';
 
 const NODES = [{ id: 'dev', caps: ['build'], max_parallel: 2 }, { id: 'qa1', caps: ['qa'], max_parallel: 3 }];
 
@@ -180,6 +181,46 @@ edges:
     } finally { await t.close(); }
   });
 
+  it('étapes agent parallèles (même worktree): jamais « wt_of invalide », même quand la file les relit dans le désordre', async () => {
+    const yaml = `
+name: par4
+repo: demo
+steps:
+  - { id: task, type: input }
+  - { id: a, type: agent, role: build, node_cap: build, prompt: "STUB write a.txt a" }
+  - { id: b, type: agent, role: build, node_cap: build, prompt: "STUB write b.txt b" }
+  - { id: c, type: agent, role: build, node_cap: build, prompt: "STUB write c.txt c" }
+  - { id: d, type: agent, role: build, node_cap: build, prompt: "STUB write d.txt d" }
+  - { id: g, type: gate, join: all }
+edges:
+  - { id: ea, from: task, to: a }
+  - { id: eb, from: task, to: b }
+  - { id: ec, from: task, to: c }
+  - { id: ed, from: task, to: d }
+  - { id: ga, from: a, to: g }
+  - { id: gb, from: b, to: g }
+  - { id: gc, from: c, to: g }
+  - { id: gd, from: d, to: g }
+`;
+    for (let k = 0; k < 3; k++) {
+      const t = makeHub({ nodes: [{ id: 'dev', caps: ['build'], max_parallel: 4 }] });
+      try {
+        // machine occupée au lancement (pause): les 4 attendent; à la reprise, la file les relit, ici la suite d'abord
+        t.hub.runs.setPaused('dev', true);
+        const id = await t.hub.engine.start(yaml, `Quatre étapes ${k}`);
+        const runs = await waitFor(() => { const r = t.hub.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? ORDER BY rowid', id); return r.length === 4 && r; }, 10_000, '4 runs');
+        const owner = runs.find(r => !JSON.parse(r.task).wt_of)!;
+        assert.ok(owner, 'une étape crée le worktree, les autres le continuent');
+        for (const r of runs) if (r.id !== owner.id) t.hub.db.run('UPDATE runs SET created_at=? WHERE id=?', owner.created_at - 1 - k, r.id);
+        t.hub.runs.setPaused('dev', false);
+        await openGate(t, id);
+        const after = t.hub.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=?', id);
+        assert.deepEqual(after.map(r => r.state), ['done', 'done', 'done', 'done'], after.map(r => r.note).join(' | '));
+        assert.ok(!after.some(r => /wt_of/.test(r.note ?? '')));
+      } finally { await t.close(); }
+    }
+  });
+
   it('annulation du pipeline: runs actifs annulés, porte fermée', async () => {
     const t = makeHub({ nodes: NODES });
     try {
@@ -222,6 +263,195 @@ describe('pipeline: redémarrage du hub', () => {
       assert.equal(t.hub.db.all('SELECT id FROM runs WHERE pipeline_run_id=?', id).length, before, 'aucun run en double');
       assert.equal(t.hub.db.all(`SELECT id FROM gates WHERE pipeline_run_id=?`, id).length, 1);
       assert.equal(t.hub.db.get<{ n: number }>(`SELECT COUNT(*) n FROM runs WHERE pipeline_run_id=? AND handled=0`, id)!.n, 0, 'tout est à nouveau marqué traité');
+    } finally { await t.close(); }
+  });
+});
+
+describe('relecture: une correction repart toujours vers un agent', () => {
+  /** build → relecture → ship (seulement « ok »): aucune flèche « fix » depuis la relecture. */
+  const terminal = `
+name: t-fin
+repo: demo
+steps:
+  - { id: task, type: input }
+  - { id: build, type: agent, role: build, node_cap: build, prompt: "STUB say je construis" }
+  - { id: review, type: gate, preview: false }
+  - { id: ship, type: command, command: ship }
+edges:
+  - { id: e_start, from: task, to: build, label: "Fais-le.", handoff: { task: true } }
+  - { id: e_review, from: build, to: review }
+  - { id: e_ship, from: review, to: ship, when: ok }
+`;
+  const pending = (t: TestHub, id: string) => t.hub.db.get<{ id: string }>(`SELECT id FROM gates WHERE pipeline_run_id=? AND state='pending'`, id);
+
+  it('sans flèche « fix »: route implicite vers le premier agent (même session), 3 corrections puis arrêt clair', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      const id = await t.hub.engine.start(terminal, 'Page contact');
+      let g = await openGate(t, id);
+      const snap = t.hub.engine.snapshot(id)!;
+      assert.deepEqual(snap.steps.find(s => s.id === 'review')!.gate.fixTarget, { stepId: 'build', label: 'le dev' });
+      assert.equal(snap.steps.find(s => s.id === 'review')!.gate.fixWhy, null, 'une cible: rien à expliquer');
+      assert.ok(!snap.spec.edges.some((e: { id: string }) => e.id.startsWith('__fix:')), 'la route implicite n\'est pas dans la carte');
+      for (let k = 1; k <= 3; k++) {
+        await t.hub.engine.decideGate(g.id, 'fix', `Correction ${k}`);
+        assert.equal(prState(t, id).state, 'running', 'le workflow repart tout de suite');
+        const builds = await waitFor(() => stepRuns(t, id, 'build').length === k + 1 && stepRuns(t, id, 'build'), 10_000, `build n°${k + 1}`);
+        const last = builds.at(-1)!;
+        assert.match(JSON.parse(last.task).prompt, new RegExp(`^Correction demandée à la relecture : Correction ${k}`));
+        g = await waitFor(() => { const x = pending(t, id); return x && x.id !== g.id && x; }, 20_000, `relecture n°${k + 1}`);
+        assert.equal(t.hub.runs.get(last.id)!.session_id, builds[0]!.session_id, 'même session (reprise)');
+      }
+      assert.equal(t.hub.db.all(`SELECT 1 FROM edge_events WHERE pipeline_run_id=? AND edge_id='__fix:review'`, id).length, 3);
+      assert.equal(t.hub.engine.snapshot(id)!.steps.find(s => s.id === 'ship')!.state, 'idle', 'une correction ne livre jamais');
+      await t.hub.engine.decideGate(g.id, 'fix', 'Correction 4');
+      const p = await waitPipe(t, id, 'stuck');
+      assert.match(p.stuck_reason ?? '', /relecture review : 3 corrections déjà demandées/);
+      await sleep(400); assert.equal(stepRuns(t, id, 'build').length, 4, 'aucun nouveau build après la 3e correction');
+    } finally { await t.close(); }
+  });
+
+  it('une flèche « fix » explicite garde la main (sa cible, son texte), jamais la route implicite', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      const id = await t.hub.engine.start(`
+name: t-explicite
+repo: demo
+steps:
+  - { id: task, type: input }
+  - { id: build, type: agent, role: build, node_cap: build, prompt: "STUB say build" }
+  - { id: fixer, type: agent, role: fix, node_cap: build, prompt: "STUB say je corrige" }
+  - { id: review, type: gate, preview: false }
+edges:
+  - { id: e_start, from: task, to: build, label: "Fais-le.", handoff: { task: true } }
+  - { id: e_review, from: build, to: review }
+  - { id: e_fixit, from: review, to: fixer, when: fix, label: "Corrige vite : {{human.comment}}", max: 1, then: stuck }
+  - { id: e_back, from: fixer, to: review }
+`, 'Tâche');
+      const g = await openGate(t, id);
+      assert.deepEqual(t.hub.engine.fixTarget(g.id), { stepId: 'fixer', label: 'le dev' });
+      await t.hub.engine.decideGate(g.id, 'fix', 'le titre');
+      const f = await waitFor(() => stepRuns(t, id, 'fixer')[0], 10_000, 'fixer lancé');
+      assert.match(JSON.parse(f.task).prompt, /^Corrige vite : le titre/);
+      assert.equal(stepRuns(t, id, 'build').length, 1, 'build ne repart pas');
+      const g2 = await waitFor(() => { const x = pending(t, id); return x && x.id !== g.id && x; }, 20_000, 'seconde relecture');
+      assert.equal(t.hub.db.all(`SELECT 1 FROM edge_events WHERE pipeline_run_id=? AND edge_id LIKE '__fix:%'`, id).length, 0);
+      await t.hub.engine.decideGate(g2.id, 'fix', 'encore');
+      assert.match((await waitPipe(t, id, 'stuck')).stuck_reason ?? '', /e_fixit.*bloquée/, 'son max à elle');
+    } finally { await t.close(); }
+  });
+
+  it('personne pour recevoir la correction (aucun agent avant, seulement un script): refusée, la relecture reste ouverte', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      for (const [name, steps, edges] of [
+        ['t-seule', '', '  - { id: e_r, from: task, to: review }'],
+        ['t-script', '  - { id: scan, type: script, script: scan, node_cap: qa }',
+          '  - { id: e_s, from: task, to: scan }\n  - { id: e_r, from: scan, to: review, when: pass }'],
+      ] as const) {
+        const id = await t.hub.engine.start(`
+name: ${name}
+repo: demo
+steps:
+  - { id: task, type: input }
+${steps}
+  - { id: review, type: gate, preview: false }
+edges:
+${edges}
+`, 'Tâche');
+        const g = await openGate(t, id);
+        const gate = t.hub.engine.snapshot(id)!.steps.find(s => s.id === 'review')!.gate;
+        assert.equal(gate.fixTarget, null, name);
+        // pourquoi, en mots simples: l'infobulle du bouton « Demander une correction » (fixWhy), et le refus
+        assert.equal(gate.fixWhy, NO_FIX_WHY, name); assert.deepEqual(t.hub.engine.fixInfo(g.id), { fixTarget: null, fixWhy: NO_FIX_WHY });
+        assert.doesNotMatch(NO_FIX_WHY, /« fix »|review|gate/, 'sans jargon');
+        await assert.rejects(() => t.hub.engine.decideGate(g.id, 'fix', 'à revoir'), { message: NO_FIX_WHY });
+        assert.equal(pending(t, id)?.id, g.id, 'toujours ouverte');
+        await t.hub.engine.decideGate(g.id, 'ok', '');
+        await waitPipe(t, id, 'done');
+      }
+    } finally { await t.close(); }
+  });
+
+  /** build → relecture, dont la seule flèche est le retour « correction » (comme la démo d'équipe): rien après la validation. */
+  const loopOnly = `
+name: t-retour
+repo: demo
+steps:
+  - { id: task, type: input }
+  - { id: build, type: agent, role: build, node_cap: build, prompt: "STUB say je construis" }
+  - { id: review, type: gate, preview: false }
+edges:
+  - { id: e_start, from: task, to: build, label: "Fais-le.", handoff: { task: true } }
+  - { id: e_review, from: build, to: review }
+  - { id: e_rework, from: review, to: build, when: fix, label: "Correction demandée : {{human.comment}}", max: 3, then: stuck }
+`;
+  const ended = (t: TestHub, id: string) => waitFor(() => ['done', 'stuck'].includes(prState(t, id).state) && prState(t, id), 10_000, `fin du workflow ${id}`);
+
+  it('relecture finale dont la seule flèche est la correction: corriger suit la flèche, valider termine le workflow (jamais bloqué)', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      const id = await t.hub.engine.start(loopOnly, 'Page contact');
+      const g = await openGate(t, id);
+      assert.deepEqual(t.hub.engine.fixTarget(g.id), { stepId: 'build', label: 'le dev' });
+      await t.hub.engine.decideGate(g.id, 'fix', 'le titre');
+      const builds = await waitFor(() => stepRuns(t, id, 'build').length === 2 && stepRuns(t, id, 'build'), 10_000, 'build repris');
+      assert.match(JSON.parse(builds[1]!.task).prompt, /^Correction demandée : le titre/);
+      const g2 = await waitFor(() => { const x = pending(t, id); return x && x.id !== g.id && x; }, 20_000, 'seconde relecture');
+      await t.hub.engine.decideGate(g2.id, 'ok', '');
+      const end = await ended(t, id);
+      assert.equal(end.state, 'done', `valider termine le workflow (raison : ${end.stuck_reason})`);
+      assert.equal(end.stuck_reason, null);
+      assert.equal(t.hub.engine.snapshot(id)!.steps.find(s => s.id === 'review')!.state, 'done');
+      await sleep(300); assert.equal(stepRuns(t, id, 'build').length, 2, 'valider ne relance personne');
+      // relecture sautée au lancement: elle vaut une validation, le workflow se termine aussi
+      const skipped = await t.hub.engine.start(loopOnly, 'Sans relecture', { skip: ['review'] });
+      const s = await ended(t, skipped);
+      assert.equal(s.state, 'done', `relecture sautée (raison : ${s.stuck_reason})`);
+    } finally { await t.close(); }
+  });
+
+  it('bloqué par l\'ancien moteur après « Valider » (relecture dont la seule flèche est la correction): le redémarrage du hub le termine', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      const OLD = 'aucune flèche pour le résultat "ok" depuis review';
+      const [a, b] = [await t.hub.engine.start(loopOnly, 'Validée avant le correctif'), await t.hub.engine.start(loopOnly, 'Autre arrêt')];
+      for (const id of [a, b]) {
+        const g = await openGate(t, id);
+        // l'état laissé par l'ancien moteur: ta validation notée, le workflow arrêté dessus (b: un autre arrêt, un vrai)
+        t.hub.db.run(`UPDATE gates SET state='decided', decision='ok', decided_at=? WHERE id=?`, Date.now(), g.id);
+        t.hub.db.run(`UPDATE pipeline_runs SET state='stuck', stuck_reason=?, stuck_step='review' WHERE id=?`, id === a ? OLD : 'run failed à l\'étape build', id);
+      }
+      t.hub.engine.recover(); await t.hub.engine.idle();
+      assert.deepEqual({ ...prState(t, a) }, { state: 'done', stuck_reason: null }, 'ta validation termine le workflow');
+      assert.deepEqual({ ...prState(t, b) }, { state: 'stuck', stuck_reason: 'run failed à l\'étape build' }, 'un autre arrêt ne bouge pas');
+    } finally { await t.close(); }
+  });
+
+  it('relecture sautée (au lancement, ou en cours de route après une correction) arrêtée par l\'ancien moteur: le redémarrage la termine aussi', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      const OLD = 'aucune flèche pour le résultat "ok" depuis review';
+      const visits = (id: string) => (JSON.parse(t.hub.db.get<{ step_runs: string }>('SELECT step_runs FROM pipeline_runs WHERE id=?', id)!.step_runs) as Record<string, string[]>).review ?? [];
+      const lastGate = (id: string) => t.hub.db.get<{ decision: string }>('SELECT decision FROM gates WHERE pipeline_run_id=? ORDER BY created_at DESC LIMIT 1', id)?.decision ?? null;
+      // sautée au lancement: aucune porte en base
+      const atLaunch = await t.hub.engine.start(loopOnly, 'Relecture sautée au lancement', { skip: ['review'] });
+      assert.equal((await ended(t, atLaunch)).state, 'done');
+      // sautée en cours de route (case « sauter » pendant le travail du dev), après une correction: la dernière porte dit « fix »
+      const midway = await t.hub.engine.start(loopOnly, 'Relecture sautée après une correction');
+      await t.hub.engine.decideGate((await openGate(t, midway)).id, 'fix', 'encore');
+      t.hub.engine.setSkip(midway, ['review']);
+      assert.equal((await ended(t, midway)).state, 'done');
+      assert.deepEqual([visits(atLaunch).at(-1), lastGate(atLaunch)], ['skip', null], 'sautée au lancement: aucune porte');
+      assert.deepEqual([visits(midway).at(-1), lastGate(midway)], ['skip', 'fix'], 'sautée après une correction');
+      // l'état laissé par l'ancien moteur: le saut valait « ok », et « ok » ne trouvait aucune flèche
+      for (const id of [atLaunch, midway]) t.hub.db.run(`UPDATE pipeline_runs SET state='stuck', finished_at=NULL, stuck_reason=?, stuck_step='review' WHERE id=?`, OLD, id);
+      t.hub.engine.recover(); await t.hub.engine.idle();
+      for (const id of [atLaunch, midway]) {
+        assert.deepEqual({ ...prState(t, id) }, { state: 'done', stuck_reason: null }, `relecture sautée: le workflow se termine (${id})`);
+        assert.equal(t.hub.engine.snapshot(id)!.steps.find(s => s.id === 'review')!.state, 'skip');
+      }
+      await sleep(300); assert.equal(stepRuns(t, midway, 'build').length, 2, 'rien n\'est relancé');
     } finally { await t.close(); }
   });
 });

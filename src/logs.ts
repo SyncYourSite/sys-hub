@@ -73,7 +73,8 @@ export class LogStore extends EventEmitter {
 }
 export interface ActivityItem { key: string; ts: number; source: LogSource; node: string | null; run: string | null; level: LogLevel; kind: string; text: string }
 
-const QUIET = new Set(['github-status', 'vscode-requests', 'vscode-status', 'status', 'tail', 'stderr', 'logs']);
+// docker-http: chaque page de l'application d'une relecture passe par la VM Docker (une ligne par requête serait du bruit)
+const QUIET = new Set(['github-status', 'vscode-requests', 'vscode-status', 'status', 'tail', 'stderr', 'logs', 'docker-http']);
 
 /** Enregistre dans le journal chaque échange avec une machine (sauf le suivi de routine quand tout va bien). */
 export class LoggingTransport implements Transport {

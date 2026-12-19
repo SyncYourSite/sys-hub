@@ -36,6 +36,8 @@ describe('VM Docker partagée: le nettoyeur supprime ce que plus aucun agent n\'
       ],
       networks: [{ name: 'hub-p_aaaaaa111111_default', labels: { [P]: 'hub-p_aaaaaa111111' } }, { name: 'a-la-main', labels: { 'syshub.owner': 'p_aaaaaa111111' } }, { name: 'autre', labels: {} }],
       volumes: [{ name: 'hub-p_aaaaaa111111_data', labels: { [P]: 'hub-p_aaaaaa111111' } }, { name: 'v-b', labels: { 'syshub.owner': 'p_bbbbbb222222' } }],
+      images: ['hub-p_aaaaaa111111-web:latest', 'outil-a:1', 'nginx:alpine', 'hub-p_bbbbbb222222-api:latest'],
+      imageLabels: { 'hub-p_aaaaaa111111-web:latest': { [P]: 'hub-p_aaaaaa111111' }, 'outil-a:1': { 'syshub.owner': 'p_aaaaaa111111' }, 'hub-p_bbbbbb222222-api:latest': { [P]: 'hub-p_bbbbbb222222' } },
     });
     try {
       const st = JSON.parse(b.run(['stacks']).stdout);
@@ -52,6 +54,8 @@ describe('VM Docker partagée: le nettoyeur supprime ce que plus aucun agent n\'
       assert.deepEqual(d.containers.map((c: any) => c.Name), ['/api', '/registry']);
       assert.deepEqual(d.networks.map((x: any) => x.name), ['autre'], 'réseaux de la pile et du propriétaire supprimés');
       assert.deepEqual(d.volumes.map((x: any) => x.name), ['v-b'], 'volume de la pile supprimé, celui du propriétaire actif gardé');
+      assert.deepEqual(d.images, ['nginx:alpine', 'hub-p_bbbbbb222222-api:latest'], 'images construites par la pile et par le propriétaire supprimées; image téléchargée et pile active gardées');
+      assert.match(readFileSync(join(b.root, 'stub', 'docker.calls'), 'utf8'), /^builder prune -f --filter until=24h$/m, 'vieux cache de construction purgé');
       assert.deepEqual(JSON.parse(readFileSync(join(b.hub, 'docker', 'active.json'), 'utf8')).owners, ['p_bbbbbb222222'], 'propriétaires invalides ignorés');
       const log = readFileSync(join(b.hub, 'docker', 'reaper.log'), 'utf8');
       assert.match(log, /supprimé owner=p_aaaaaa111111 raison="plus aucun agent actif" conteneurs=hub-p_aaaaaa111111-web-1,hub-p_aaaaaa111111-db-db-1/);
@@ -132,6 +136,7 @@ describe('VM Docker partagée: le nettoyeur supprime ce que plus aucun agent n\'
     const t: TestHub = makeHub({ nodes: [{ id: 'dev', caps: ['build'] }, { id: 'dock', caps: ['docker'] }] });
     try {
       const nodeHub = (id: string) => t.hub.nodes().find(x => x.id === id)!.local!.hub_home;
+      assert.deepEqual(t.hub.mcp.overview().nodes.map((n: { id: string }) => n.id), ['dev'], 'la VM Docker reste hors de la synchronisation MCP');
       // la machine de dev a reçu l'accès (ici sans SSH: on écrit ce que « config » aurait écrit)
       mkdirSync(join(nodeHub('dev'), 'docker'), { recursive: true });
       writeFileSync(join(nodeHub('dev'), 'docker', 'env'), 'DOCKER_HOST=ssh://syshub-docker\nHUB_DOCKER_ADDR=syshub-docker.orb.local\n');
@@ -163,6 +168,36 @@ describe('VM Docker partagée: le nettoyeur supprime ce que plus aucun agent n\'
       assert.match(logs, new RegExp(`VM Docker dock : conteneurs supprimés \\(plus aucun agent actif\\) : hub-${id}-web-1 · ${id}`));
       await assert.rejects(t.hub.docker.stacks('dev'), /n'est pas une VM Docker/);
       await assert.rejects(t.hub.docker.stopOwner('dock', 'p_x;ls'), /propriétaire invalide/);
+    } finally { await t.close(); }
+  });
+
+  it('direct: tant que l\'interface regarde, un flux « docker-watch » donne les changements de conteneurs et les mesures; fermé ensuite', async () => {
+    const t: TestHub = makeHub({ nodes: [{ id: 'dev', caps: ['build'] }, { id: 'dock', caps: ['docker'] }] });
+    const WEB = 'hub-p_aaaaaa111111-web-1';
+    // seulement les flux de CE bac à sable (STUB_STATE dans leur environnement): une démo qui tourne à côté a les siens
+    const leftovers = () => spawnSync('pgrep', ['-f', 'test/stub/docker (events|stats)'], { encoding: 'utf8' }).stdout.trim().split('\n').filter(Boolean)
+      .filter(pid => spawnSync('ps', ['eww', '-o', 'command=', '-p', pid], { encoding: 'utf8' }).stdout.includes(`STUB_STATE=${t.sb.stubState}`)).join('\n');
+    try {
+      writeFileSync(join(t.sb.stubState, 'docker.json'), JSON.stringify({ containers: [], networks: [], volumes: [],
+        events: [{ Type: 'container', Action: 'start', Actor: { ID: 'abcdef1234567890', Attributes: { name: WEB, [P]: 'hub-p_aaaaaa111111' } }, time: 1797000000 },
+          { Type: 'container', Action: 'die', Actor: { ID: 'abcdef1234567890', Attributes: { name: WEB, exitCode: '137', 'syshub.owner': 'p_aaaaaa111111' } }, time: 1797000001 }],
+        stats: [{ BlockIO: '0B / 0B', CPUPerc: '1.25%', Container: 'abcdef123456', ID: 'abcdef123456', MemPerc: '0.61%', MemUsage: '12.5MiB / 2GiB', Name: WEB, NetIO: '1kB / 2kB', PIDs: '3' }] }));
+      const got: { host: string; event?: { action: string; name: string; exit: string | null; owner: string | null; project: string | null }; stats?: unknown[] }[] = [];
+      t.hub.bus.on('push', (m: { type: string; data: never }) => { if (m.type === 'docker-live') got.push(m.data); });
+      (t.hub.docker as unknown as { o: { watchIdleMs: number } }).o.watchIdleMs = 3000;
+      assert.deepEqual(t.hub.docker.watch('dock'), { live: null });
+      assert.throws(() => t.hub.docker.watch('dev'), /n'est pas une VM Docker/);
+      await waitFor(() => got.some(x => x.stats), 10_000, 'mesures reçues');
+      assert.deepEqual(got.filter(x => x.event).map(x => [x.host, x.event!.action, x.event!.name, x.event!.exit, x.event!.owner, x.event!.project]),
+        [['dock', 'start', WEB, null, null, 'hub-p_aaaaaa111111'], ['dock', 'die', WEB, '137', 'p_aaaaaa111111', null]]);
+      assert.deepEqual(got.find(x => x.stats)!.stats, [{ name: WEB, cpu: '1.25%', mem: '12.5MiB / 2GiB', memp: '0.61%', net: '1kB / 2kB', pids: '3' }]);
+      assert.equal(t.hub.docker.live.dock.events[0].action, 'die', 'le plus récent d\'abord');
+      assert.ok(t.hub.docker.watching('dock')); assert.notEqual(leftovers(), '', 'le flux tourne (faux docker events + stats)');
+      t.hub.docker.watch('dock');                                 // l'interface regarde encore: le même flux
+      assert.equal(readFileSync(join(t.sb.stubState, 'docker.calls'), 'utf8').split('\n').filter(l => l.startsWith('events ')).length, 1, 'un seul flux');
+      // plus personne ne regarde: le flux se ferme, sans laisser de processus derrière
+      await waitFor(() => !t.hub.docker.watching('dock'), 15_000, 'flux fermé');
+      await waitFor(() => leftovers() === '', 5000, 'processus du flux arrêtés');
     } finally { await t.close(); }
   });
 });

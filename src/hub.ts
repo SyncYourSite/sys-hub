@@ -5,13 +5,13 @@ import { parse as parseYaml } from 'yaml';
 import { Db } from './db.ts';
 import { RunManager } from './runs.ts';
 import { PipelineEngine, type ValidationCtx } from './pipeline.ts';
-import { PreviewService } from './preview.ts';
+import { PreviewService, reviewTarget } from './preview.ts';
 import { LocalTransport, SshTransport, type Transport } from './transport.ts';
 import { ClaudeLogins } from './claudelogin.ts';
 import { LogStore, LoggingTransport } from './logs.ts';
 import { McpSync } from './mcp.ts';
 import { ProposalService } from './proposals.ts';
-import { SetupEngine, SshAdmin, LocalAdmin, SshKeyscan, type Admin, type HostKeys } from './setup.ts';
+import { SetupEngine, SshAdmin, LocalAdmin, SshKeyscan, dockerOnly, type Admin, type HostKeys } from './setup.ts';
 import { indexBrains, listRoles, loadNodes, readPipeline, writeJournal } from './brains.ts';
 import { GitHubs } from './github.ts';
 import { Plane } from './plane.ts';
@@ -20,6 +20,15 @@ import { Browsers } from './browser.ts';
 import type { NodeConf, RunRow, TaskSpec } from './types.ts';
 import { VsCodes } from './vscode.ts';
 import { Obsidian } from './obsidian.ts';
+import { existsSync } from 'node:fs';
+import { listPipelines } from './brains.ts';
+import { publishBrains } from './brainsgit.ts';
+import { readProjectConf, serversFor, extrasFor, teamOfStep, PROJECT_RE, type ProjectConf } from './projectconf.ts';
+import { TaskBoard } from './tasks.ts';
+import { GitView } from './gitview.ts';
+import { ProjectMemory } from './context.ts';
+import { Observer } from './observer.ts';
+import { Uploads } from './uploads.ts';
 
 export interface HubConfig {
   brains: string; data: string; port: number; host: string;
@@ -49,6 +58,12 @@ export function loadConfig(file?: string, env = process.env): HubConfig {
 export interface Hub {
   cfg: HubConfig; db: Db; runs: RunManager; engine: PipelineEngine; previews: PreviewService; bus: EventEmitter; logs: LogStore; transport: Transport; mcp: McpSync; setup: SetupEngine; proposals: ProposalService; logins: ClaudeLogins; vscode: VsCodes; github: GitHubs; obsidian: Obsidian; plane: Plane; docker: DockerHosts; browsers: Browsers;
   nodes: () => NodeConf[]; ctx: () => ValidationCtx; reload: () => void; start: () => void; stop: () => Promise<void>;
+  tasks: TaskBoard; git: GitView; memory: ProjectMemory; confOf: (project: string) => ProjectConf; pipelinesOf: (project: string) => string[];
+  /** Agent observateur de la relecture humaine (erreurs, requêtes en échec, actions, captures → tâches). */
+  observer: Observer;
+  /** Images envoyées par l'humain (POST /api/uploads), jointes aux commentaires, relectures, messages et tâches. */
+  uploads: Uploads;
+  publish: (paths: string[], message: string) => Promise<{ commit: string | null; pushed: boolean; error?: string }>; forgetConf: (project?: string) => void;
 }
 
 export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?: (m: string) => void; admin?: Admin; hostKeys?: HostKeys } = {}): Hub {
@@ -63,20 +78,51 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     : new SshTransport({ controlDir: cfg.sshControlDir ?? join(cfg.data, 'ssh'), defaultKey: cfg.sshKey, knownHosts: join(cfg.data, 'known_hosts') }));
   const transport = new LoggingTransport(rawTransport, logs);
   if (!opts.transport && cfg.transport === 'ssh') mkdirSync(cfg.sshControlDir ?? join(cfg.data, 'ssh'), { recursive: true, mode: 0o700 });
-  const mcp = new McpSync({ db, brains: cfg.brains, nodes: () => nodes, transport, log });
+  // une VM Docker n'a ni agent ni MCP: elle reste hors de la synchronisation MCP
+  const mcp = new McpSync({ db, brains: cfg.brains, nodes: () => nodes.filter(n => !dockerOnly(n)), transport, log });
   mcp.reload();
   const ctx = (): ValidationCtx => ({ nodes, roles: listRoles(cfg.brains), scripts: new Set(cfg.scripts), mcp: new Set(Object.keys(mcp.cur.servers)) });
-  // Un run d'agent reçoit les serveurs MCP « default » déjà appliqués sur sa machine, sauf si l'étape a dit autre chose (mcp: none | liste).
-  const taskHook = (node: NodeConf, t: TaskSpec): TaskSpec => {
-    if (t.kind && t.kind !== 'agent') return t;
-    const names = t.mcp ?? mcp.defaultsFor(node.id);
-    if (!names.length) return t;
-    const tools = new Set(t.allowedTools ?? []); for (const n of names) tools.add(`mcp__${n}__*`);
-    return { ...t, mcp: names, allowedTools: [...tools] };
+  // Réglages de chaque projet (Brains: projects/<projet>/team.yml), relus au plus toutes les 2 s.
+  const confCache = new Map<string, { at: number; conf: ProjectConf }>();
+  const confOf = (project: string): ProjectConf => {
+    const hit = confCache.get(project); if (hit && Date.now() - hit.at < 2000) return hit.conf;
+    const conf = readProjectConf(cfg.brains, project, nodes, listRoles(cfg.brains)); confCache.set(project, { at: Date.now(), conf }); return conf;
   };
-  const runs = new RunManager({ db, transport, nodes: () => nodes, pollMs: cfg.pollMs, healthMs: cfg.healthMs, log, taskHook });
-  const engine = new PipelineEngine({ db, runs, nodes: () => nodes, ctx, log });
-  const previews = new PreviewService({ db, runs, openBrowser: !!cfg.openBrowser, log: text => logs.add({ source: 'hub', node: null, level: 'info', kind: 'review', text }) });
+  const confIf = (project: string | null | undefined) => project && PROJECT_RE.test(project) ? confOf(project) : null;
+  // Un run d'agent reçoit les serveurs MCP « default » déjà appliqués sur sa machine, sauf si l'étape a dit autre chose (mcp: none | liste),
+  // plus les outils et MCP que les réglages du projet donnent à son équipe (ex: Xcode pour les devs iOS) — seulement là où ils sont installés.
+  const taskHook = (node: NodeConf, t: TaskSpec, run?: { purpose: string | null }): TaskSpec => {
+    if (t.kind && t.kind !== 'agent') return t;
+    // les outils et MCP d'équipe (Réglages du projet): jamais pour une proposition de workflow (elle lit le web);
+    // une étape qui a choisi ses MCP (mcp: none ou une liste) garde son choix
+    const extra = run?.purpose === 'proposal' ? { tools: [], mcp: [] } : extrasFor(t.role, confIf(t.repo));
+    const teamMcp = t.mcp !== undefined ? [] : mcp.availableFor(node.id, extra.mcp);
+    const names = [...new Set([...(t.mcp ?? mcp.defaultsFor(node.id)), ...teamMcp])];
+    if (!names.length && !extra.tools.length) return t;
+    const tools = new Set(t.allowedTools ?? []); for (const n of names) tools.add(`mcp__${n}__*`); for (const x of extra.tools) tools.add(x);
+    return { ...t, ...(names.length ? { mcp: names } : {}), allowedTools: [...tools] };
+  };
+  // reprise des sessions (Réglages du projet: sessions.reuse): oui sans réglages; les sessions sont choisies par projet
+  const reuse = (repo: string) => confIf(repo)?.sessions?.reuse !== false;
+  // images envoyées par l'humain (commentaires, relectures, réponses aux agents, pièces jointes des tâches): <data>/uploads
+  const uploads = new Uploads({ db, dir: join(cfg.data, 'uploads'), log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'uploads', text }); } });
+  let sweepTimer: ReturnType<typeof setInterval> | undefined;
+  const runs = new RunManager({ db, transport, nodes: () => nodes, pollMs: cfg.pollMs, healthMs: cfg.healthMs, log, taskHook, reuse, uploads });
+  let memory: ProjectMemory | null = null;
+  const engine = new PipelineEngine({ db, runs, nodes: () => nodes, ctx, log, hooks: {
+    servers: (repo, step) => serversFor(step, confIf(repo)),
+    // une équipe de devs prend dev.workers, une équipe de testeurs test.testers (0 = aucun: l'étape attend, avec un message)
+    teamSize: (repo, step) => { const c = confIf(repo); if (!c?.exists || step.type !== 'team') return null; const t = teamOfStep(step, c); return t === 'dev' ? c.dev.workers : t === 'test' ? c.test.testers : null; },
+    context: repo => memory && PROJECT_RE.test(repo) ? memory.forPrompt(repo) : '',
+    // relecture: l'application de la branche sur le serveur « Test et hébergement » du projet (réglages du projet)
+    previewTarget: repo => { const c = confIf(repo); return c ? reviewTarget(c, nodes) : 'no-host'; },
+  } });
+  // l'observateur se branche sur le relais de l'aperçu: chaque page de l'application testée passe par lui (tasks: créé plus bas)
+  const observer = new Observer({ db, data: cfg.data, runs, nodes: () => nodes, confOf, tasks: () => tasks,
+    log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'review', text }); } });
+  const previews = new PreviewService({ db, runs, openBrowser: !!cfg.openBrowser, log: text => logs.add({ source: 'hub', node: null, level: 'info', kind: 'review', text }), observer,
+    // application dans un conteneur de la VM Docker: relayée par la VM (docker créé plus bas, appelé seulement après)
+    dockerHttp: (host, ctr, port, req) => docker.http(host, ctr, port, req), plan: id => engine.previewPlan(id) });
   const bus = new EventEmitter();
   logs.on('log', e => bus.emit('push', { type: 'log', data: e }));
   runs.on('run:stderr', (d: { runId: string; nodeId: string | null; lines: string[] }) => {
@@ -115,10 +161,12 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   runs.on('run:resolved', () => bus.emit('push', { type: 'inbox', data: null }));
   for (const ev of ['team:round', 'team:task', 'team:merged']) engine.on(ev, () => bus.emit('push', { type: 'team', data: null }));
   fwd(engine, 'pipeline:state'); fwd(engine, 'edge:fired'); fwd(engine, 'gate:opened'); fwd(previews, 'change', 'preview');
+  fwd(observer, 'change', 'observer');
   for (const ev of ['run:finished', 'run:interrupted', 'run:resolved']) runs.on(ev, () => bus.emit('push', { type: 'inbox', data: null }));
   engine.on('gate:opened', () => bus.emit('push', { type: 'inbox', data: null }));
+  engine.on('gate:decided', () => bus.emit('push', { type: 'inbox', data: null }));
   runs.on('run:finished', (r: RunRow) => { try { writeJournal(cfg.brains, r); } catch (e) { log(`journal: ${(e as Error).message}`); } });
-  const reload = () => { nodes = loadNodes(cfg.brains); for (const n of nodes) db.run('INSERT OR IGNORE INTO nodes(id) VALUES(?)', n.id); indexBrains(db, cfg.brains); mcp.reload(); };
+  const reload = () => { confCache.clear(); nodes = loadNodes(cfg.brains); for (const n of nodes) db.run('INSERT OR IGNORE INTO nodes(id) VALUES(?)', n.id); indexBrains(db, cfg.brains); mcp.reload(); };
   const localMode = cfg.transport === 'local';
   const setup = new SetupEngine({
     db, brains: cfg.brains, data: cfg.data, localMode, nodes: () => nodes, reload,
@@ -149,8 +197,34 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   const obsidian = new Obsidian({ brains: cfg.brains, data: cfg.data, hubPort: cfg.port, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'obsidian', text }); }, onChange: () => bus.emit('push', { type: 'obsidian' }) });
   const plane = new Plane({ data: cfg.data, db, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'plane', text }); } });
   plane.attach(engine);
+  // Publications des Brains faites par le hub lui-même (contexte, notes, réglages): une à la fois, jamais d'erreur bloquante.
+  let pubQ: Promise<unknown> = Promise.resolve();
+  const publish = (paths: string[], message: string): Promise<{ commit: string | null; pushed: boolean; error?: string }> => {
+    const job = pubQ.catch(() => {}).then(async () => {
+      if (!existsSync(join(cfg.brains, '.git'))) return { commit: null, pushed: false, error: 'Brains n\'est pas un dépôt Git : enregistré sur le hub seulement' };
+      try { return await publishBrains(cfg.brains, paths, message); } catch (e) { return { commit: null, pushed: false, error: (e as Error).message }; }
+    });
+    pubQ = job; return job;
+  };
+  const tasks = new TaskBoard({ db, engine, runs, confOf, uploads,
+    start: async (pipeline, task, repo, branch, images) => engine.start(readPipeline(cfg.brains, pipeline), task, { repo, ...(branch ? { branch } : {}), ...(images?.length ? { images } : {}) }),
+    pipelineId: (project, name) => listPipelines(cfg.brains).find(x => x.project === project && x.file.replace(/\.ya?ml$/, '') === name)?.id ?? null,
+    log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'tasks', text }); }, files: join(cfg.data, 'task-files') });
+  tasks.attach();
+  tasks.on('change', (d: { project: string; id: string }) => bus.emit('push', { type: 'tasks', data: d }));
+  const pipelinesOf = (p: string) => listPipelines(cfg.brains).filter(x => x.project === p).map(x => x.id);
+  memory = new ProjectMemory({ brains: cfg.brains, tasks, confOf, pipelines: pipelinesOf, publish,
+    log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'brains', text }); } });
+  engine.on('pipeline:state', (e: { prId: string; state: string }) => {
+    if (e.state !== 'done' && e.state !== 'cancelled') return;
+    const repo = db.get<{ repo: string }>('SELECT repo FROM pipeline_runs WHERE id=?', e.prId)?.repo;
+    if (repo && PROJECT_RE.test(repo)) void memory!.save(repo, e.state === 'done' ? 'workflow terminé' : 'workflow annulé').catch(err => log(`contexte ${repo}: ${(err as Error).message}`));
+  });
+  const git = new GitView({ transport, nodes: () => nodes, db, devServers: p => confOf(p).dev.servers,
+    log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'git', text }); } });
   const docker = new DockerHosts({ db, transport, nodes: () => nodes, data: cfg.data,
-    log: (text, level) => { logs.add({ source: 'hub', node: null, level: level ?? 'info', kind: 'docker', text }); }, onChange: () => bus.emit('push', { type: 'docker', data: null }) });
+    log: (text, level) => { logs.add({ source: 'hub', node: null, level: level ?? 'info', kind: 'docker', text }); }, onChange: () => bus.emit('push', { type: 'docker', data: null }),
+    installClient: id => setup.dockerClient(id), onLive: (host, data) => bus.emit('push', { type: 'docker-live', data: { host, ...data } }) });
   const browsers = new Browsers({ db, transport, nodes: () => nodes, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'docker', text }); } });
   runs.prepare = (r, n, t) => browsers.prepare(r, n, t);
   const github = new GitHubs({ transport, node: id => nodes.find(n => n.id === id),
@@ -165,11 +239,15 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     } });
   return {
     cfg, db, runs, engine, previews, bus, logs, transport, mcp, setup, proposals, logins, vscode, github, obsidian, plane, docker, browsers, nodes: () => nodes, ctx,
-    reload,
+    tasks, git, memory: memory!, confOf, publish, pipelinesOf, forgetConf: (p?: string) => { if (p) confCache.delete(p); else confCache.clear(); },
+    observer, reload, uploads,
     start: () => { indexBrains(db, cfg.brains); mcp.reload(); runs.start(); engine.recover(); previews.recover(); mcp.watch(); docker.start(); if (mcp.cur.exists && mcp.valid) void mcp.pushAll();
+      // ménage des images que plus rien ne cite (24 h après leur envoi): au démarrage puis toutes les heures
+      const sweep = () => { try { uploads.sweep(); } catch (e) { log(`images : ${(e as Error).message}`); } };
+      sweep(); clearInterval(sweepTimer); sweepTimer = setInterval(sweep, 3600_000); sweepTimer.unref();
       // VS Code déjà lancé sur une machine (hub redémarré): on relève tout de suite les demandes de son chat Claude
       if (cfg.transport === 'ssh') setTimeout(() => { for (const n of nodes) void vscode.status(n.id).catch(() => {}); }, 1500).unref(); },
-    stop: async () => { docker.stop(); browsers.stopAll(); logins.stop(); github.stop(); obsidian.stopAll(); vscode.stopAll(); mcp.stop(); previews.stop(); await runs.stop(); await engine.idle(); db.close(); },
+    stop: async () => { clearInterval(sweepTimer); docker.stop(); browsers.stopAll(); logins.stop(); github.stop(); obsidian.stopAll(); vscode.stopAll(); mcp.stop(); previews.stop(); observer.stop(); await runs.stop(); await engine.idle(); db.close(); },
   };
 }
 
@@ -178,7 +256,12 @@ export function summary(r: RunRow) {
     id: r.id, pipelineRunId: r.pipeline_run_id, stepId: r.step_id, nodeId: r.node_id, repo: r.repo, branch: r.branch,
     role: r.role, state: r.state, waitingFor: r.waiting_for, sessionId: r.session_id, exitCode: r.exit_code,
     parentRunId: r.parent_run_id, wtOwner: r.wt_owner ?? undefined, resolvedBy: r.resolved_by, cost: r.cost_usd, note: r.note,
-    createdAt: r.created_at, finishedAt: r.finished_at, chat: r.purpose === 'chat' || undefined, preview: r.purpose === 'preview' || undefined,
+    createdAt: r.created_at, finishedAt: r.finished_at, chat: r.purpose === 'chat' || undefined, preview: r.purpose === 'preview' || undefined, merge: r.purpose === 'merge' || undefined,
     browser: /"browser":true/.test(r.task) || undefined,
+    previewHost: r.purpose === 'preview' ? dockerHostOf(r.task) : undefined,   // l'application de test tourne sur cette VM Docker
+    // reprise de session: le run dont la session est continuée (confirmée par le nœud) et le contexte repris; ctxTokens: contexte
+    // du fil principal de ce run (dernier message de l'agent)
+    reusedFrom: r.reused_from ?? undefined, reuseCtx: r.reused_from ? r.reuse_ctx ?? undefined : undefined, ctxTokens: r.ctx_tokens ?? undefined,
   };
 }
+function dockerHostOf(task: string) { try { const h = (JSON.parse(task) as { docker_host?: unknown }).docker_host; return typeof h === 'string' && h ? h : undefined; } catch { return undefined; } }

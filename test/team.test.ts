@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeHub, waitFor, events, branchExists, gitOut, type TestHub } from './helpers.ts';
 import { parsePipelineText, parseTeamTasks } from '../src/pipeline.ts';
+import { DEMO_TEAM_PIPELINE } from '../src/demo-pipeline.ts';
 import type { RunRow } from '../src/types.ts';
 
 // deux machines « build » (deux sessions chacune) pour les devs, une « qa » pour les tests
@@ -148,6 +149,21 @@ edges:
       assert.equal(devs.length, 4, 'seule la tâche b est relancée');
       assert.equal(devs.filter(r => r.branch.endsWith('-b')).length, 2);
       assert.equal(gitOut(t.sb.origin('demo'), 'show', `${prState(t, id).branch}:b.txt`), 'B');
+    } finally { await t.close(); }
+  });
+
+  it('démo d\'équipe (hubctl demo): sa relecture renvoie une correction au manager, et « Valider » termine le workflow', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      const fast = DEMO_TEAM_PIPELINE.replace(/STUB sleep \d+/g, 'STUB sleep 0');     // la même démo, sans ses pauses
+      assert.deepEqual(parsePipelineText(fast).errors, []);
+      const id = await t.hub.engine.start(fast, 'Espace client');
+      const g = await waitFor(() => t.hub.db.get<{ id: string }>(`SELECT id FROM gates WHERE pipeline_run_id=? AND state='pending'`, id), 60_000, 'relecture');
+      assert.deepEqual(t.hub.engine.fixTarget(g.id), { stepId: 'manager', label: 'le manager' }, 'sa flèche « correction » va au manager');
+      await t.hub.engine.decideGate(g.id, 'ok', '');
+      const end = await waitFor(() => ['done', 'stuck'].includes(prState(t, id).state) && prState(t, id), 10_000, 'fin du workflow');
+      assert.equal(end.state, 'done', `valider termine le workflow (raison : ${end.stuck_reason})`);
+      assert.equal(stepRuns(t, id, 'manager').length, 1, 'valider ne relance pas le manager');
     } finally { await t.close(); }
   });
 });
