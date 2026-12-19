@@ -517,7 +517,13 @@ async function setupPanel(el, d) {
       if (!ok) return;
     }
     const r = await act(() => api(`/api/setup/${d.node}/run`, 'POST', o), null);
-    if (r) { if (adm) Object.assign(af, { password: '', key: '', passphrase: '', sudo: '' }); S.setup[d.node] = r; renderDrawer(); }
+    if (r) {
+      if (adm) Object.assign(af, { password: '', key: '', passphrase: '', sudo: '' });
+      // la réponse date du lancement: l'installation a pu avancer (ou finir) depuis, et la mise à jour en direct arriver
+      // avant elle. On relit l'état actuel au lieu d'écraser le plus récent par cet instantané.
+      try { await loadSetup(d.node); } catch { S.setup[d.node] = r; }
+      if (S.drawer === d) renderDrawer();
+    }
   };
   const adminBox = () => {
     if (snap.done) return null;
@@ -545,24 +551,33 @@ async function setupPanel(el, d) {
   const stepEl = (s) => {
     const dt = s.data || {}; const extra = [];
     if (dt.fingerprints) {
-      extra.push(h('div', { class: 'hint', text: dt.changed ? 'ATTENTION: une autre empreinte est déjà enregistrée pour cette machine.' : 'La machine présente ces empreintes. Compare avec celle affichée sur la machine, puis confirme.' }));
+      if (dt.changed) extra.push(h('div', { class: 'banner', text: 'ATTENTION : une autre empreinte est déjà enregistrée pour cette machine. Ne confirme que si tu sais pourquoi elle a changé (machine réinstallée).' }));
+      extra.push(h('div', { class: 'fp-how' }, h('span', { class: 'gnum', text: '1' }), h('span', { text: 'Lance cette commande sur la machine elle-même (console, ou une session SSH que tu as déjà) :' })));
       if (dt.check) extra.push(copyBlock(dt.check));
-      for (const f of dt.fingerprints) extra.push(h('div', { class: 'row' }, h('span', { class: 'mono grow', text: `${f.type} ${f.fp}` }),
-        h('button', { class: 'primary', 'data-fp': f.fp, text: 'Elle correspond', onclick: async () => { if (await confirmDialog({ title: 'Faire confiance à cette machine ?', text: `Tu confirmes avoir vérifié sur la machine que l'empreinte est ${f.fp}. Sans cette vérification, une machine interposée pourrait se faire passer pour elle.`, ok: 'Je l\'ai vérifiée', danger: !!dt.changed })) run({ confirmFingerprint: f.fp }); } })));
+      extra.push(h('div', { class: 'fp-how' }, h('span', { class: 'gnum', text: '2' }), h('span', { text: 'Si elle affiche la même empreinte que ci-dessous, clique « Elle correspond ». L\'installation continue toute seule : accès admin, utilisateur des agents, puis clé SSH du hub.' })));
+      const main = (dt.check || '').includes('ed25519') ? 'ED25519' : null;
+      const fps = [...dt.fingerprints].sort((a, b) => (b.type === main) - (a.type === main));
+      fps.forEach((f, i) => { if (i === 1) extra.push(h('div', { class: 'muted fp-other', text: 'Autres types de clé de la machine (seulement si tu as vérifié l\'un d\'eux) :' }));
+        extra.push(h('div', { class: `row fp-row${i === 0 ? ' fp-main' : ''}` }, h('span', { class: 'mono grow', text: `${f.type} ${f.fp}` }),
+        h('button', { class: i === 0 ? 'primary' : 'ghost', 'data-fp': f.fp, text: 'Elle correspond', onclick: async () => { if (await confirmDialog({ title: 'Faire confiance à cette machine ?', text: `Tu confirmes avoir vérifié sur la machine que l'empreinte est ${f.fp}. Sans cette vérification, une machine interposée pourrait se faire passer pour elle.`, ok: 'Je l\'ai vérifiée', danger: !!dt.changed })) run({ confirmFingerprint: f.fp }); } }))); });
     }
     if (dt.instructions) extra.push(copyBlock(dt.instructions));
     if (dt.public_key) extra.push(h('div', { class: 'hint', text: dt.needs === 'deploy_key' ? 'Clé publique de la machine: ajoute-la comme « deploy key » en lecture seule sur le dépôt.' : 'Clé publique:' }), copyBlock(dt.public_key));
     if (dt.git_host_fingerprints) extra.push(h('div', { class: 'hint', text: `Empreinte du serveur Git vue par la machine: ${dt.git_host_fingerprints}` }));
-    const again = ['manual', 'failed'].includes(s.state) ? h('button', { text: s.id === 'login' ? 'J\'ai connecté claude: revérifier' : 'Réessayer', onclick: () => run() }) : null;
+    const again = ['manual', 'failed'].includes(s.state) && !(s.id === 'hostkey' && dt.fingerprints) ? h('button', { text: s.id === 'login' ? 'J\'ai connecté claude: revérifier' : 'Réessayer', onclick: () => run() }) : null;
     const redo = s.state === 'ok' ? h('button', { class: 'ghost', title: 'Rejouer cette étape', text: 'Rejouer', onclick: () => act(() => api(`/api/setup/${d.node}/reset`, 'POST', { from: s.id }), 'Étape remise à faire.').then(() => loadSetup(d.node).then(renderDrawer)) }) : null;
     return h('div', { class: `step ${s.state}`, 'data-step-id': s.id },
       h('span', { class: 'ic', 'aria-hidden': 'true' }), h('b', { text: s.title }), h('span', {}, again, redo),
       s.detail ? h('div', { class: 'd', text: s.detail }) : null, extra.length ? h('div', { class: 'extra' }, extra) : null);
   };
   const hasManual = snap.steps.some((s) => ['manual', 'failed'].includes(s.state));
+  const hk = snap.steps.find((s) => s.id === 'hostkey'); const fpWait = !snap.done && hk && hk.state !== 'ok' && hk.data && hk.data.fingerprints;
   fill(el, head(`Installation de ${d.node}`, true),
     snap.done ? h('div', { class: 'banner ok', id: 'setup-done', text: 'Machine installée et activée. Les connexions MCP du hub y sont déjà appliquées.' }) : null,
     h('div', { class: 'note' }, h('b', { text: 'Le hub n\'enregistre aucun compte. ' }), 'L\'administrateur passe par le ssh-agent du hub ou par un accès donné ici (en mémoire seulement), claude se connecte avec ton compte sur la machine, les Brains arrivent par les accès Git de la machine. Le hub ne garde qu\'une clé SSH restreinte à ses commandes fixes.'),
+    fpWait ? h('div', { class: 'banner wait next-act', id: 'setup-next' }, h('b', { text: 'À faire maintenant : ' }),
+      'vérifie l\'empreinte SSH de la machine, puis clique « Elle correspond ». Tant qu\'elle n\'est pas confirmée, le hub ne se connecte pas et ne crée pas sa clé SSH.',
+      h('button', { class: 'primary', text: 'Voir l\'empreinte', onclick: () => el.querySelector('[data-step-id=hostkey]')?.scrollIntoView({ block: 'start', behavior: 'smooth' }) })) : null,
     // tant que l'accès admin n'a pas réussi, c'est la prochaine chose à faire: en haut, avant la liste des étapes
     reach && reach.state === 'ok' ? null : adminBox(),
     h('div', { class: 'steps', id: 'setup-steps' }, snap.steps.map(stepEl)),

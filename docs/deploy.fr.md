@@ -214,6 +214,8 @@ Dans ce `hub.yml`, ne mets ni `data`, ni `brains`, ni `host`, ni `port`, ni `ssh
 
 `docker compose down -v` **supprime les volumes** : ta base, ton clone des Brains et les clés du hub. Ne l'utilise que pour tout effacer.
 
+**Modifier ou retirer une machine** : boutons « Modifier » et « Retirer… » sur sa carte (Serveurs). Capacités et sessions en parallèle s'appliquent tout de suite. Une nouvelle adresse ou un nouveau port font refaire l'empreinte et l'installation (c'est peut-être une autre machine). Un nouvel utilisateur des agents fait reprendre l'installation à sa création. « Retirer… » demande de taper le nom de la machine. Il efface du hub sa clé restreinte, son empreinte et son état d'installation, et signale les projets qui l'utilisaient. Rien n'est effacé sur la machine : les commandes pour le faire s'affichent ensuite. C'est refusé tant qu'une session y tourne.
+
 **Les conteneurs de tes machines** se gèrent depuis la page : **Serveurs → Conteneurs** sur la carte d'une machine. Tu y vois tous ses conteneurs Docker (état, ports, projet compose, redémarrage automatique). Tu peux les démarrer, les arrêter, les redémarrer, les supprimer, changer leur redémarrage automatique et lire leur journal. Ceux d'un workflow en cours sont signalés, et la suppression demande une confirmation. Il faut que Docker tourne sur la machine et que son utilisateur sans droits (celui des agents) puisse s'en servir (groupe `docker`).
 
 ### Tes dépôts GitHub dans « Ajouter un projet »

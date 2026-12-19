@@ -117,10 +117,15 @@ exec "$@"
         return ko('arrêt du test ici', 9);
       }
     }
+    // une machine qui présente trois types de clé, RSA d'abord (comme ssh-keyscan peut le faire)
+    const MULTI = [
+      { fp: 'SHA256:' + 'R'.repeat(43), type: 'RSA', line: 'h2.example.test ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ' },
+      { fp: 'SHA256:' + 'E'.repeat(43), type: 'ECDSA', line: 'h2.example.test ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY' },
+      { fp: 'SHA256:' + 'D'.repeat(43), type: 'ED25519', line: 'h2.example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK0gZmFrZSBrZXkgZm9yIHRlc3Rz' }];
     let admin: Recorder; let base: string; let close: () => Promise<void>; let hub: ReturnType<typeof createHub>; let sbRoot: string;
     before(async () => {
       const sb = buildSandbox(); sbRoot = sb.root; admin = new Recorder();
-      const hostKeys: HostKeys = { scan: async () => [{ fp: 'SHA256:' + 'A'.repeat(43), type: 'ED25519', line: 'h.example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ9G8dZkP3m6Zq1uR4b0hJm2n5wX7yT8aV3cL6eB1fQs' }] };
+      const hostKeys: HostKeys = { scan: async (n) => n.id === 'srv2' ? MULTI : [{ fp: 'SHA256:' + 'A'.repeat(43), type: 'ED25519', line: 'h.example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ9G8dZkP3m6Zq1uR4b0hJm2n5wX7yT8aV3cL6eB1fQs' }] };
       hub = createHub({ ...sb.cfg, transport: 'ssh' }, { transport: { exec: async () => ko('down', 255) }, admin, hostKeys }); hub.reload();
       const server = createServerFor(hub); await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
       base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -181,7 +186,8 @@ exec "$@"
         await page.click('#setup-run');
         await page.waitForSelector('#su-adm-kept', { timeout: 15_000 });
         assert.equal(admin.creds.find(Boolean)?.password, 'Ui-Secret-7');
-        assert.equal(await page.inputValue('#su-adm-password'), '', 'le mot de passe n\'est plus dans la page');
+        // la mise à jour en direct (« en mémoire ») peut arriver juste avant la réponse qui vide le champ: on attend celle-ci
+        await waitFor(async () => (await page.inputValue('#su-adm-password').catch(() => 'x')) === '', 10_000, 'le mot de passe n\'est plus dans la page');
         assert.match(await page.locator('#su-adm-kept').innerText(), /Mot de passe en mémoire/);
         await page.screenshot({ path: join(process.cwd(), 'test-output', 'setup-admin-kept.png') }).catch(() => {});
         await page.click('#su-adm-forget');
@@ -190,6 +196,35 @@ exec "$@"
         await page.click('[data-adm=key]'); await page.waitForSelector('#su-adm-key');
         await page.click('#setup-run'); await page.waitForSelector('#toast, .toast');
         assert.match(await page.locator('#toast, .toast').first().innerText(), /Clé privée manquante/);
+      });
+    });
+    describe('empreinte à confirmer', { skip: CHROME ? false : 'aucun Chrome/Chromium trouvé (CHROME_PATH)' }, () => {
+      let browser: Browser; let page: Page;
+      before(async () => {
+        browser = await chromium.launch({ executablePath: CHROME, args: ['--no-sandbox'] });
+        page = await (await browser.newContext({ viewport: { width: 1400, height: 900 } })).newPage();
+        page.on('pageerror', (e) => { throw e; });
+      });
+      after(async () => { await browser?.close(); });
+      it('« À faire maintenant » en haut, ED25519 (celle de la commande) en premier, pas de « Réessayer »; « Elle correspond » fait avancer', async () => {
+        admin.deny = false;
+        hub.setup.addNode({ id: 'srv2', host: 'h2.example.test', admin_user: 'alice', caps: ['build'] } as never);
+        await call('POST', '/api/setup/srv2/run', { wait: true });
+        await page.goto(base); await openTab(page, 'nodes');
+        await page.click('.card[data-node=srv2] [data-act=setup]');
+        await page.waitForSelector('#setup-next');
+        assert.match(await page.locator('#setup-next').innerText(), /À faire maintenant/);
+        const hk = page.locator('[data-step-id=hostkey]');
+        assert.match(await hk.locator('.fp-row').first().innerText(), /^ED25519 SHA256:D{43}/);
+        assert.equal(await hk.locator('.fp-row.fp-main').count(), 1);
+        assert.equal(await hk.locator('.fp-row').nth(1).locator('button.ghost').count(), 1, 'les autres types: bouton secondaire');
+        assert.equal(await hk.locator('button', { hasText: 'Réessayer' }).count(), 0, 'Réessayer ne confirmait rien: retiré');
+        await page.click('#setup-next button');
+        await page.screenshot({ path: join(process.cwd(), 'test-output', 'setup-fingerprint.png') }).catch(() => {});
+        await hk.locator('.fp-main button').click(); await page.click('#confirm-ok');
+        await waitFor(async () => /\bok\b/.test((await page.locator('[data-step-id=hostkey]').getAttribute('class')) ?? ''), 15_000, 'empreinte confirmée');
+        assert.equal(await page.locator('#setup-next').count(), 0);
+        assert.ok(readFileSync(join(hub.cfg.data, 'known_hosts'), 'utf8').includes('h2.example.test ssh-ed25519'), 'la clé ED25519 est épinglée');
       });
     });
     it('oublié tout seul après 30 min sans servir', async () => {

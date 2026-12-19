@@ -111,6 +111,26 @@ export function searchBrains(db: Db, q: string, limit = 20) {
 }
 
 /** Ajoute une machine à infra/nodes.yml en gardant les commentaires. Refuse un id déjà pris. */
+/** Change des champs d'une machine dans infra/nodes.yml (commentaires et ordre gardés). null = retirer le champ. */
+export function updateNodeInYaml(brainsDir: string, id: string, fields: Record<string, unknown>): void {
+  const f = join(brainsDir, 'infra', 'nodes.yml');
+  const doc = parseDocument(readFileSync(f, 'utf8'));
+  const ids = (parseYaml(String(doc)) as any)?.nodes?.map((n: any) => String(n?.id)) ?? [];
+  const i = ids.indexOf(id); if (i < 0) throw new Error(`machine "${id}" absente de infra/nodes.yml`);
+  for (const [k, v] of Object.entries(fields)) {
+    if (v === null || v === undefined) doc.deleteIn(['nodes', i, k]); else doc.setIn(['nodes', i, k], doc.createNode(v));
+  }
+  writeFileSync(`${f}.tmp`, String(doc)); renameSync(`${f}.tmp`, f);
+}
+/** Retire une machine de infra/nodes.yml (les autres et les commentaires restent). */
+export function removeNodeFromYaml(brainsDir: string, id: string): void {
+  const f = join(brainsDir, 'infra', 'nodes.yml');
+  const doc = parseDocument(readFileSync(f, 'utf8'));
+  const ids = (parseYaml(String(doc)) as any)?.nodes?.map((n: any) => String(n?.id)) ?? [];
+  const i = ids.indexOf(id); if (i < 0) throw new Error(`machine "${id}" absente de infra/nodes.yml`);
+  doc.deleteIn(['nodes', i]);
+  writeFileSync(`${f}.tmp`, String(doc)); renameSync(`${f}.tmp`, f);
+}
 export function addNodeToYaml(brainsDir: string, node: Record<string, unknown> & { id: string }): void {
   const f = join(brainsDir, 'infra', 'nodes.yml');
   mkdirSync(join(brainsDir, 'infra'), { recursive: true });

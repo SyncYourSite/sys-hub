@@ -5,6 +5,7 @@ import { feedOf, logLine, matches } from './blocks.js';
 import { openDrawer } from './drawer.js';
 import { githubBox } from './github.js';
 import { planeBox } from './plane.js';
+import { openEditNode, openDeleteNode } from './nodeedit.js';
 
 const MAX_LINES = 500;
 
@@ -126,7 +127,10 @@ export function renderNodesPage() {
         h('button', { text: n.paused ? 'Reprendre' : 'Pause', onclick: () => act(() => api(`/api/nodes/${n.id}/pause`, 'POST', { paused: !n.paused })) }),
         h('button', { 'data-act': 'containers', text: 'Conteneurs', title: 'Les conteneurs Docker de la machine : démarrer, arrêter, supprimer, redémarrage automatique, journal', onclick: () => openDrawer({ type: 'containers', node: n.id }) }),
         h('button', { 'data-act': 'audit', text: 'Journal', title: 'Ce que la machine a enregistré de chaque commande reçue', onclick: () => openDrawer({ type: 'audit', node: n.id }) }),
-        h('button', { text: 'Cloner un dépôt', onclick: () => openDrawer({ type: 'clone', node: n.id }) })));
+        h('button', { text: 'Cloner un dépôt', onclick: () => openDrawer({ type: 'clone', node: n.id }) }),
+        h('span', { class: 'grow' }),
+        h('button', { class: 'ghost', 'data-act': 'edit-node', text: 'Modifier', title: 'Adresse, port, utilisateurs, capacités, sessions en parallèle', onclick: () => openEditNode(n) }),
+        h('button', { class: 'ghost danger', 'data-act': 'delete-node', text: 'Retirer…', title: 'Retirer la machine du hub', onclick: () => openDeleteNode(n) })));
   });
   fill($('#main'), h('div', { class: 'page' },
     h('div', { class: 'page-head' }, h('h2', { text: 'Machines' }), h('span', { class: 'grow' }), h('button', { class: 'primary', id: 'add-node', text: 'Ajouter une machine', onclick: () => openDrawer({ type: 'setup' }) })),

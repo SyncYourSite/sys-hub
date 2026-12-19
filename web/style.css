@@ -986,3 +986,19 @@ button.vsc.bwr { background: none; cursor: pointer; font: inherit; font-size: 11
 .ghh-h { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ghh .row { gap: 8px; } .ghh input { flex: 1; min-width: 220px; }
 .ghh-warn { font-size: 12.5px; color: var(--warn, inherit); }
+/* assistant d'installation: empreinte SSH à confirmer */
+.fp-how { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; margin-top: 6px; }
+.fp-how .gnum { flex: none; width: 20px; height: 20px; border-radius: 50%; display: inline-grid; place-items: center; font-size: 11px; border: 1px solid var(--line2); }
+.fp-row.fp-main { border: 1px solid var(--line2); border-radius: 8px; padding: 6px 8px; }
+.fp-other { font-size: 12px; margin-top: 6px; }
+.next-act { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.next-act button { margin-left: auto; }
+/* modifier une machine */
+.ne { width: min(640px, 92vw); display: flex; flex-direction: column; gap: 10px; }
+.ne h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 4px; }
+.ne-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 14px; }
+@media (max-width: 560px) { .ne-grid { grid-template-columns: 1fr; } }
+.ne-warn:empty { display: none; }
+.ne-warn { font-size: 13px; padding: 8px 10px; border-radius: 8px; border-left: 3px solid var(--wait); background: var(--panel2); }
+#ne-err:empty { display: none; }
+button.ghost.danger { color: var(--bad); }

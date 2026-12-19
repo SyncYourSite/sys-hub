@@ -214,6 +214,8 @@ In that `hub.yml`, do not set `data`, `brains`, `host`, `port` or `ssh.control_d
 
 `docker compose down -v` **deletes the volumes**: your database, your Brains clone and the hub's keys. Use it only to erase everything.
 
+**Edit or remove a machine:** « Modifier » and « Retirer… » buttons on its card (Serveurs). Capabilities and parallel sessions apply at once. A new address or port means the fingerprint and the setup are done again (it may be another machine). A new agents' user resumes the setup from its creation. « Retirer… » asks you to type the machine's name. It erases from the hub its restricted key, its fingerprint and its setup state, and lists the projects that used it. Nothing is erased on the machine: the commands to do it are shown afterwards. It is refused while a session runs there.
+
 **Your machines' containers** are managed from the page: **Serveurs → Conteneurs** on a machine's card. It lists all the machine's Docker containers (state, ports, compose project, restart policy). You can start, stop, restart and remove them, change their restart policy and read their log. The containers of a running workflow are flagged, and removing asks for confirmation. Docker must run on the machine, and its unprivileged user (the agents' user) must be able to use it (`docker` group).
 
 ### Your GitHub repositories in « Ajouter un projet »

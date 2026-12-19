@@ -10,7 +10,7 @@ import type { NodeConf } from './types.ts';
 import type { ExecResult } from './transport.ts';
 import { knownHostsOption } from './transport.ts';
 import { installNodeScripts } from './install.ts';
-import { addNodeToYaml } from './brains.ts';
+import { addNodeToYaml, removeNodeFromYaml, updateNodeInYaml } from './brains.ts';
 import { redact } from './redactor.ts';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -375,6 +375,73 @@ export class SetupEngine extends EventEmitter {
     this.d.log(n.id, 'info', `machine ${n.id} ajoutée (installation à faire)`);
     this.emit('change', n.id);
     return this.d.nodes().find(x => x.id === n.id)!;
+  }
+
+  /** Sessions d'agent en cours sur la machine (on ne la change pas ni ne la retire sous leurs pieds). */
+  private busy(id: string) { return this.d.db.get<{ n: number }>(`SELECT COUNT(*) n FROM runs WHERE node_id=? AND state IN ('starting','running','waiting_human')`, id)?.n ?? 0; }
+  private hostTag(n: { host?: string; ssh_port?: number }) { return (n.ssh_port ?? 22) === 22 ? n.host! : `[${n.host}]:${n.ssh_port}`; }
+  /** Oublie l'empreinte épinglée d'une adresse, si plus aucune machine ne l'utilise. */
+  private forgetHostKey(tag: string, except?: string) {
+    if (this.d.nodes().some(n => n.id !== except && n.host && this.hostTag(n) === tag)) return;
+    const file = this.knownHosts; if (!existsSync(file)) return;
+    const lines = readFileSync(file, 'utf8').split('\n');
+    const kept = lines.filter(l => l && !l.startsWith(`${tag} `));
+    if (kept.length !== lines.filter(Boolean).length) writeFileSync(file, kept.length ? kept.join('\n') + '\n' : '', { mode: 0o600 });
+  }
+
+  /** Modifie une machine. Adresse ou port changés: l'empreinte et toute l'installation sont à refaire (c'est peut-être
+   *  une autre machine). Utilisateur des agents changé: à refaire depuis sa création. Le reste s'applique tout de suite. */
+  editNode(id: string, p: Partial<Omit<NewNode, 'id'>>): { node: NodeConf; reset: string | null } {
+    const cur = this.d.nodes().find(n => n.id === id); if (!cur) throw new Error('machine inconnue');
+    const isLocal = !!cur.local;
+    const next: NewNode = { id, host: p.host ?? cur.host, ssh_port: p.ssh_port ?? cur.ssh_port, user: p.user ?? cur.user, admin_user: p.admin_user ?? cur.admin_user,
+      caps: p.caps ?? cur.caps, max_parallel: p.max_parallel ?? cur.max_parallel };
+    const errs = isLocal ? validateNewNode({ ...next, host: 'localhost', admin_user: 'local' }) : validateNewNode(next);
+    if (errs.length) throw new Error(errs.join(' · '));
+    const moved = !isLocal && (next.host !== cur.host || (next.ssh_port ?? 22) !== (cur.ssh_port ?? 22));
+    const newUser = !isLocal && (next.user ?? 'agent') !== (cur.user ?? 'agent');
+    if ((moved || newUser) && this.busy(id)) throw new Error(`${this.busy(id)} session(s) tournent sur ${id} : attends qu'elles finissent (ou arrête-les) avant de changer son adresse ou son utilisateur`);
+    if (this.running.has(id)) throw new Error('installation en cours sur cette machine : attends qu\'elle s\'arrête');
+    const fields: Record<string, unknown> = { caps: next.caps, max_parallel: next.max_parallel ?? 2 };
+    if (!isLocal) Object.assign(fields, { host: next.host, ssh_port: next.ssh_port ?? 22, user: next.user ?? 'agent', admin_user: next.admin_user });
+    const oldTag = cur.host ? this.hostTag(cur) : null;
+    updateNodeInYaml(this.d.brains, id, fields);
+    this.d.reload();
+    let reset: string | null = null;
+    if (moved) { reset = 'hostkey'; this.creds.delete(id); if (oldTag) this.forgetHostKey(oldTag, id); }
+    else if (newUser) reset = 'user';
+    if (reset) { this.reset(id, reset); this.d.setPaused(id, true); }
+    const was: Record<string, unknown> = { host: cur.host, ssh_port: cur.ssh_port ?? 22, user: cur.user ?? 'agent', admin_user: cur.admin_user, caps: cur.caps, max_parallel: cur.max_parallel };
+    const what = Object.keys(fields).filter(k => JSON.stringify(fields[k]) !== JSON.stringify(was[k])).join(', ') || 'rien de changé';
+    this.d.log(id, 'info', `machine ${id} modifiée (${what})${reset ? ` : installation à refaire depuis « ${STEPS.find(s => s.id === reset)!.title} »` : ''}`);
+    this.emit('change', id);
+    return { node: this.d.nodes().find(n => n.id === id)!, reset };
+  }
+
+  /** Retire une machine du hub: infra/nodes.yml, son état d'installation, la clé restreinte du hub pour elle, son
+   *  empreinte épinglée et l'accès admin en mémoire. L'historique des sessions reste. Rien n'est effacé SUR la machine:
+   *  on renvoie les commandes pour le faire (utilisateur des agents, clé du hub). */
+  removeNode(id: string): { removed: string; cleanup: string | null } {
+    const cur = this.d.nodes().find(n => n.id === id); if (!cur) throw new Error('machine inconnue');
+    const n = this.busy(id); if (n) throw new Error(`${n} session(s) tournent encore sur ${id} : arrête-les d'abord`);
+    if (this.running.has(id)) throw new Error('installation en cours sur cette machine : attends qu\'elle s\'arrête');
+    removeNodeFromYaml(this.d.brains, id);
+    this.d.reload();
+    this.d.db.run('DELETE FROM setup_steps WHERE node_id=?', id);
+    this.d.db.run('DELETE FROM nodes WHERE id=?', id);
+    this.creds.delete(id);
+    for (const f of [this.keyPath(id), `${this.keyPath(id)}.pub`]) rmSync(f, { force: true });
+    if (cur.host) this.forgetHostKey(this.hostTag(cur));
+    if (cur.local && cur.local.hub_home.startsWith(join(this.d.data, 'nodes', id))) rmSync(join(this.d.data, 'nodes', id), { recursive: true, force: true });
+    const agent = cur.user ?? 'agent';
+    const cleanup = cur.local ? null : [
+      `# sur ${cur.host}, avec ton compte administrateur, si tu veux aussi tout effacer sur la machine :`,
+      `sudo pkill -u ${agent} || true`,
+      `sudo userdel -r ${agent}    # l'utilisateur des agents, son dossier, ses dépôts et la clé du hub`,
+    ].join('\n');
+    this.d.log(id, 'warn', `machine ${id} retirée du hub (clé restreinte du hub et empreinte effacées)`);
+    this.emit('change', id);
+    return { removed: id, cleanup };
   }
 
   private row(id: string, step: string) { return this.d.db.get<{ state: StepState; detail: string; output: string; data: string; updated_at: number }>('SELECT * FROM setup_steps WHERE node_id=? AND step_id=?', id, step); }

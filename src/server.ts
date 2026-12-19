@@ -26,7 +26,7 @@ import { OBS_PREFIX } from './obsidian.ts';
 
 const WEB = join(fileURLToPath(new URL('..', import.meta.url)), 'web');
 const STATIC: Record<string, string> = { '/': 'index.html', '/index.html': 'index.html', '/style.css': 'style.css', '/ui.css': 'ui.css', '/cockpit.css': 'cockpit.css' };
-for (const m of ['app', 'core', 'blocks', 'canvas', 'drawer', 'pages', 'console', 'notify', 'flow', 'story', 'infra', 'agents', 'projects', 'workflows', 'claude', 'vsweb', 'github', 'bot', 'brains', 'plane', 'docker', 'shell', 'team', 'cockpit', 'tasks', 'gitview', 'settings', 'preview', 'observer', 'apps', 'containers']) STATIC[`/${m}.js`] = `${m}.js`;
+for (const m of ['app', 'core', 'blocks', 'canvas', 'drawer', 'pages', 'console', 'notify', 'flow', 'story', 'infra', 'agents', 'projects', 'workflows', 'claude', 'vsweb', 'github', 'bot', 'brains', 'plane', 'docker', 'shell', 'team', 'cockpit', 'tasks', 'gitview', 'settings', 'preview', 'observer', 'apps', 'containers', 'nodeedit']) STATIC[`/${m}.js`] = `${m}.js`;
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
 const SEC = {
   'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
@@ -121,6 +121,19 @@ export function createServerFor(hub: Hub): Server {
   const detail = (r: RunRow) => ({ ...summary(r), question: runs.questionOf(r), denials: runs.denials(r), approvals: runs.pendingApprovals(r.id), attachments: runAttachments(r.task) });
   const need = (id: string) => { const r = runs.get(id); if (!r) throw new HttpError(404, 'run inconnu'); return r; };
 
+  /** Où une machine sert dans les réglages des projets (équipes, hébergement, applications): à revoir si on la retire. */
+  const nodeUses = (id: string) => {
+    const out: { project: string; where: string[] }[] = [];
+    for (const { name: p } of projectList()) {
+      const c = hub.confOf(p); if (!c.exists) continue;
+      const where = [
+        ...(c.dev.servers.includes(id) ? ['équipe DEV'] : []), ...(c.test.servers.includes(id) ? ['équipe TEST'] : []),
+        ...(c.security.servers.includes(id) ? ['équipe SÉCURITÉ'] : []), ...c.hosts.filter(x => x.node === id).map(x => x.mode === 'host' ? 'hébergement' : 'Test & hébergement'),
+        ...c.apps.filter(x => x.server === id).map(x => `application ${x.name}`)];
+      if (where.length) out.push({ project: p, where });
+    }
+    return out;
+  };
   /** Les projets connus: dossiers des Brains, workflows, dépôts clonés sur les serveurs. Sauf les projets supprimés. */
   const projectList = () => {
     const set = new Set<string>();
@@ -561,6 +574,22 @@ export function createServerFor(hub: Hub): Server {
           p.catch(() => {}); return send(res, 202, hub.setup.snapshot(b));      // la progression arrive par le flux d'événements
         }
         if (c === 'admin' && m === 'DELETE') { hub.setup.setAdmin(b, null); return send(res, 200, hub.setup.snapshot(b)); }
+        // ---- modifier / retirer une machine ----
+        if (m === 'GET' && c === 'uses') return send(res, 200, nodeUses(b));
+        if (m === 'PATCH' && !c) {
+          const num = (v: unknown) => v === undefined || v === null || v === '' ? undefined : Number(v);
+          const str = (v: unknown) => v === undefined || v === null || v === '' ? undefined : String(v).trim();
+          try {
+            const r = hub.setup.editNode(b, { host: str(body.host), ssh_port: num(body.ssh_port), user: str(body.user), admin_user: str(body.admin_user),
+              caps: Array.isArray(body.caps) ? body.caps.map(String) : undefined, max_parallel: num(body.max_parallel) });
+            return send(res, 200, { ...r, snapshot: hub.setup.snapshot(b) });
+          } catch (e) { throw new HttpError(/session\(s\) tournent|installation en cours/.test((e as Error).message) ? 409 : 400, (e as Error).message); }
+        }
+        if (m === 'DELETE' && !c) {
+          if (String(body.confirm ?? '') !== b) throw bad(`pour confirmer, tape le nom de la machine (${b})`);
+          try { return send(res, 200, { ...hub.setup.removeNode(b), uses: nodeUses(b) }); }
+          catch (e) { throw new HttpError(/session\(s\) tournent|installation en cours/.test((e as Error).message) ? 409 : 400, (e as Error).message); }
+        }
         if (m === 'POST' && c === 'reset') {
           if (hub.setup.isRunning(b)) throw new HttpError(409, 'installation en cours');
           hub.setup.reset(b, String(body.from ?? '')); return send(res, 200, hub.setup.snapshot(b));
