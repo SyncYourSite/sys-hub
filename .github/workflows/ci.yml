@@ -79,7 +79,9 @@ jobs:
           grep -qE '^HUB_TOKEN=[0-9a-f]{64}$' .env
           # the first start of docs/deploy.md (section 3): built here with --build, never looked for on Docker Hub
           docker compose up -d --build --wait --wait-timeout 180 2>&1 | tee up-hub.log
-          if grep -vE '^#[0-9]+ ' up-hub.log | grep -E 'Pulling|pull access denied'; then echo "Compose looked for sys-hub:local on a registry"; exit 1; fi
+          # (the obsidian service does pull its own image, lscr.io/linuxserver/obsidian: only the hub's image is checked)
+          if grep -vE '^#[0-9]+ ' up-hub.log | grep -E 'sys-hub:local.*Pull|pull access denied'; then echo "Compose looked for sys-hub:local on a registry"; exit 1; fi
+          grep -q 'Container sys-hub-obsidian-1 Started' up-hub.log
           . ./.env
           curl -fsS http://127.0.0.1:8790/healthz
           curl -fsS http://127.0.0.1:8790/ | grep -q '<title>SyS Hub</title>'
@@ -87,6 +89,13 @@ jobs:
           curl -fsS -H "x-hub-token: $HUB_TOKEN" http://127.0.0.1:8790/api/state | jq -e '.config.transport == "ssh"'
           test "$(docker compose exec -T hub id -u)" = 1000
           docker compose exec -T hub hubctl backup /data/backups/ci.sqlite
+          # the hub reaches its Obsidian service (internal network) and serves it under /obsidian/, behind its token
+          for i in $(seq 1 60); do
+            curl -fsS -H "x-hub-token: $HUB_TOKEN" http://127.0.0.1:8790/api/obsidian | jq -e '.managed == "compose" and .ready' > /dev/null && break
+            sleep 3
+          done
+          curl -fsS -H "x-hub-token: $HUB_TOKEN" http://127.0.0.1:8790/api/obsidian | jq -e '.managed == "compose" and .ready'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8790/obsidian/)" = 403
       - name: State survives a re-created container
         run: |
           . ./.env
@@ -98,7 +107,7 @@ jobs:
         run: |
           . ./.env
           docker compose -f compose.demo.yaml down -v
-          test "$(docker compose ps --status running --services)" = hub
+          test "$(docker compose ps --status running --services | sort | paste -sd, -)" = hub,obsidian
           docker volume inspect sys-hub_hub-data sys-hub_hub-brains sys-hub_hub-home > /dev/null
           curl -fsS -H "x-hub-token: $HUB_TOKEN" 'http://127.0.0.1:8790/api/tasks?project=acme' | jq -e 'any(.items[]; .title == "CI persistence check")'
       - name: The image has Debian's security updates
