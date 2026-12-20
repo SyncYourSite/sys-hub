@@ -101,6 +101,8 @@ start() {
   model=$(jq -r '.model // empty' "$RUN/task.json")
   mre='^[a-z0-9][]a-z0-9.[-]{0,63}$'                      # alias (sonnet) ou nom complet, suffixe [1m] permis
   [[ -z "$model" || "$model" =~ $mre ]] || start_fail "modele invalide"
+  effort=$(jq -r '.effort // empty' "$RUN/task.json")
+  [[ -z "$effort" || "$effort" =~ ^(low|medium|high|xhigh|max)$ ]] || start_fail "effort invalide"
   [[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$role" =~ ^[a-z0-9_-]+$ && "$script" =~ ^[a-z0-9_-]+$ ]] || start_fail "parametres invalides"
   # ni « origin/… », « refs/… », « remotes/… » ni HEAD: une branche locale origin/main masquerait la vraie sur ce serveur
   okbr() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$ && "$1" != *..* && ! "$1" =~ ^(origin|refs|remotes)/ && "/$1/" != */HEAD/* ]]; }
@@ -359,7 +361,7 @@ BROW
     status; return
   fi
   git_ident "$WT"                                         # l'agent commite sous cette identité (ou le repli)
-  export WT RUN allowed resume rolefile kind script HUB mcp_cfg plugin adddirs model reuse_sid
+  export WT RUN allowed resume rolefile kind script HUB mcp_cfg plugin adddirs model effort reuse_sid
   set -m                                                  # job control: groupe de processus propre, SIGINT non ignoré
   nohup bash -c '
     trap : INT                                            # le wrapper survit au SIGINT et écrit exit_code
@@ -368,6 +370,11 @@ BROW
     elif [[ "$kind" == script ]]; then
       [[ -f "$RUN/args" ]] && export HUB_ARGS="$RUN/args"
       "$HUB/scripts/$script.sh" >"$RUN/stream.jsonl" 2>"$RUN/stderr.log"
+    elif [[ -n "$effort" ]] && ! claude --help 2>/dev/null | grep -q -- "--effort"; then
+      # claude trop ancien pour --effort: la session ne part pas, la raison est dans stderr (vue dans le hub)
+      : >"$RUN/stream.jsonl"
+      echo "effort $effort: cette version de claude ne connait pas --effort. Mets Claude Code a jour sur cette machine (claude update), ou remets l effort sur Par defaut dans le workflow." >"$RUN/stderr.log"
+      (exit 2)
     else
       mkargs() {                                          # $1: consigne; $2: session précédente à continuer en copie (ou vide)
         args=(-p "$(cat "$1")" --output-format stream-json --verbose
@@ -376,6 +383,7 @@ BROW
         [[ -n "$resume" ]] && args+=(--resume "$resume")
         [[ -n "$2" ]] && args+=(--resume "$2" --fork-session)
         [[ -n "$model" ]] && args+=(--model "$model")
+        [[ -n "$effort" ]] && args+=(--effort "$effort")
         [[ -n "$mcp_cfg" ]] && args+=(--mcp-config "$mcp_cfg" --strict-mcp-config)
         [[ -n "$plugin" ]] && args+=(--plugin-dir "$plugin")
         while IFS= read -r d; do [[ -n "$d" ]] && args+=(--add-dir "$d"); done <<<"$adddirs"

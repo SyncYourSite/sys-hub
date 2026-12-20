@@ -141,6 +141,12 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 - Un éditeur visuel (formulaire, YAML ou graphe). Une session Claude peut aussi **proposer** un workflow à partir de
   l'objectif que tu décris. Tu le relis, et rien n'est enregistré sans ton accord.
 - Le verdict d'un test vient d'un fichier écrit par l'agent (`.hub/verdict.json`), pas d'une interprétation de sa prose.
+- **L'effort de chaque étape** : à côté du modèle Claude, chaque étape agent et chaque équipe choisit un niveau d'effort
+  (`effort: low`, `medium`, `high`, `xhigh` ou `max`, transmis à `claude --effort`). Vide : celui du compte. Il faut un
+  Claude Code récent sur la machine ; un plus ancien refuse de lancer la session et dit pourquoi.
+- **Passer une étape en cours** : « Passer cette étape » (panneau de la tâche et graphe du workflow) arrête l'agent
+  d'une étape agent ou script en cours, ou lève un arrêt sur une étape, et le workflow continue comme si l'étape avait
+  réussi. Ce que l'agent a déjà commité reste. Une relecture se valide, elle ne se passe pas.
 - **La connaissance du projet** : donne à une étape agent `knowledge: true` (« Met à jour la connaissance du projet »
   dans l'éditeur) et, en plus de sa mission, l'agent réécrit `.hub/knowledge.md` : architecture, où est quoi, commandes,
   conventions, pièges. Le hub masque les secrets, la garde en attente et te la montre à la relecture humaine suivante ;

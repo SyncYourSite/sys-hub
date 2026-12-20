@@ -121,6 +121,20 @@ export function updateCanvas() {
   drawEdges(); updateComposer();
 }
 
+// « Passer cette étape »: une étape agent ou script en cours (son agent s'arrête), ou celle où le workflow est arrêté; le
+// workflow continue comme si elle avait réussi. Après ta confirmation.
+async function passStep(s, stuck) {
+  const yes = await confirmDialog({ title: `Passer l'étape « ${s.id} » ?`, ok: 'Passer l\'étape',
+    text: stuck ? `Le workflow repart après « ${s.id} », comme si elle avait réussi.`
+      : `L'agent de « ${s.id} » s'arrête (ce qu'il a déjà commité reste) et le workflow continue comme si l'étape avait réussi.` });
+  if (!yes) return;
+  await act(() => api(`/api/pipeline-runs/${S.runId}/skip-step`, 'POST', { step: s.id }), stuck ? `« ${s.id} » passée : le workflow repart.` : `« ${s.id} » passée : l'agent s'arrête, puis le workflow continue.`);
+  S.hooks.refresh();
+}
+const passBtn = (s, stuck = false) => h('button', { class: stuck ? '' : 'sm', 'data-key': `${s.id}:pass`, id: stuck ? 'pass-step' : null,
+  title: stuck ? 'Le workflow continue après cette étape, comme si elle avait réussi' : 'L\'agent s\'arrête (ce qu\'il a déjà commité reste) et le workflow continue comme si l\'étape avait réussi',
+  onclick: () => passStep(s, stuck) }, icon('chevrons', 'xs'), stuck ? `Passer « ${s.id} »` : 'Passer cette étape');
+
 // bandeau d'état: un blocage expliqué en mots simples, avec quoi faire
 function updateBanner() {
   const b = S.cv.banner; const sn = S.snap;
@@ -132,6 +146,7 @@ function updateBanner() {
     fill(b, h('div', {}, h('b', { text: 'Workflow arrêté. ' }), x.text + demo),
       st ? h('div', { class: 'row bn-act' },
         x.retry ? h('button', { class: 'primary', id: 'retry-step', text: `Relancer « ${x.step} »`, title: 'Reprend la même session avec la raison de l\'arrêt; si elle réussit, le workflow continue', onclick: () => act(() => api(`/api/pipeline-runs/${S.runId}/retry-step`, 'POST', { step: x.step }), `« ${x.step} » relancée.`).then(() => S.hooks.refresh()) }) : null,
+        ['agent', 'script', 'team'].includes(st.type) ? passBtn(st, true) : null,
         st.runId ? h('button', { text: 'Voir sa console', onclick: () => openConsole(x.step) }) : null) : null);
   } else if (sn && sn.state === 'waiting') { b.className = 'banner wait'; b.textContent = 'Le workflow attend une action de ta part (cadre entouré en jaune).'; }
   else if (sn && sn.state === 'done') { b.className = 'banner ok'; b.textContent = 'Pipeline terminé.'; }
@@ -276,6 +291,7 @@ function updateWindow(w, s, live) {
   else if (s.waitingFor === 'question' && s.question) node = questionUI(s.runId, s.question, key('q'));
   else if (s.waitingFor === 'approval' && s.approvals.length) node = approvalUI(s.runId, s.approvals, key('a'));
   else if (['failed', 'lost', 'cancelled'].includes(s.state) && s.runId) node = retryUI(s.runId);
+  else if ((s.type === 'agent' || s.type === 'script') && ['pending', 'starting', 'running'].includes(s.state) && S.snap && !['done', 'cancelled'].includes(S.snap.state)) node = passBtn(s);
   if (node) { fill(w.act, node); w.act.classList.remove('hide'); } else w.act.classList.add('hide');
 }
 

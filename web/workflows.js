@@ -10,6 +10,9 @@ const W = () => (S.wf ||= { id: null, def: null, draft: null, desc: '', dirty: f
 const TYPE_FR = { input: 'Ta tâche (point de départ)', agent: 'Agent Claude Code', script: 'Script automatique (sans IA)', gate: 'Ta relecture', command: 'Commande du hub', team: 'Équipe de devs (en parallèle)' };
 const WHEN_FR = { always: 'quand elle a fini', pass: 'si réussi', fail: 'si échec', ok: 'si tu valides', fix: 'si tu demandes une correction' };
 const WHENS_FOR = (t) => (t === 'input' ? ['always'] : t === 'gate' ? ['ok', 'fix'] : t === 'agent' || t === 'script' || t === 'team' ? ['always', 'pass', 'fail'] : ['always']);
+// niveau d'effort de claude (--effort): plus il est haut, plus l'agent réfléchit (et consomme) avant d'agir
+const EFFORTS = [['', 'celui du compte'], ['low', 'Bas · rapide, pour les petites tâches'], ['medium', 'Moyen'], ['high', 'Élevé'], ['xhigh', 'Très élevé'], ['max', 'Max · le plus poussé, le plus lent']];
+const effortField = (s, hint) => field('Effort', sel('wfi-effort', s.effort || '', [...EFFORTS, ...(s.effort && !EFFORTS.some(([v]) => v === s.effort) ? [[s.effort, s.effort]] : [])], (v) => { setOrDel(s, 'effort', v); changed(); }), hint);
 const MODELS = [['', 'celui du compte'], ['auto', 'Auto · choisi par l\'analyse selon la taille de la tâche'], ['sonnet', 'Sonnet · équilibré'], ['opus', 'Opus · le plus capable'], ['haiku', 'Haiku · rapide et économique']];
 const TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash(node --test*)', 'Bash(npm test*)', 'Bash(git status*)', 'Bash(git diff*)', 'Bash(git log*)', 'Bash(git add*)', 'Bash(git commit*)', 'Bash(docker *)', 'Bash(docker compose *)', 'WebFetch', 'WebSearch', 'Agent'];
 const ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
@@ -138,6 +141,7 @@ function stepInspector(s) {
       field('Rôle (agent)', sel('wfi-role', s.role, withCur(m.roles, s.role).map((r) => [r, r]), (v) => { s.role = v; changed(); }), 'Les consignes du rôle se modifient dans l\'onglet Agents.'),
       field('Machine', sel('wfi-cap', s.node_cap, withCur(m.caps, s.node_cap).map((c) => [c, `une machine « ${c} »`]), (v) => { s.node_cap = v; changed(); })),
       field('Modèle Claude', sel('wfi-model', s.model || '', [...MODELS, ...(s.model && !MODELS.some(([v]) => v === s.model) ? [[s.model, s.model]] : [])], (v) => { setOrDel(s, 'model', v); changed(); }), '« Auto » : l\'agent d\'analyse choisit Haiku, Sonnet ou Opus selon la taille de la demande. Sonnet suffit pour la plupart des étapes.'),
+      effortField(s, 'Combien l\'agent réfléchit avant d\'agir, quel que soit le modèle. Plus haut : plus soigné, plus lent, plus d\'usage. Demande un Claude Code récent sur la machine.'),
       check('wfi-plan', 'Analyse la tâche et choisit les modèles', s.plan, (v) => { setOrDel(s, 'plan', v || undefined); changed(true); }, 'L\'agent écrit .hub/plan.json (taille, plan, modèle par étape) ; les étapes en modèle « auto » suivent son choix.'),
       toolsField(s),
       check('wfi-browser', 'Navigateur de test, visible en direct', s.browser, (v) => { setOrDel(s, 'browser', v || undefined); changed(true); }, m.caps.includes('docker') ? 'Un Chromium sur la VM Docker, piloté par l\'agent (Playwright) ; tu le regardes en direct et tu peux prendre la main.' : 'Demande une VM Docker : ajoute une machine avec la seule capacité « docker » (page Machines).'),
@@ -153,6 +157,7 @@ function stepInspector(s) {
         'Les tâches en plus attendent qu\'un dev se libère. Chaque dev prend une session sur une machine « ' + (s.node_cap || 'build') + ' ».'),
       field('Machine', sel('wfi-cap', s.node_cap, withCur(m.caps, s.node_cap).map((c) => [c, `une machine « ${c} »`]), (v) => { s.node_cap = v; changed(); }), 'Les devs se répartissent sur les machines de ce type qui ont de la place.'),
       field('Modèle Claude', sel('wfi-model', s.model || '', [...MODELS, ...(s.model && !MODELS.some(([v]) => v === s.model) ? [[s.model, s.model]] : [])], (v) => { setOrDel(s, 'model', v); changed(); })),
+      effortField(s, 'Pour chaque dev de l\'équipe. Plus haut : plus soigné, plus lent, plus d\'usage.'),
       toolsField(s),
       check('wfi-browser', 'Un navigateur de test par dev', s.browser, (v) => { setOrDel(s, 'browser', v || undefined); changed(true); }, m.caps.includes('docker') ? 'Chaque dev a son Chromium sur la VM Docker ; tu les regardes en direct depuis leurs cartes.' : 'Demande une VM Docker : ajoute une machine avec la seule capacité « docker » (page Machines).'),
       check('wfi-merge', 'Fusionne les branches à la fin', s.merge !== false, (v) => { setOrDel(s, 'merge', v ? undefined : false); changed(true); }, 'Le hub fusionne la branche de chaque dev dans celle du workflow, puis la pousse. Un conflit donne « échec ».'),

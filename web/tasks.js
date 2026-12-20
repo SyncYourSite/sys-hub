@@ -1037,15 +1037,32 @@ function panel(d, t0) {
     const step = snap.steps.find((s) => s.id === sid) || null;
     return { known: !!step, step, next: step ? nextAgent(snap, step.id) : null };
   }
+  /** « Passer cette étape »: l'étape agent ou script en cours s'arrête (ou celle où le workflow est arrêté), et le workflow
+   *  continue comme si elle avait réussi. Après ta confirmation. */
+  async function passStep(t, s, stuck) {
+    const name = stepLabel(s, st.snap);
+    const yes = await confirmDialog({ title: `Passer l'étape « ${name} » ?`, ok: 'Passer l\'étape',
+      text: stuck ? `Le workflow repart après « ${name} », comme si elle avait réussi.`
+        : `L'agent de « ${name} » s'arrête (ce qu'il a déjà commité reste) et le workflow continue comme si l'étape avait réussi.` });
+    if (!yes) return;
+    await act(() => api(`/api/pipeline-runs/${t.pipelineRunId}/skip-step`, 'POST', { step: s.id }),
+      stuck ? `« ${name} » passée : le workflow repart.` : `« ${name} » passée : l'agent s'arrête, puis le workflow continue.`);
+    refresh(true);
+  }
   /** Ce qui se passe, et ce que TU dois faire, en une phrase (et le bouton qui va avec). */
   function sentence(t) {
     const l = t.live || {}; const ws = workersOf(t);
     const A = (label, ic, key, run, primary = true) => ({ label, icon: ic, key, run, primary });
+    // une étape agent ou script se passe pendant qu'elle tourne; arrêtée, une équipe aussi
+    const passable = (s, stuck) => !!s && !!t.pipelineRunId && (s.type === 'agent' || s.type === 'script' || (stuck && s.type === 'team'));
+    const pass = (s, stuck = false) => (passable(s, stuck) ? [A('Passer cette étape', 'chevrons', 'tp-pass', () => passStep(t, s, stuck), false)] : []);
+    const cur = st.snap ? currentStep(st.snap) : null;
     if (t.status === 'done') { const by = t.parentId ? devName(t) : null; return { tone: 'ok', icon: 'check', lead: t.doneAt ? `Terminé le ${dayFr(t.doneAt)}.` : 'Terminé.', text: by ? `Fait par ${by}.` : '' }; }
     if (l.pipelineState === 'stuck') {
       const x = explainStuck(l.stuck, st.snap && st.snap.stuckStep);
+      const ss = st.snap && Array.isArray(st.snap.steps) ? st.snap.steps.find((q) => q.id === (st.snap.stuckStep || x.step)) : null;
       return { tone: 'bad', icon: 'x', lead: 'Bloqué :', text: x.text,
-        acts: x.retry && x.step ? [A('Relancer', 'refresh', 'tp-retry', () => act(() => api(`/api/pipeline-runs/${t.pipelineRunId}/retry-step`, 'POST', { step: x.step }), 'Étape relancée.'))] : [A('Voir le workflow', 'merge', 'tp-wf-stuck', () => openWorkflow(t), false)] };
+        acts: [...(x.retry && x.step ? [A('Relancer', 'refresh', 'tp-retry', () => act(() => api(`/api/pipeline-runs/${t.pipelineRunId}/retry-step`, 'POST', { step: x.step }), 'Étape relancée.'))] : [A('Voir le workflow', 'merge', 'tp-wf-stuck', () => openWorkflow(t), false)]), ...pass(ss, true)] };
     }
     if (l.gateId) {
       const g = gateAt(t); const go = [A('Relire', 'eye', 'tp-gate', () => S.hooks.openDrawer({ type: 'gate', id: l.gateId }))];
@@ -1066,18 +1083,18 @@ function panel(d, t0) {
     if (waiting) {
       const q = (waiting.slot && waiting.slot.run && waiting.slot.run.waitingFor) || l.waitingFor;
       return q === 'question'
-        ? { tone: 'wait', icon: 'comment', lead: `${waiting.label} te pose une question.`, text: 'Réponds-lui dans l\'activité.', acts: [A('Répondre', 'comment', 'tp-answer', () => cmp.focus())] }
-        : { tone: 'wait', icon: 'shield', lead: `${waiting.label} attend ton autorisation.`, text: '', acts: [A('Voir la demande', 'eye', 'tp-approve', () => openConsole(waiting))] };
+        ? { tone: 'wait', icon: 'comment', lead: `${waiting.label} te pose une question.`, text: 'Réponds-lui dans l\'activité.', acts: [A('Répondre', 'comment', 'tp-answer', () => cmp.focus()), ...pass(cur)] }
+        : { tone: 'wait', icon: 'shield', lead: `${waiting.label} attend ton autorisation.`, text: '', acts: [A('Voir la demande', 'eye', 'tp-approve', () => openConsole(waiting)), ...pass(cur)] };
     }
     if (ws.length) {
       const subs = kidsOf(t);
       const on = ws.map((w) => { const s = subs.find((x) => x.live && x.live.runId === w.runId); return s ? `${w.label} sur « ${s.title} »` : null; });
       if (on.some(Boolean)) return { tone: 'work', spin: true, lead: 'L\'équipe travaille :', text: `${ws.slice(0, 3).map((w, i) => on[i] || w.label).join(', ')}${ws.length > 3 ? ` et ${ws.length - 3} de plus` : ''}.` };
-      if (ws.length === 1) { const w = ws[0]; return { tone: 'work', spin: true, lead: `${w.label} travaille${w.node ? ` sur ${w.node}` : ''} :`, text: w.act && w.act.text ? dot(w.act.text) : 'en cours.', act: w.runId }; }
+      if (ws.length === 1) { const w = ws[0]; return { tone: 'work', spin: true, lead: `${w.label} travaille${w.node ? ` sur ${w.node}` : ''} :`, text: w.act && w.act.text ? dot(w.act.text) : 'en cours.', act: w.runId, acts: pass(cur) }; }
       return { tone: 'work', spin: true, lead: 'L\'équipe travaille :', text: `${namesOf(ws)}.` };
     }
     if (mergeNow(t)) return { tone: 'work', spin: true, lead: 'L\'équipe a fini :', text: 'le hub fusionne les branches des devs.' };
-    if (wfActive(t)) { const cur = currentStep(st.snap); return { tone: 'work', spin: true, lead: 'Le workflow avance :', text: cur ? `étape « ${stepLabel(cur, st.snap)} » (${stepWords(cur)}).` : 'il prépare l\'étape suivante.' }; }
+    if (wfActive(t)) return { tone: 'work', spin: true, lead: 'Le workflow avance :', text: cur ? `étape « ${stepLabel(cur, st.snap)} » (${stepWords(cur)}).` : 'il prépare l\'étape suivante.', acts: cur && STEP_CLS[cur.state] === 'run' ? pass(cur) : [] };
     // workflow arrêté (la carte remise à faire, ou laissée dans sa colonne): personne n'y travaille, on peut la relancer
     if (!t.parentId && (t.blocked === 'workflow annulé' || (!t.blocked && l.pipelineState === 'cancelled'))) {
       const wf = wfFor(t);

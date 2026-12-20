@@ -42,6 +42,8 @@ export interface TaskSpec {
   links?: string[];
   /** Modèle Claude de la session (alias « sonnet », « opus », « haiku »… ou nom complet). Absent: celui du compte. */
   model?: string;
+  /** Niveau d'effort de la session (claude --effort: low, medium, high, xhigh, max). Absent: celui du compte. */
+  effort?: string;
   /** Reprise du même passage (autorisation, réponse, discussion, relance d'une étape bloquée): le verdict déjà écrit est gardé. */
   continue?: boolean;
   /** Reprise des sessions du projet (dans les deux sens: continuer une session précédente, être continuée ensuite). Un agent

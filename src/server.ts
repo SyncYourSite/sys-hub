@@ -749,6 +749,7 @@ export function createServerFor(hub: Hub): Server {
         if (m === 'GET' && c === 'edges' && d) { const e = engine.edgePrompt(b, d); return send(res, 200, e ?? null); }
         if (m === 'POST' && c === 'cancel') { await engine.cancel(b); return send(res, 200, { ok: true }); }
         if (m === 'PUT' && c === 'skip') { try { return send(res, 200, { skip: engine.setSkip(b, body.skip) }); } catch (e) { throw bad((e as Error).message); } }
+        if (m === 'POST' && c === 'skip-step') { notRemoved(db.get<{ repo: string }>('SELECT repo FROM pipeline_runs WHERE id=?', b)?.repo); try { return send(res, 200, { result: await engine.skipNow(b, String(body.step ?? '')) }); } catch (e) { throw bad((e as Error).message); } }
         if (m === 'POST' && c === 'retry-step') { notRemoved(db.get<{ repo: string }>('SELECT repo FROM pipeline_runs WHERE id=?', b)?.repo); try { return send(res, 200, { id: engine.retryStep(b, String(body.step ?? ''), String(body.note ?? '')) }); } catch (e) { throw bad((e as Error).message); } }
       }
     }

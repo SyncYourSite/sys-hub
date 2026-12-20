@@ -17,6 +17,8 @@ export interface Step {
   tools?: string[]; prompt?: string; push?: boolean; detach?: boolean; branch_from?: string;
   verdict?: string; command?: string; join?: 'any' | 'all'; on_denied?: 'pause' | 'ignore';
   mcp?: string[] | 'none'; resume_on_loop?: boolean; model?: string;
+  /** Niveau d'effort de l'agent (ou de chaque dev d'une équipe): low, medium, high, xhigh, max. Absent: celui du compte. */
+  effort?: string;
   /** Navigateur de test (Chromium sur la VM Docker, piloté par Playwright MCP, visible en direct dans le hub). */
   browser?: boolean;
   /** Agent d'analyse: il écrit .hub/plan.json (taille de la tâche, modèle par étape); les étapes « model: auto » suivent son choix. */
@@ -49,6 +51,8 @@ export interface Validation { pipeline?: Pipeline; errors: string[]; warnings: s
 const ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
 const FILE_RE = /^[a-z0-9][a-z0-9._-]*$/;
 export const MODEL_RE = /^[a-z0-9][a-z0-9.\[\]-]{0,63}$/;
+/** Niveaux d'effort de claude (--effort), du plus léger au plus poussé. */
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 const WHENS = ['always', 'pass', 'fail', 'ok', 'fix'];
 const TYPES: StepType[] = ['input', 'agent', 'script', 'gate', 'command', 'team'];
 export const TEAM_MAX_TASKS = 20;
@@ -112,6 +116,7 @@ export function validatePipeline(raw: unknown, ctx: ValidationCtx = {}): Validat
     }
     if (type === 'command' && !COMMANDS.includes(String(st.command))) err(`${s.id}: command doit être parmi ${COMMANDS.join(', ')}`);
     if (st.model !== undefined && ((type !== 'agent' && type !== 'team') || typeof st.model !== 'string' || !MODEL_RE.test(st.model))) err(`${s.id}.model: réservé aux agents, alias (sonnet, opus, haiku) ou nom de modèle`);
+    if (st.effort !== undefined && ((type !== 'agent' && type !== 'team') || !(EFFORTS as readonly unknown[]).includes(st.effort))) err(`${s.id}.effort: réservé aux agents et aux équipes : ${EFFORTS.join(', ')}`);
     if (st.plan !== undefined && (type !== 'agent' || typeof st.plan !== 'boolean')) err(`${s.id}.plan: réservé aux agents (true ou false)`);
     if (st.knowledge !== undefined && (type !== 'agent' || typeof st.knowledge !== 'boolean')) err(`${s.id}.knowledge: réservé aux étapes agent (true ou false)`);
     if (st.model === 'auto' && !r.steps.some((x: any) => x && x.plan === true && (x.type ?? 'agent') === 'agent')) err(`${s.id}.model: « auto » demande une étape d'analyse (plan: true) qui choisit le modèle`);
@@ -396,6 +401,8 @@ export function taskBranch(task: string, id: string): string {
 export class PipelineEngine extends EventEmitter {
   private db: Db; private runs: RunManager; private getNodes: () => NodeConf[]; private ctx: () => ValidationCtx;
   private q: Promise<unknown> = Promise.resolve(); log: (m: string) => void; hooks: EngineHooks;
+  /** Runs arrêtés par « Passer cette étape »: leur annulation fait continuer le workflow au lieu de l'arrêter. */
+  private skipping = new Set<string>();
   constructor(o: EngineOptions) {
     super(); this.db = o.db; this.runs = o.runs; this.getNodes = o.nodes; this.ctx = o.ctx; this.log = o.log ?? (() => {}); this.hooks = o.hooks ?? {};
     this.runs.on('run:finished', (r: RunRow) => this.enqueue(() => this.onFinished(r)));
@@ -539,6 +546,7 @@ export class PipelineEngine extends EventEmitter {
     const step = this.spec(pr).steps.find(s => s.id === r.step_id); if (!step) return;
     if (step.type === 'team') { await this.onTeamRun(pr.id, step, r); return; }
     if (r.state === 'waiting_human') { this.refresh(pr.id); return; }
+    if (r.state === 'cancelled' && this.skipping.delete(r.id)) { await this.passOn(pr.id, step, r.id); this.refresh(pr.id); return; }
     if (r.state === 'cancelled') { this.stuck(pr.id, `run annulé (${step.id})`, step.id); return; }
     if (r.state === 'failed' || r.state === 'lost') { this.stuck(pr.id, `run ${r.state} à l'étape ${step.id}${r.note ? `: ${r.note}` : ''}`, step.id); return; }
     try {
@@ -769,7 +777,7 @@ export class PipelineEngine extends EventEmitter {
     const attachments = step.type === 'agent' ? this.attachmentsFor(images) : undefined;
     const task: TaskSpec = step.type === 'script'
       ? { kind: 'script', script: step.script, repo, branch: pr.branch, ...this.baseSpec(pr), wt_of: wtOf, detach: !!step.detach, prompt: '' }
-      : { kind: 'agent', role: step.role, repo, branch: pr.branch, ...this.baseSpec(pr), prompt, allowedTools: step.tools ?? [], resume, wt_of: wtOf, detach: !!step.detach, ...(model ? { model } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}), ...(step.browser ? { browser: true } : {}), ...(attachments ? { attachments } : {}) };
+      : { kind: 'agent', role: step.role, repo, branch: pr.branch, ...this.baseSpec(pr), prompt, allowedTools: step.tools ?? [], resume, wt_of: wtOf, detach: !!step.detach, ...(model ? { model } : {}), ...(step.effort ? { effort: step.effort } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}), ...(step.browser ? { browser: true } : {}), ...(attachments ? { attachments } : {}) };
     // le run est noté à son étape (et son worktree au workflow) AVANT que son « run:state » parte: le suivi des tâches voit
     // tout de suite l'étape qui repart (une correction remet la carte « En cours » sans attendre le démarrage de l'agent)
     const runId = this.runs.launch({ task, nodeId, pipelineRunId: prId, stepId: step.id, onDenied: step.on_denied ?? 'pause' }, id => {
@@ -961,7 +969,7 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
       let ids: string[] = []; try { ids = JSON.parse(meta.images ?? '[]'); } catch { /* images illisibles: la manche part sans */ }
       const attachments = this.attachmentsFor(Array.isArray(ids) ? ids.map(String) : []);
       const task: TaskSpec = { kind: 'agent', role: step.role, repo, branch: t.branch, ...this.baseSpec(pr, base), prompt: this.teamPrompt(pr, step, t, tasks, meta.mission ?? '', slot) + this.contextBlock(repo),
-        allowedTools: step.tools ?? [], detach: false, ...(model ? { model } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}), ...(step.browser ? { browser: true } : {}), ...(attachments ? { attachments } : {}) };
+        allowedTools: step.tools ?? [], detach: false, ...(model ? { model } : {}), ...(step.effort ? { effort: step.effort } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}), ...(step.browser ? { browser: true } : {}), ...(attachments ? { attachments } : {}) };
       let nodeId: string;
       try { ({ nodeId } = this.chooseNode(prId, { ...step, detach: true }, repo)); }     // une branche par dev: jamais le worktree d'un autre
       catch (e) { if (!(e as { noNode?: boolean }).noNode) throw e; this.stuck(prId, `${step.id} : ${(e as Error).message}`, step.id); return; }
@@ -1225,6 +1233,40 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
     const list = this.checkSkip(this.spec(pr), skip);
     this.save(prId, { skip: list }); this.emit('pipeline:state', { prId, state: pr.state });
     return list;
+  }
+
+  /** « Passer cette étape », pendant le lancement: une étape agent ou script en cours (son agent s'arrête, ce qu'il a déjà
+   *  commité reste), ou celle où le workflow est arrêté (échec, aucune machine, plus d'essai…). Le workflow continue comme
+   *  si elle avait réussi (« pass »), comme une étape décochée avant son départ. Une relecture se valide, elle ne se passe pas.
+   *  → 'skipped' (le workflow repart) ou 'stopping' (l'agent s'arrête, le workflow repartira à son arrêt). */
+  async skipNow(prId: string, stepId: string): Promise<'skipped' | 'stopping'> {
+    const pr = this.row(prId); if (!pr) throw new Error('lancement inconnu');
+    if (['done', 'cancelled'].includes(pr.state)) throw new Error('ce lancement est terminé');
+    const step = this.spec(pr).steps.find(s => s.id === stepId); if (!step) throw new Error(`étape inconnue : ${stepId}`);
+    if (step.type === 'gate') throw new Error('une relecture ne se passe pas : « Valider » fait continuer le workflow');
+    if (step.type === 'input' || step.type === 'command') throw new Error(`l'étape « ${stepId} » ne se passe pas`);
+    if (pr.stuck_reason && pr.stuck_step === stepId) {
+      const raw = pr.stuck_reason;
+      await this.enqueue(async () => {
+        const cur = this.row(prId); if (!cur || cur.state === 'cancelled' || cur.stuck_reason !== raw) return;   // déjà repartie (double clic)
+        const entry = cur.stuck_entry ? JSON.parse(cur.stuck_entry) as Entry : null; const own = entry?.step === stepId ? entry : undefined;
+        this.unstick(prId);
+        await this.passOn(prId, step, own ? own.fromRun : this.lastRunOf(prId, stepId)?.id ?? null, own);
+        this.refresh(prId);
+      });
+      return 'skipped';
+    }
+    if (step.type === 'team') throw new Error('une équipe au travail ne se passe pas : attends la fin de ses devs, ou annule le workflow');
+    const r = this.lastRunOf(prId, stepId);
+    if (!r || ![...ACTIVE_RUN, 'waiting_human'].includes(r.state)) throw new Error(`l'étape « ${stepId} » n'est pas en cours`);
+    this.skipping.add(r.id);
+    try { await this.runs.cancel(r.id); } catch (e) { this.skipping.delete(r.id); throw e; }
+    return 'stopping';
+  }
+  /** L'étape est passée à ta demande: notée « sautée », ses flèches « réussi » partent (avec ce qui attendait à son entrée). */
+  private async passOn(prId: string, step: Step, fromRun: string | null, entry?: Entry) {
+    this.addVisit(prId, step.id, 'skip'); this.log(`${step.id} passée (choix de l'utilisateur)`);
+    await this.fire(prId, step.id, 'pass', fromRun, entry?.human, entry?.images);
   }
 
   /** Relance l'application de test d'une relecture encore ouverte (après un échec, ou pour repartir de zéro). */

@@ -137,6 +137,12 @@ forced command carries the orders, and a single journal records everything.
 - A visual editor (form, YAML or graph). A Claude session can also **propose** a workflow from a goal you describe.
   You review it, and nothing is written until you approve.
 - The test verdict comes from a file the agent writes (`.hub/verdict.json`), not from guessing its prose.
+- **Effort per step**: next to the Claude model, each agent step and each team picks an effort level (`effort: low`,
+  `medium`, `high`, `xhigh` or `max`, passed to `claude --effort`). Empty: the account's own. It needs a recent Claude
+  Code on the machine; an older one refuses to start the session and says why.
+- **Skip a step while it runs**: « Passer cette étape » (task panel and workflow graph) stops the agent of a running
+  agent or script step, or lifts a stop at a step, and the workflow goes on as if the step had passed. What the agent
+  already committed stays. A review is approved, not skipped.
 - **Project knowledge**: give an agent step `knowledge: true` (the editor's « Met à jour la connaissance du projet » box) and, on
   top of its mission, the agent rewrites `.hub/knowledge.md`: architecture, where things are, commands, conventions,
   pitfalls. The hub masks secrets, keeps it pending and shows it at the next human review; it is saved to the Brains
