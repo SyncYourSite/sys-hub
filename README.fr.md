@@ -230,7 +230,7 @@ flowchart TB
 1. Tu lances un workflow avec une tâche. Le moteur choisit une machine pour chaque étape selon ses capacités déclarées (`build`, `qa`…).
 2. Le hub envoie une **commande fixe** en SSH (`start <id>`, `status`, `cancel`, `push`…). Sur la machine, `entry.sh` la vérifie avec une liste blanche. Le prompt passe par stdin, jamais par la ligne de commande.
 3. Claude Code tourne sans interface (`claude -p --output-format stream-json`) dans un worktree dédié, avec le rôle écrit dans le Brains.
-4. **Le code ne voyage que par des branches Git** (`hub/<id>`) : le testeur récupère exactement ce que le développeur a commité.
+4. **Le code ne voyage que par des branches Git** (`hub/<nom-de-la-tâche>-<id>`) : le testeur récupère exactement ce que le développeur a commité.
 5. Le moteur suit les flèches selon les verdicts, et s'arrête aux portes et aux questions jusqu'à ce que tu agisses.
 
 ## Modèle de sécurité

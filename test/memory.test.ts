@@ -278,7 +278,7 @@ describe('mémoire du projet : contexte dans les missions, enregistré à la fin
     assert.ok(first, 'workflow du test précédent');
     await waitFor(() => existsSync(ctxOf('demo')) && /— terminé/.test(readFileSync(ctxOf('demo'), 'utf8')), 10_000, 'context.md après la fin du workflow');
     const ctx = readFileSync(ctxOf('demo'), 'utf8');
-    assert.match(ctx, /## Dernières tâches terminées\n- DEMO-1 « Ajoute la page contact » — terminé · branche hub\/[0-9a-f]{8} · workflow mem-flow\n/);
+    assert.match(ctx, /## Dernières tâches terminées\n- DEMO-1 « Ajoute la page contact » — terminé · branche hub\/ajoute-la-page-contact-[0-9a-f]{6} · workflow mem-flow\n/);
     assert.equal(section(ctx, 'Tâches en cours'), '_aucune_');
     assert.ok(t.hub.logs.query({ kind: 'brains' }).some(l => /^contexte du projet demo enregistré dans les Brains \(workflow terminé\)/.test(l.text)));
   });
@@ -308,7 +308,7 @@ describe('mémoire du projet : contexte dans les missions, enregistré à la fin
     await t.hub.runs.waitState(run.id, s => s === 'running', 10_000);
     await t.hub.engine.cancel(id);
     await waitFor(() => t.hub.logs.query({ kind: 'brains' }).some(l => /^contexte du projet demo enregistré dans les Brains \(workflow annulé\)/.test(l.text)), 10_000, 'sauvegarde après annulation');
-    assert.match(readFileSync(ctxOf('demo'), 'utf8'), /« Tâche longue » — en cours · branche hub\/[0-9a-f]{8} · workflow mem-flow · BLOQUÉE : workflow annulé/);
+    assert.match(readFileSync(ctxOf('demo'), 'utf8'), /« Tâche longue » — en cours · branche hub\/tache-longue-[0-9a-f]{6} · workflow mem-flow · BLOQUÉE : workflow annulé/);
     await t.hub.runs.waitState(run.id, s => s === 'cancelled', 10_000);
   });
 

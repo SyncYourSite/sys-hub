@@ -350,6 +350,16 @@ export function chainEntry(x: RunRow) {
     attachments: runAttachments(t) };   // les images du message humain qui a lancé ce run
 }
 
+/** Nom lisible de la branche d'un lancement : « hub/<début de la tâche>-<6 caractères du lancement> », par exemple
+ *  hub/reme-1-change-the-ui-with-the-same-design-as-the-0f8f5b. Le suffixe garde chaque lancement sur sa propre branche
+ *  (une tâche relancée n'écrit jamais dans la branche d'un passage précédent). Sans lettre latine : hub/<8 caractères>. */
+export function taskBranch(task: string, id: string): string {
+  const first = (task.split('\n').find(l => l.trim()) ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  let slug = first.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  if (slug.length > 48) { const cut = slug.lastIndexOf('-', 48); slug = slug.slice(0, cut >= 20 ? cut : 48).replace(/-+$/, ''); }
+  return slug ? `hub/${slug}-${id.slice(2, 8)}` : `hub/${id.slice(2, 10)}`;
+}
+
 export class PipelineEngine extends EventEmitter {
   private db: Db; private runs: RunManager; private getNodes: () => NodeConf[]; private ctx: () => ValidationCtx;
   private q: Promise<unknown> = Promise.resolve(); log: (m: string) => void; hooks: EngineHooks;
@@ -408,7 +418,7 @@ export class PipelineEngine extends EventEmitter {
     const id = `p_${randomBytes(6).toString('hex')}`;
     const repo = p.repo ?? '';
     this.db.run(`INSERT INTO pipeline_runs(id,pipeline,spec,task,repo,branch,state,created_at,skip,base) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-      id, p.name, JSON.stringify(p), task.trim().slice(0, TASK_MAX), repo, opts.branch ?? `hub/${id.slice(2, 10)}`, 'running', Date.now(), JSON.stringify(skip), base);
+      id, p.name, JSON.stringify(p), task.trim().slice(0, TASK_MAX), repo, opts.branch ?? taskBranch(task, id), 'running', Date.now(), JSON.stringify(skip), base);
     for (const e of ext) this.db.run('INSERT OR IGNORE INTO pipeline_ext(pipeline_run_id,source,ext_id,ext_key,ext_url,title) VALUES(?,?,?,?,?,?)', id, e.source, e.id, e.key, e.url, e.title);
     await this.enqueue(async () => {
       for (const s of p.steps.filter(x => x.type === 'input')) await this.fire(id, s.id, 'always', null, undefined, images);
@@ -794,8 +804,9 @@ export class PipelineEngine extends EventEmitter {
     const n = this.agentsOf(team, this.repoOf(team, pr)); const file = team.tasks ?? '.hub/tasks.json';
     return `\n\n## Ton équipe\nL'étape suivante (« ${team.id} ») confie chaque tâche à un agent dev (rôle « ${team.role} »), jusqu'à ${n} en même temps, chacun dans sa propre branche ; le hub fusionne ensuite leurs branches.\n` +
       `Découpe le travail et écris ce découpage dans ${file} (jamais commité), au format :\n` +
-      `{"tasks":[{"id":"t1","title":"titre court","details":"ce qu'il faut faire, fichiers concernés, critère de fin"}]}\n` +
-      `Règles : 1 à ${TEAM_MAX_TASKS} tâches, idéalement ${n} ou moins ; des tâches indépendantes qui touchent des fichiers différents (sinon conflits de fusion) ; ` +
+      `{"tasks":[{"id":"invoices-page","title":"titre court","details":"ce qu'il faut faire, fichiers concernés, critère de fin"}]}\n` +
+      `Règles : « id » est le nom court de la tâche, en minuscules avec des tirets (24 caractères au plus, ex. « invoices-page ») : il finit le nom de la branche du dev ; ` +
+      `1 à ${TEAM_MAX_TASKS} tâches, idéalement ${n} ou moins ; des tâches indépendantes qui touchent des fichiers différents (sinon conflits de fusion) ; ` +
       `chaque « details » se suffit à lui-même (un dev ne voit que sa tâche et le titre des autres). Si une tâche vient d'un outil externe (Plane…), recopie son identifiant dans "ref".`;
   }
 

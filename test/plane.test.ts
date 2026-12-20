@@ -139,7 +139,7 @@ edges:
       for (const it of [uid(1), uid(2), created.id]) {
         assert.equal(stateOf(it), 'completed');
         const cs = commentsOf(it).join('\n');
-        assert.match(cs, /travaille sur cette tâche \(branche hub\/[0-9a-f]+-/); assert.match(cs, /a terminé/); assert.match(cs, /est terminé \(branche/);
+        assert.match(cs, /travaille sur cette tâche \(branche hub\/realise-les-taches-ci-dessous-[0-9a-f]{6}-/); assert.match(cs, /a terminé/); assert.match(cs, /est terminé \(branche/);
       }
       assert.match(commentsOf(uid(1))[0]!, /le workflow « t-plane » a pris cette tâche en charge/);
       const patches = fake.calls.filter(c => c.method === 'PATCH' && c.path.endsWith(`${uid(1)}/`)).map(c => c.body.state);

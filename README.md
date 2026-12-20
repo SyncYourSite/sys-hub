@@ -224,7 +224,7 @@ flowchart TB
 1. You launch a workflow with a task. The engine picks a machine for each step from its declared capabilities (`build`, `qa`…).
 2. The hub sends a **fixed command** (`start <id>`, `status`, `cancel`, `push`…) over SSH. On the machine, `entry.sh` checks it against a whitelist. The prompt goes through stdin, never through the command line.
 3. Claude Code runs headless (`claude -p --output-format stream-json`) in a dedicated worktree, under the role written in the Brains.
-4. **Code only travels through Git branches** (`hub/<id>`): the tester checks out exactly what the builder committed.
+4. **Code only travels through Git branches** (`hub/<task-name>-<id>`): the tester checks out exactly what the builder committed.
 5. The engine follows the arrows according to the verdicts, and stops at gates and questions until you act.
 
 ## Security model

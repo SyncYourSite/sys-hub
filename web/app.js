@@ -5,7 +5,7 @@ import { buildCanvasPage, updateCanvas, canvasKey, onRunFeed } from './canvas.js
 import { notifyFromState, notifyFromItems, browserAlertsButton } from './notify.js';
 import { openDrawer, closeDrawer, renderDrawer, loadSetup } from './drawer.js';
 import { renderInfraPage, healthOf, machineLine, machineShort, machineIcon, loadVscode } from './infra.js';
-import { onDockerLive } from './docker.js';
+import { onDockerLive, loadSideStacks, runningContainers } from './docker.js';
 import { appsTick, onAppsLive } from './apps.js';
 import { renderAgentsPage, loadAgents } from './agents.js';
 import { renderProjectsPage, renderWorkflowsPage, projOf } from './projects.js';
@@ -87,13 +87,32 @@ function renderSide() {
   const RI = { build: 'code', qa: 'test', test: 'test', architect: 'design', review: 'eye', docs: 'doc' };
   fill(el, S.state.nodes.map((n) => { const [txt, cls] = say(n); const hl = healthOf(n);
     const act1 = runs.filter((r) => r.nodeId === n.id && ['running', 'starting', 'waiting_human'].includes(r.state));
+    const ctrs = (n.caps || []).includes('docker') ? runningContainers(n.id) : null;
     return h('div', { class: 'ngroup' },
       h('button', { class: `nrow ${cls}`, 'data-node': n.id, onclick: () => goTab('nodes') }, tint(h('span', { class: 't', text: n.id }), n.id), h('span', { class: 's', text: txt })),
       machineShort(n) ? h('div', { class: 'nsub', title: machineLine(n) }, icon(machineIcon(n), 'xs'), machineShort(n)) : null,
       // les sessions des AUTRES projets restent visibles ici (celles du projet actif sont dans l'équipe, au-dessus)
-      act1.filter((r) => r.repo !== S.project).map((r) => h('button', { class: 'nkid', 'data-key': `nkid:${r.id}`, title: 'Ouvrir la console', onclick: () => openDrawer({ type: 'run', id: r.id }) }, icon(r.preview ? 'play' : RI[r.role] || 'agent', 'xs'), h('span', { class: 'nk-t', text: `${r.preview ? 'application de test' : r.stepId || r.role || 'session'}${r.repo ? ` · ${r.repo}` : ''}` }), h('span', { class: `nk-d ${r.state === 'waiting_human' ? 'attn' : 'run'}` })))); }));
+      act1.filter((r) => r.repo !== S.project).map((r) => h('button', { class: 'nkid', 'data-key': `nkid:${r.id}`, title: 'Ouvrir la console', onclick: () => openDrawer({ type: 'run', id: r.id }) }, icon(r.preview ? 'play' : RI[r.role] || 'agent', 'xs'), h('span', { class: 'nk-t', text: `${r.preview ? 'application de test' : r.stepId || r.role || 'session'}${r.repo ? ` · ${r.repo}` : ''}` }), h('span', { class: `nk-d ${r.state === 'waiting_human' ? 'attn' : 'run'}` }))),
+      // VM Docker: ses conteneurs en marche (service · tâche), un clic ouvre la page Infrastructure
+      ctrs ? (ctrs.length ? ctrs.slice(0, 8).map((c) => h('button', { class: 'nkid', 'data-key': `nctr:${n.id}:${c.name}`, title: `${c.stack.label}${c.ports && c.ports.length ? ` · ${c.ports.slice(0, 3).join(' ')}` : ''} · ouvrir Infrastructure`, onclick: () => goTab('infra') },
+        icon(c.browser ? 'globe' : 'box', 'xs'), h('span', { class: 'nk-t', text: `${c.browser ? 'navigateur de test' : c.service || c.name}${ctrTag(c.stack)}` }), h('span', { class: 'nk-d run' })))
+        : h('div', { class: 'nsub', text: 'aucun conteneur en marche' })) : null,
+      ctrs && ctrs.length > 8 ? h('button', { class: 'nkid muted', onclick: () => goTab('infra'), text: `+ ${ctrs.length - 8} autres conteneurs` }) : null); }));
   if (!S.state.nodes.length) fill(el, h('div', { class: 'hint pad', text: 'Aucune machine.' }));
+  sideStacks();
 }
+/** « · REME-1 » pour un conteneur de workflow (la tâche, sans son titre), « · gardé » pour un conteneur gardé. */
+const ctrTag = (st) => (st.kind === 'pipeline' ? (/^[A-Z][A-Z0-9]*-\d+/.exec((st.label.split(' · ')[1] || '').trim()) || [''])[0].replace(/^./, (x) => ` · ${x}`) : st.kind === 'keep' ? ' · gardé' : '');
+let sideSig = '';
+/** Recharge la liste des conteneurs (30 s au plus) et repeint la colonne si elle a changé. */
+function sideStacks() {
+  loadSideStacks().then((fresh) => {
+    if (!fresh) return;
+    const sig = JSON.stringify((S.state.nodes || []).map((n) => (runningContainers(n.id) || []).map((c) => c.name)));
+    if (sig !== sideSig) { sideSig = sig; renderSide(); }
+  }).catch(() => {});
+}
+setInterval(() => { if (S.state) sideStacks(); }, 30000);
 
 function render() {
   if (!S.state) return;

@@ -15,6 +15,20 @@ export async function loadDocker(force = false) {
     ...(nodes.some((n) => (n.caps || []).includes('docker')) ? nodes.filter((n) => !isDockerVm(n)).map(async (n) => { try { d.clients[n.id] = await api(`/api/docker/${n.id}/client`); } catch (e) { d.clients[n.id] = { error: e.message }; } }) : []),
   ]);
 }
+/** Colonne de gauche: la liste des conteneurs de chaque VM Docker, rechargée au plus toutes les 30 s (page visible). Vrai si
+ *  elle vient d'être rechargée. La page Infrastructure garde son propre rechargement (loadDocker), plus fréquent. */
+export async function loadSideStacks() {
+  const d = D(); const nodes = ((S.state && S.state.nodes) || []).filter((n) => (n.caps || []).includes('docker'));
+  if (!nodes.length || document.visibilityState === 'hidden' || Date.now() - Math.max(d.at, d.sideAt || 0) < 30000) return false;
+  d.sideAt = Date.now();
+  await Promise.all(nodes.map(async (n) => { try { d.hosts[n.id] = await api(`/api/docker/${n.id}/stacks`); delete d.errors[n.id]; } catch (e) { d.errors[n.id] = e.message; delete d.hosts[n.id]; } }));
+  return true;
+}
+/** Les conteneurs en marche d'une VM Docker, avec leur pile (workflow, session, gardé…); null si la liste n'est pas encore lue. */
+export function runningContainers(nodeId) {
+  const v = D().hosts[nodeId]; if (!v) return null;
+  return v.stacks.flatMap((st) => st.containers.filter((c) => c.state === 'running').map((c) => ({ ...c, stack: st })));
+}
 export const dockerSig = () => { const d = D(); return [d.at, d.busy, d.open, d.log, Object.entries(d.live).map(([k, l]) => [k, (l.events || []).length, ((l.events || [])[0] || {}).time])]; };
 
 // ---------- direct: tant que la page Infrastructure est ouverte, le hub garde un flux vers chaque VM Docker ----------
