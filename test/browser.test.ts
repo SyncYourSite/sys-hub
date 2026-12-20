@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { makeHub, waitFor, type TestHub } from './helpers.ts';
+import { agentTask, makeHub, waitFor, type TestHub } from './helpers.ts';
 import { PKG_ROOT, installNodeScripts } from '../src/install.ts';
 
 // Navigateur de test des agents. Tout passe par le faux docker (test/stub/docker), jamais le vrai Docker de la machine.
@@ -112,6 +112,41 @@ describe('navigateur de test (VM Docker, faux docker)', () => {
       assert.equal(JSON.parse(readFileSync(sf, 'utf8')).containers.length, 0);
       await assert.rejects(t.hub.browsers.open(run.id), /pas de navigateur/);
     } finally { app.close(); await t.close(); }
+  });
+
+  it('hub: navigateur arrêté quand plus rien ne s\'en sert; gardé pendant une question et repris par la réponse', async () => {
+    const t: TestHub = makeHub({ nodes: [{ id: 'dev', caps: ['build'] }, { id: 'dock', caps: ['docker'] }] });
+    try {
+      const nodeHub = (id: string) => t.hub.nodes().find(x => x.id === id)!.local!.hub_home;
+      mkdirSync(join(nodeHub('dev'), 'docker'), { recursive: true });
+      writeFileSync(join(nodeHub('dev'), 'docker', 'env'), 'DOCKER_HOST=ssh://syshub-docker\nHUB_DOCKER_ADDR=syshub-docker.orb.local\n');
+      const sf = join(t.sb.stubState, 'docker.json');
+      writeFileSync(sf, JSON.stringify({ containers: [], networks: [], volumes: [] }));
+      const dock = t.hub.nodes().find(n => n.id === 'dock')!;
+      const img = await t.hub.transport.exec(dock, 'docker-browser-image'); assert.equal(img.code, 0, img.stderr);
+      const ctrs = () => JSON.parse(readFileSync(sf, 'utf8')).containers.map((c: any) => c.Name.slice(1)).sort();
+      const launch = (prompt: string) => t.hub.runs.launch({ nodeId: 'dev', task: { ...agentTask(prompt, { tools: ['Read'] }), browser: true } });
+      t.hub.browsers.closeAfterMs = 300;
+      // une question: la session attend ta réponse → son navigateur reste
+      const a = launch('go\nSTUB ask Quelle page ?|contact|accueil');
+      await waitFor(() => t.hub.runs.get(a)!.state === 'waiting_human', 20_000, 'question posée');
+      await sleep(1200);
+      assert.deepEqual(ctrs(), [`syshub-browser-${a}`], 'gardé tant que la question attend');
+      // la réponse reprend le même navigateur; la chaîne finie, il s'arrête peu après (conteneur et ligne du hub)
+      const b = t.hub.runs.answer(a, 'contact');
+      await waitFor(() => t.hub.runs.get(b)!.state === 'done', 20_000, 'reprise finie');
+      assert.equal(JSON.parse(t.hub.runs.get(b)!.task).browser_container, `syshub-browser-${a}`, 'même navigateur pour la reprise');
+      await waitFor(() => ctrs().length === 0 && !t.hub.db.get('SELECT key FROM browsers WHERE key=?', a), 10_000, 'navigateur arrêté (conteneur et ligne du hub)');
+      // délai perdu (hub redémarré): le passage périodique arrête un navigateur dont la session est finie depuis longtemps
+      t.hub.browsers.closeAfterMs = 3_600_000;
+      const c = launch('go\nSTUB sleep 1');
+      await waitFor(() => t.hub.runs.get(c)!.state === 'done', 20_000, 'session finie');
+      assert.deepEqual(ctrs(), [`syshub-browser-${c}`], 'pas encore: le délai court toujours');
+      t.hub.browsers.sweepIdle(Date.now() + 1000);
+      await sleep(500); assert.deepEqual(ctrs(), [`syshub-browser-${c}`], 'session finie depuis moins que le délai: gardé');
+      t.hub.browsers.sweepIdle(Date.now() + 3_700_000);
+      await waitFor(() => ctrs().length === 0, 10_000, 'arrêté par le passage périodique');
+    } finally { await t.close(); }
   });
 
   it('hub: machine de dev sans accès Docker → la session échoue avec la marche à suivre; workflow refusé sans VM Docker', async () => {

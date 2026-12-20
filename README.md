@@ -214,6 +214,7 @@ forced command carries the orders, and a single journal records everything.
 - An agent step with `browser: true` gets its own Chromium, in a container on the Docker VM, driven through Playwright MCP.
 - You watch the same browser live in the hub. Click *Take control* to click and type in it yourself.
 - The browser belongs to the workflow, so the same cleanup removes it.
+- Once nothing uses it, it stops sooner: 2 minutes after its session ends, unless a session that takes it over (an answer, a retry) is running or waiting for your answer, or you are watching it.
 
 <p align="center"><img src="docs/screenshots/test-browser.png" alt="The agent's test browser, live in the hub" width="100%"></p>
 

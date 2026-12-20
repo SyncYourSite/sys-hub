@@ -287,6 +287,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     installClient: id => setup.dockerClient(id), onLive: (host, data) => bus.emit('push', { type: 'docker-live', data: { host, ...data } }) });
   setup.grantDocker = id => docker.grant(id);     // option « accès à la VM Docker » de l'installation d'une machine
   const browsers = new Browsers({ db, transport, relays, nodes: () => nodes, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'docker', text }); } });
+  runs.on('run:finished', (r: RunRow) => browsers.release(r.id));    // navigateur de test arrêté quand plus rien ne s'en sert
   runs.prepare = (r, n, t) => browsers.prepare(r, n, t);
   const ghHub = new GitHubAccount({ data: cfg.data, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'github', text }); bus.emit('push', { type: 'github', data: 'hub' }); } });
   const github = new GitHubs({ transport, node: id => nodes.find(n => n.id === id),
@@ -305,7 +306,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     observer, reload, uploads,
     start: () => { indexBrains(db, cfg.brains); mcp.reload(); runs.start(); engine.recover(); previews.recover(); mcp.watch(); docker.start(); if (mcp.cur.exists && mcp.valid) void mcp.pushAll();
       // ménage des images que plus rien ne cite (24 h après leur envoi): au démarrage puis toutes les heures
-      const sweep = () => { try { uploads.sweep(); } catch (e) { log(`images : ${(e as Error).message}`); } };
+      const sweep = () => { try { uploads.sweep(); } catch (e) { log(`images : ${(e as Error).message}`); } try { browsers.sweepIdle(); } catch (e) { log(`navigateurs de test : ${(e as Error).message}`); } };
       sweep(); clearInterval(sweepTimer); sweepTimer = setInterval(sweep, 3600_000); sweepTimer.unref();
       // VS Code déjà lancé sur une machine (hub redémarré): on relève tout de suite les demandes de son chat Claude
       if (cfg.transport === 'ssh') setTimeout(() => { for (const n of nodes) void vscode.status(n.id).catch(() => {}); }, 1500).unref(); },

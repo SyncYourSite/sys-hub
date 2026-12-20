@@ -221,6 +221,7 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 - Une étape agent avec `browser: true` reçoit son propre Chromium, dans un conteneur de la VM Docker, piloté par Playwright MCP.
 - Tu regardes le même navigateur en direct dans le hub. *Prendre la main* te laisse cliquer et taper dedans.
 - Le navigateur appartient au workflow : le même nettoyage le supprime.
+- Plus utilisé, il s'arrête avant : 2 minutes après la fin de sa session, sauf si une session qui le reprend (réponse, relance) tourne ou attend ta réponse, ou si tu le regardes.
 
 <p align="center"><img src="docs/screenshots/test-browser.png" alt="Le navigateur de test de l'agent, en direct dans le hub" width="100%"></p>
 

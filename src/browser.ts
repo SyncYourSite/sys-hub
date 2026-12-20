@@ -8,6 +8,9 @@
 //   page de visionnage n'accepte que l'hôte 127.0.0.1 et ne se laisse afficher que par 127.0.0.1: le relais lui présente
 //   cet hôte, et autorise la page du hub (même adresse, autre port) à l'afficher. Son jeton (?t=) reste exigé.
 // - Le conteneur porte le propriétaire du workflow: le nettoyeur de la VM le supprime avec le reste quand c'est fini.
+// - Plus utilisé, il s'arrête avant: CLOSE_MS après la fin de sa session, si plus aucune session de sa chaîne (réponses,
+//   relances) ne tourne ni n'attend de réponse, et que personne ne le regarde dans la visionneuse. Une reprise plus tard
+//   en redémarre un neuf.
 import { createServer, type Server, type Socket } from 'node:net';
 import { Agent, createServer as createHttpServer, request as httpRequest, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
 import { Relays, hostOf } from './relay.ts';
@@ -21,9 +24,16 @@ export interface BrowserRow { key: string; host: string; owner: string; containe
 interface Tunnel { server: Server; port: number; socks: Set<Socket>; idle: NodeJS.Timeout | null; front?: HttpServer; frontPort?: number; agent?: Agent }
 const OWNER = /^[pr]_[a-z0-9]{6,40}$/; const KEY = /^r_[a-z0-9]{6,40}$/;
 const IDLE_MS = 15 * 60_000;
+/** Délai entre la fin d'une session et l'arrêt de son navigateur: le temps de voir où l'agent s'est arrêté. */
+const CLOSE_MS = 2 * 60_000;
+const BUSY = `'pending','starting','running','waiting_human'`;
 
 export class Browsers {
   private tunnels = new Map<string, Tunnel>();
+  /** Arrêts prévus (navigateur dont la session vient de finir), par clé. */
+  private closing = new Map<string, NodeJS.Timeout>();
+  private stopped = false;                                  // hub arrêté: plus aucun arrêt différé ne part
+  closeAfterMs = CLOSE_MS;
   private o: { db: Db; transport: Transport; nodes: () => NodeConf[]; log: (m: string) => void; retryMs?: number; relays?: Relays };
   private relays: Relays;
   constructor(o: Browsers['o']) { this.o = o; this.relays = o.relays ?? new Relays({ range: null, host: '127.0.0.1' }); }
@@ -86,6 +96,37 @@ export class Browsers {
     res.on('close', () => { if (!done) up.destroy(); });                    // onglet fermé pendant le flux en direct
     req.pipe(up);
   }
+  /** La session et ses reprises (réponses, relances): combien tournent ou attendent encore, et leur dernière fin. */
+  private chain(key: string): { busy: number; last: number } {
+    return this.o.db.get<{ busy: number; last: number }>(`WITH RECURSIVE chain(id) AS (SELECT ? UNION SELECT r.id FROM runs r JOIN chain c ON r.parent_run_id = c.id)
+      SELECT COALESCE(SUM(state IN (${BUSY})), 0) AS busy, COALESCE(MAX(finished_at), 0) AS last FROM runs WHERE id IN (SELECT id FROM chain)`, key) ?? { busy: 0, last: 0 };
+  }
+  /** Fin d'une session (run:finished): son navigateur s'arrêtera closeAfterMs plus tard s'il ne sert plus. */
+  release(runId: string): void {
+    if (this.stopped) return;
+    const b = this.row(runId); if (!b) return;
+    clearTimeout(this.closing.get(b.key));
+    const t = setTimeout(() => { this.closing.delete(b.key); void this.closeIfIdle(b.key); }, this.closeAfterMs);
+    t.unref?.(); this.closing.set(b.key, t);
+  }
+  /** Démarrage du hub et chaque heure: les navigateurs de sessions finies depuis plus de closeAfterMs (délais perdus au redémarrage). */
+  sweepIdle(now = Date.now()): void {
+    if (this.stopped) return;
+    for (const b of this.o.db.all<BrowserRow>('SELECT * FROM browsers')) {
+      const c = this.chain(b.key);
+      if (c.busy || now - Math.max(c.last, b.created_at) < this.closeAfterMs) continue;
+      clearTimeout(this.closing.get(b.key)); this.closing.delete(b.key);
+      void this.closeIfIdle(b.key);
+    }
+  }
+  private async closeIfIdle(key: string): Promise<void> {
+    if (this.stopped) return;
+    const b = this.o.db.get<BrowserRow>('SELECT * FROM browsers WHERE key=?', key); if (!b || this.chain(key).busy) return;
+    if (this.tunnels.get(key)?.socks.size) { this.release(key); return; }      // regardé dans la visionneuse: plus tard
+    try { await this.stopBrowser(key); if (!this.stopped) this.o.log(`navigateur de test ${b.container} arrêté sur ${b.host} : plus utilisé`); }
+    catch (e) { if (!this.stopped) this.o.log(`navigateur de test ${b.container} : arrêt impossible (${(e as Error).message})`); }
+  }
+
   async stopBrowser(runId: string): Promise<void> {
     const b = this.row(runId); if (!b) throw new Error('cette session n\'a pas de navigateur de test');
     const host = this.o.nodes().find(n => n.id === b.host);
@@ -130,5 +171,5 @@ export class Browsers {
     for (const s of t.socks) s.destroy(); t.server.close();
     if (t.front) { t.front.closeAllConnections(); t.front.close(); } t.agent?.destroy();
   }
-  stopAll() { for (const k of [...this.tunnels.keys()]) this.close(k); }
+  stopAll() { this.stopped = true; for (const k of [...this.tunnels.keys()]) this.close(k); for (const t of this.closing.values()) clearTimeout(t); this.closing.clear(); }
 }
