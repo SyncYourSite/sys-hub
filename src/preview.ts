@@ -151,7 +151,7 @@ export class PreviewService extends EventEmitter {
   private o: { db: Db; runs: RunManager; openBrowser: boolean; log: (m: string) => void; observer?: RelayObserver; dockerHttp?: DockerHttp; plan?: PlanOf; relays?: Relays;
     dockerPublish?: DockerPublish; publishAddr?: (host: string) => string | null; publishWaitMs?: number;
     /** Les VM Docker et leur adresse: une application réutilisée doit tourner sur l'une d'elles. */
-    vmAddrs?: () => { id: string; addr: string }[]; reuseWaitMs?: number };
+    vmAddrs?: () => { id: string; addr: string }[]; reuseWaitMs?: number; stackWaitMs?: number };
   private relays: Relays;
   constructor(o: PreviewService['o']) {
     super(); this.o = o; this.relays = o.relays ?? new Relays({ range: null, host: '127.0.0.1' });
@@ -246,6 +246,8 @@ export class PreviewService extends EventEmitter {
         const t = await this.o.runs.artifact(runId, 'preview.json').catch(() => null);
         let j: any = null; try { j = t ? JSON.parse(t) : null; } catch { /* écriture en cours */ }
         if (j) this.progress(gateId, cur, j, j.ready ? wait : undefined);
+        // application complète (recette de relecture du projet): publiée par le script sur l'adresse de la VM
+        if (j?.ready && j.where === 'docker' && j.url !== undefined) { await this.serveStack(gateId, runId, j, cur); return; }
         if (j?.ready && j.where === 'docker') {
           // conteneur lancé: le lien n'est annoncé que quand l'application répond (par docker-http, depuis la VM)
           const host = cur.info.host; const list = this.targets(runId, j);
@@ -269,6 +271,36 @@ export class PreviewService extends EventEmitter {
         await sleep(1000);
       }
     } finally { cur.polling = false; }
+  }
+
+  /** Application complète lancée par la recette de relecture du projet (Brains: projects/<projet>/review.compose.yaml): ses
+   *  services sont publiés sur l'adresse de la VM, le front construit avec l'adresse publique de l'API. Lien direct, annoncé
+   *  quand l'application répond vue du hub; seulement à l'adresse de la VM de cette relecture. */
+  private async serveStack(gateId: string, runId: string, j: any, cur: Live) {
+    const mine = () => this.live.get(gateId) === cur && cur.info.runId === runId;
+    const failed = (note: string) => { if (mine()) { cur.info = { ...cur.info, state: 'failed', step: undefined, note }; this.emit('change', gateId); } };
+    const how = String(j.how ?? '').slice(0, 200); const url = appOrigin(j.url); const host = cur.info.host;
+    const bare = (a: string) => a.replace(/^\[|\]$/g, '');
+    const vm = (this.o.vmAddrs?.() ?? []).find(v => v.id === host);
+    const h = url ? bare(new URL(url).hostname) : '';
+    if (!url || !vm || h !== bare(vm.addr)) { failed(`adresse de l'application refusée (${String(j.url).slice(0, 80)}) : elle doit être sur l'adresse de la VM Docker de la relecture${vm ? ` (${vm.addr})` : ''}`); return; }
+    const t0 = Date.now(); let why = '';
+    for (;;) {
+      if (!mine()) return;
+      const run = this.o.runs.get(runId); if (!run || !ACTIVE.includes(run.state)) return;
+      const up = await fetch(url + '/', { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(3000) })
+        .then(r => { void r.body?.cancel().catch(() => {}); return true; }, (e: Error) => { why = String((e.cause as Error | undefined)?.message ?? e.message).slice(0, 160); return false; });
+      if (up) break;
+      if (Date.now() - t0 > (this.o.stackWaitMs ?? 10 * 60_000)) { failed(`l'application complète est lancée mais ${url} ne répond pas depuis le hub après 10 minutes (pare-feu de la VM ?)${why ? ` : ${why}` : ''}`); return; }
+      this.progress(gateId, cur, j, `Application lancée : le hub attend qu'elle réponde sur ${url}…`);
+      await sleep(1500);
+    }
+    await this.guide(gateId).catch(() => null);
+    if (!mine()) return;
+    cur.info = { ...cur.info, state: 'ready', url, how, open: this.openPath(gateId), step: undefined, published: true, publishError: undefined, where: 'docker', host };
+    this.o.log(`aperçu prêt pour la relecture (${how}), publié sur la VM : ${url}`);
+    this.emit('change', gateId);
+    if (this.o.openBrowser && !cur.opened) { cur.opened = true; openInBrowser(url + cur.info.open); }
   }
 
   /** Application qui répond dans son conteneur: publiée sur l'adresse de la VM si elle est réglée pour (lien direct), sinon

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
 import { parse as parseYaml } from 'yaml';
 import { validateMcp, MCP_CATALOG } from './mcp.ts';
-import { validateProjectConf, writeProjectConf, writeProjectLinks, validateLinks, PROJECT_RE, PIPE_RE, brainsAlias, aliasError, COMMON, isCommonPipe, baseOfRepo } from './projectconf.ts';
+import { validateProjectConf, writeProjectConf, writeProjectLinks, validateLinks, PROJECT_RE, PIPE_RE, brainsAlias, aliasError, COMMON, isCommonPipe, baseOfRepo, reviewRecipeFile, checkReviewRecipe, writeReviewRecipe } from './projectconf.ts';
 import { keyPrefix } from './tasks.ts';
 import { readdirSync } from 'node:fs';
 import { STEPS, dockerOnly, adminCredOf } from './setup.ts';
@@ -452,7 +452,7 @@ export function createServerFor(hub: Hub): Server {
         // projet supprimé (ou en train de l'être): plus rien n'écrit dans son dossier des Brains. Le changement de projet
         // enregistre le contexte du projet quitté: sans effet ici.
         if (deleter.blocked(p) && m === 'POST' && c === 'memory') return send(res, 200, { changed: false, commit: null, pushed: false, removed: true });
-        if (deleter.blocked(p) && (m === 'PUT' || m === 'POST') && (c === 'settings' || c === 'notes' || c === 'links')) throw new HttpError(409, `le projet ${p} est supprimé`);
+        if (deleter.blocked(p) && (m === 'PUT' || m === 'POST') && (c === 'settings' || c === 'notes' || c === 'links' || c === 'review-recipe')) throw new HttpError(409, `le projet ${p} est supprimé`);
         if (c === 'settings' && m === 'GET') return send(res, 200, { conf: hub.confOf(p), options: settingsOptions(p) });
         if (c === 'settings' && m === 'PUT') {
           // projects/Demo serait le dossier de demo (disque qui ignore la casse): la vraie raison avant toute validation
@@ -478,6 +478,21 @@ export function createServerFor(hub: Hub): Server {
           hub.logs.add({ source: 'hub', node: null, level: 'info', kind: 'brains', text: `dépôts liés du projet ${p} : ${v.links.map(l => l.slug).join(', ') || 'aucun'}${pub.error ? ` (${pub.error})` : pub.pushed ? ' (publiés)' : ''}` });
           bus.emit('push', { type: 'project', data: p });
           return send(res, 200, { ok: true, links: hub.confOf(p).links, publish: pub });
+        }
+        // recette de relecture: l'application complète (front, API, base) que le hub lance pour chaque relecture
+        if (c === 'review-recipe' && m === 'GET') {
+          const f = reviewRecipeFile(cfg.brains, p);
+          return send(res, 200, { text: existsSync(f) ? readFileSync(f, 'utf8') : '', path: `projects/${p}/review.compose.yaml` });
+        }
+        if (c === 'review-recipe' && m === 'PUT') {
+          const other = brainsAlias(cfg.brains, p); if (other) throw bad(aliasError(p, other));
+          const text = typeof body.text === 'string' ? body.text : '';
+          const err = checkReviewRecipe(text); if (err) return send(res, 422, { errors: [err] });
+          const file = writeReviewRecipe(cfg.brains, p, text);
+          const pub = await hub.publish([file], text.trim() ? `recette de relecture du projet ${p}` : `recette de relecture du projet ${p} retirée`);
+          hub.logs.add({ source: 'hub', node: null, level: 'info', kind: 'brains', text: `recette de relecture du projet ${p} ${text.trim() ? 'enregistrée' : 'retirée'}${pub.error ? ` (${pub.error})` : pub.pushed ? ' et publiée' : ''}` });
+          bus.emit('push', { type: 'project', data: p });
+          return send(res, 200, { ok: true, publish: pub });
         }
         // branche de base: les branches d'origin du dépôt du projet et de chacun de ses dépôts liés, leur branche par défaut et
         // celle réglée (lues sur un serveur qui a le dépôt; un dépôt illisible dit pourquoi, les autres sont donnés)

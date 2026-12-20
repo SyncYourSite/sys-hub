@@ -17,7 +17,7 @@
 // Effet sur les workflows du projet (moteur): une étape ne part que sur les serveurs de son équipe (si l'un d'eux a la
 // capacité demandée), une étape « équipe » prend le nombre de devs réglé ici, et les outils/MCP de l'équipe s'ajoutent à
 // ceux de l'étape (un MCP n'est ajouté que s'il est réellement installé sur le serveur choisi).
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse as parseYaml, parseDocument, stringify } from 'yaml';
 import type { NodeConf } from './types.ts';
@@ -289,4 +289,35 @@ export function extrasFor(role: string | undefined, c: ProjectConf | null): { to
   const g = role === c.dev.role || (c.dev.manager && role === c.dev.managerRole) ? c.dev
     : role === c.test.role ? c.test : role === c.security.role ? (c.security.enabled ? c.security : c.test) : null;
   return g ? { tools: g.tools, mcp: g.mcp } : none;
+}
+
+// ───────────── recette de relecture: l'application complète que le hub lance pour chaque relecture ─────────────
+/** projects/<projet>/review.compose.yaml: un fichier compose (front, API des dépôts liés, base, données de démo) que le
+ *  script de relecture (node/scripts/preview.sh) lance sur la VM Docker, ses services publiés sur l'adresse de la VM. */
+export const reviewRecipeFile = (brains: string, project: string) => join(brains, 'projects', project, 'review.compose.yaml');
+export const RECIPE_MAX = 64 * 1024;
+
+/** Ce qui ne va pas dans une recette (null: bonne, ou vide pour la retirer). Le reste (images, variables…) est l'affaire de
+ *  docker compose, qui le dit au moment de la relecture. */
+export function checkReviewRecipe(text: string): string | null {
+  if (!text.trim()) return null;
+  if (Buffer.byteLength(text) > RECIPE_MAX) return 'recette trop longue (64 Ko au plus)';
+  let y: any; try { y = parseYaml(text); } catch (e) { return `YAML illisible : ${(e as Error).message.split('\n')[0]}`; }
+  const services = y && typeof y === 'object' && !Array.isArray(y) ? y.services : undefined;
+  if (!services || typeof services !== 'object' || Array.isArray(services) || !Object.keys(services).length) return 'il faut un bloc « services » (le front, l\'API, la base…)';
+  const pub = Object.entries(services).filter(([, v]: [string, any]) => Array.isArray(v?.ports) && v.ports.length).map(([k]) => k);
+  if (!pub.length) return 'aucun service publié : ajoute « ports » au front et à l\'API (par exemple ports: ["3000"])';
+  const open = y['x-hub-open'];
+  if (open !== undefined && !pub.includes(String(open))) return `x-hub-open : « ${String(open).slice(0, 40)} » n'est pas un service avec « ports »`;
+  return null;
+}
+
+/** Enregistre la recette (vide: la retire). Le fichier, pour la publication des Brains. */
+export function writeReviewRecipe(brains: string, project: string, text: string): string {
+  const other = brainsAlias(brains, project); if (other) throw new Error(aliasError(project, other));
+  const f = reviewRecipeFile(brains, project);
+  if (!text.trim()) { rmSync(f, { force: true }); return f; }
+  mkdirSync(join(f, '..'), { recursive: true });
+  writeFileSync(f, text.replace(/\r\n/g, '\n').replace(/\n*$/, '\n'));
+  return f;
 }

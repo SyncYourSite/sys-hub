@@ -47,8 +47,8 @@ const isPreview = (c) => (c.Config.Labels || {})['syshub.preview'] !== undefined
 const keep = (c) => { const p = spawn(process.execPath, [fileURLToPath(import.meta.url), '__keep', c.Id], { detached: true, stdio: 'ignore', env: process.env }); c._pid = p.pid; p.unref(); };
 const kill = (c) => { if (!c._pid) return; try { process.kill(-c._pid, 'SIGTERM'); } catch { try { process.kill(c._pid, 'SIGTERM'); } catch { /* déjà fini */ } } };
 /** Conteneur d'aperçu: un port libre de la machine joue le port exposé, 127.0.0.1 l'adresse sur le réseau Docker. */
-async function previewCtr({ name, image, labels, env, cmd, dir: cwd, net, exposed }) {
-  const id = newId(); const port = cmd !== undefined ? await freePort() : null;
+async function previewCtr({ name, image, labels, env, cmd, dir: cwd, net, exposed, fixed }) {
+  const id = newId(); const port = cmd !== undefined ? (fixed ?? await freePort()) : null;
   const ports = port ? [port] : exposed;
   return { Id: id, Name: `/${name}`, Created: new Date().toISOString(), State: { Status: 'created' },
     Config: { Image: image, Labels: labels, Env: env, ExposedPorts: Object.fromEntries(ports.map((p) => [`${p}/tcp`, {}])), ...(cmd ? { Cmd: cmd } : {}) },
@@ -71,6 +71,15 @@ switch (a[0]) {
     const f = resolve(files[0] ?? 'compose.yaml'); const base = pdir ? resolve(pdir) : dirname(f);
     let y; try { y = parseYaml(readFileSync(f, 'utf8')) ?? {}; } catch (e) { process.stderr.write(`${f}: ${e.message}\n`); process.exit(1); }
     const sub = a[i];
+    // variables ${X}, ${X:-défaut}, ${X:?message} et $$, comme compose (sauf config --no-interpolate)
+    const interp = (v) => typeof v === 'string'
+      ? v.replace(/\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?])([^}]*))?\}/g, (m, n, op, arg) => {
+        if (m === '$$') return '$'; const val = process.env[n]; const empty = val === undefined || (op?.startsWith(':') && val === '');
+        if (op?.endsWith('-')) return empty ? arg : val;
+        if (op?.endsWith('?')) { if (empty) { process.stderr.write(`required variable ${n} is missing a value: ${arg}\n`); process.exit(1); } return val; }
+        return val ?? ''; })
+      : Array.isArray(v) ? v.map(interp) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, interp(x)])) : v;
+    if (!a.slice(i).includes('--no-interpolate')) y = interp(y);
     if (sub === 'config') {
       // comme « docker compose config --format json »: ports en objets, expose en textes, build.context absolu
       const port = (p) => { if (typeof p === 'object') return p; const [hp, proto] = String(p).split('/'); const parts = hp.split(':'); return { mode: 'ingress', target: Number(parts[parts.length - 1]), ...(parts.length > 1 ? { published: parts[parts.length - 2] } : {}), protocol: proto || 'tcp' }; };
@@ -78,7 +87,8 @@ switch (a[0]) {
         ...(sv.ports ? { ports: sv.ports.map(port) } : {}), ...(sv.expose ? { expose: sv.expose.map(String) } : {}),
         ...(sv.volumes ? { volumes: sv.volumes.map((v) => { if (typeof v === 'object') return v; const [src, dst] = String(v).split(':'); return /^[./~]/.test(src) ? { type: 'bind', source: resolve(base, src), target: dst } : { type: 'volume', source: src, target: dst }; }) } : {}),
         ...(sv.build ? { build: typeof sv.build === 'string' ? { context: resolve(base, sv.build), dockerfile: 'Dockerfile' } : { ...sv.build, context: resolve(base, sv.build.context ?? '.') } } : {}) }]));
-      out(JSON.stringify({ name: project || basename(base).toLowerCase(), services, networks: { default: { name: `${project || basename(base).toLowerCase()}_default` } } })); break;
+      out(JSON.stringify({ name: project || basename(base).toLowerCase(), services, networks: { default: { name: `${project || basename(base).toLowerCase()}_default` } },
+        ...Object.fromEntries(Object.entries(y).filter(([k]) => k.startsWith('x-'))) })); break;
     }
     if (sub === 'up') {
       if (st.composeFail) { process.stderr.write('compose up: échec simulé\n'); process.exit(1); }
@@ -94,7 +104,10 @@ switch (a[0]) {
           if (!st.images.includes(image)) st.images.push(image);
           (st.imageLabels ||= {})[image] = { ...(sv.build.labels ?? {}), [P]: project }; cmd = null; cwd = ctx;
         } else if (!st.images.includes(image)) st.images.push(image);
-        const c = await previewCtr({ name, image, labels, env: Object.entries(sv.environment ?? {}).map(([k, v]) => `${k}=${v}`), cmd, dir: cwd, net, exposed: (sv.expose ?? []).map(Number) });
+        // port publié sur la VM (recette de relecture): le petit serveur du conteneur écoute sur ce port-là
+        const pub = (sv.ports ?? []).find((p) => typeof p === 'object' && p.published);
+        const c = await previewCtr({ name, image, labels, env: Object.entries(sv.environment ?? {}).map(([k, v]) => `${k}=${v}`), cmd, dir: cwd, net, exposed: (sv.expose ?? []).map(Number), ...(pub ? { fixed: Number(pub.published) } : {}) });
+        if (pub && c._port) c.NetworkSettings.Ports[`${pub.target}/tcp`] = [{ HostIp: '0.0.0.0', HostPort: String(c._port) }];
         c.State = { Status: 'running' }; st.containers.push(c); save();
         if (isPreview(c) && c._port) { keep(c); save(); }
         out(` Container ${name}  Started`);

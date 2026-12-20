@@ -285,6 +285,28 @@ function macCard(p) {
       step(5, 'Ajoute « Xcode » et « Simulateur iOS » à ce Mac (tableau des MCP au-dessus), puis coche-les pour l\'équipe DEV ou TEST qui en a besoin, et mets le Mac dans ses serveurs.')));
 }
 
+// ---------- recette de relecture: l'application complète (front, API, base) que le hub lance pour chaque relecture ----------
+const RECIPE_VARS = 'Le hub donne : ${HUB_DOCKER_ADDR} (adresse de la VM), ${HUB_PORT_<SERVICE>} (port publié de chaque service qui a « ports »), '
+  + '${HUB_REPO_<DÉPÔT>} (dossier de chaque dépôt, liés compris), ${HUB_SECRET} (secret de la relecture). « x-hub-open: <service> » : le service que tu ouvres.';
+const RECIPE_EX = 'x-hub-open: front\nservices:\n  db:\n    image: mysql:8.0\n    environment: { MYSQL_ROOT_PASSWORD: "${HUB_SECRET}" }\n  api:\n    build: { context: "${HUB_REPO_MON_API}" }\n'
+  + '    ports: ["4000"]\n    environment: { FRONTEND_URL: "http://${HUB_DOCKER_ADDR}:${HUB_PORT_FRONT}" }\n  front:\n    build:\n      context: "${HUB_REPO_MON_FRONT}"\n'
+  + '      args: { API_URL: "http://${HUB_DOCKER_ADDR}:${HUB_PORT_API}/api" }\n    ports: ["3000"]';
+function recipeCard(p) {
+  const box = h('div', { class: 'rv-recipe' }, h('div', { class: 'hint', text: 'Lecture…' }));
+  api(`/api/projects/${encodeURIComponent(p)}/review-recipe`).then((r) => {
+    const ta = h('textarea', { rows: 14, class: 'code', spellcheck: 'false', 'data-key': 'rv-recipe', 'aria-label': 'Recette de relecture (fichier compose)', placeholder: RECIPE_EX });
+    ta.value = S.drafts[`recipe:${p}`] ?? r.text;
+    ta.addEventListener('input', () => { S.drafts[`recipe:${p}`] = ta.value; });
+    fill(box, h('label', { text: `Fichier compose (${r.path})` }), ta, h('div', { class: 'hint', text: RECIPE_VARS }),
+      h('div', { class: 'row' }, h('button', { class: 'primary sm', 'data-key': 'rv-save', onclick: () => act(async () => {
+        await api(`/api/projects/${encodeURIComponent(p)}/review-recipe`, 'PUT', { text: ta.value }); delete S.drafts[`recipe:${p}`];
+      }, ta.value.trim() ? 'Recette enregistrée dans les Brains.' : 'Recette retirée : la relecture lance l\'application du dépôt seule.') }, 'Enregistrer la recette')));
+  }).catch((e) => fill(box, h('div', { class: 'banner', text: e.message })));
+  return h('section', { class: 'card sc wide', 'data-recipe': '' },
+    h('div', { class: 'sc-h' }, h('span', { class: 'sc-ic' }, icon('test', 'xs')), h('div', {}, h('h3', { text: 'Application complète pour la relecture' }),
+      h('div', { class: 'hint', text: 'Front, API des dépôts liés, base et données de démo : ce que le hub lance sur la VM Docker quand il construit l\'application d\'une relecture. Vide : l\'application du dépôt seule.' }))), box);
+}
+
 // ---------- mémoire du projet (Brains) ----------
 let memReady = Promise.resolve();   // la carte mémoire remplie (lue après coup): Réglages redessiné y rend défilement et focus
 function memoryCard(p) {
@@ -373,7 +395,7 @@ export function renderSettingsPage(force = false) {
       teamCard(p, 'dev', { title: 'Équipe DEV', hint: 'Un manager et des devs qui travaillent en parallèle, synchronisés par le workflow.', icon: 'code', cls: 'dev' }),
       teamCard(p, 'test', { title: 'Équipe TEST', hint: 'Les testeurs vérifient chaque branche avant ta relecture.', icon: 'test', cls: 'test' }),
       teamCard(p, 'security', { title: 'Sécurité', hint: 'Relit les changements du point de vue de la sécurité.', icon: 'shield', cls: 'sec' }),
-      hostCard(p), mcpCard(p), macCard(p),
+      hostCard(p), recipeCard(p), mcpCard(p), macCard(p),
       h('section', { class: 'card sc wide' }, h('div', { class: 'sc-h' }, h('span', { class: 'sc-ic' }, icon('repo', 'xs')), h('div', {}, h('h3', { text: 'GitHub' }), h('div', { class: 'hint', text: 'Le compte GitHub de chaque serveur : pour cloner, pousser les branches et ouvrir les pull requests.' }))), githubBox()),
       memoryCard(p), dangerCard(p)),
     h('div', { class: 'set-bar', id: 'set-bar' })));

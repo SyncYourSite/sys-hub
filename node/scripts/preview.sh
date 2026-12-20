@@ -5,6 +5,8 @@
 #    l'accès, DOCKER_HOST et HUB_DOCKER_OWNER = ce run): l'application tourne dans un CONTENEUR de la VM Docker. Le code
 #    part d'ici (image construite, ou docker cp: aucun dossier monté, le disque est celui de la VM), aucun port n'est publié
 #    sur la VM: le hub joint le conteneur par son adresse sur le réseau Docker (commande docker-http de la VM).
+#      0. recette de relecture du projet dans les Brains (projects/<projet>/review.compose.yaml) → l'application COMPLÈTE
+#         (front, API des dépôts liés, base), ses services publiés sur l'adresse de la VM (voir docker_stack)
 #      1. fichier compose → docker compose up -d --build (projet $COMPOSE_PROJECT_NAME; ports publiés et noms fixes retirés)
 #      2. Dockerfile      → docker build, puis le conteneur
 #      3. sinon           → conteneur générique node:22-alpine (mêmes règles que ci-dessous), écoute 0.0.0.0:8080
@@ -123,26 +125,26 @@ docker_image() {
   targets=$(targets_of "$name")
 }
 
+# VM partagée (agents, autres relectures): ni port publié ni nom fixe; les ports publiés restent exposés, sur le réseau
+# de la pile; pas de dossier de cette machine monté (le disque est celui de la VM: le code est dans l'image construite);
+# rien qui sorte de la pile: ni mode privilégié, ni capacités ou périphériques en plus, ni réseau/processus/IPC de la VM,
+# ni le réseau ou les volumes du conteneur d'une autre pile; étiquettes du hub sur chaque conteneur et image construite.
+# (filtre testé par test/review-docker.test.ts)
+COMPOSE_CLEAN='.services |= with_entries(.value |= (
+    ([(.expose // [])[] | tostring] + [(.ports // [])[] | (.target // empty) | tostring] | unique) as $e
+    | del(.ports, .container_name, .privileged, .cap_add, .devices, .device_cgroup_rules, .pid, .ipc, .userns_mode, .cgroup, .cgroup_parent, .uts)
+    | (if ((.network_mode // "") | test("^(host|container:)")) then del(.network_mode) else . end)
+    | (if .volumes_from then .volumes_from |= map(select(tostring | startswith("container:") | not)) else . end)
+    | (if ($e | length) > 0 then .expose = $e else . end)
+    | (if .volumes then .volumes |= map(select(if type == "object" then .type != "bind" else (tostring | test("^[./~]") | not) end)) else . end)
+    | .labels = ((.labels // {}) + {"syshub.owner": $o, "syshub.app": $a, "syshub.preview": $b})
+    | (if .build then .build.labels = ((.build.labels // {}) + {"syshub.owner": $o, "syshub.app": $a}) else . end)))'
 docker_compose() {
   local cf="$1" ids
   how="docker compose ($cf)"
   step "Lecture de ${cf}…"
   to 120 docker compose -f "$cf" config --format json >.hub/preview-compose.src.json 2>.hub/preview-docker.log || fail "fichier $cf illisible : $(last .hub/preview-docker.log)"
   PUB=$(jq -c '[(.services // {}) | to_entries[] | select((.value.ports // []) | length > 0) | .key]' .hub/preview-compose.src.json 2>/dev/null || echo '[]')
-  # VM partagée (agents, autres relectures): ni port publié ni nom fixe; les ports publiés restent exposés, sur le réseau
-  # de la pile; pas de dossier de cette machine monté (le disque est celui de la VM: le code est dans l'image construite);
-  # rien qui sorte de la pile: ni mode privilégié, ni capacités ou périphériques en plus, ni réseau/processus/IPC de la VM,
-  # ni le réseau ou les volumes du conteneur d'une autre pile; étiquettes du hub sur chaque conteneur et image construite.
-  # (filtre testé par test/review-docker.test.ts)
-  COMPOSE_CLEAN='.services |= with_entries(.value |= (
-      ([(.expose // [])[] | tostring] + [(.ports // [])[] | (.target // empty) | tostring] | unique) as $e
-      | del(.ports, .container_name, .privileged, .cap_add, .devices, .device_cgroup_rules, .pid, .ipc, .userns_mode, .cgroup, .cgroup_parent, .uts)
-      | (if ((.network_mode // "") | test("^(host|container:)")) then del(.network_mode) else . end)
-      | (if .volumes_from then .volumes_from |= map(select(tostring | startswith("container:") | not)) else . end)
-      | (if ($e | length) > 0 then .expose = $e else . end)
-      | (if .volumes then .volumes |= map(select(if type == "object" then .type != "bind" else (tostring | test("^[./~]") | not) end)) else . end)
-      | .labels = ((.labels // {}) + {"syshub.owner": $o, "syshub.app": $a, "syshub.preview": $b})
-      | (if .build then .build.labels = ((.build.labels // {}) + {"syshub.owner": $o, "syshub.app": $a}) else . end)))'
   jq --arg o "$owner" --arg a "$app" --arg b "${HUB_BRANCH:-oui}" "$COMPOSE_CLEAN" \
     .hub/preview-compose.src.json >.hub/preview-compose.json 2>>.hub/preview-docker.log || fail "fichier $cf : adaptation impossible pour la VM partagée"
   step "Construction et démarrage des services (docker compose) sur la VM Docker… cela peut prendre quelques minutes"
@@ -152,6 +154,57 @@ docker_compose() {
   [[ -n "$ids" ]] || fail "docker compose n'a démarré aucun service"
   # shellcheck disable=SC2086
   targets=$(targets_of $ids)
+}
+
+# Recette de relecture du projet, dans les Brains (projects/<projet>/review.compose.yaml): l'application COMPLÈTE (front,
+# API des dépôts liés, base, données de démo), publiée sur l'adresse de la VM pour que ton navigateur joigne aussi l'API.
+# Le fichier reçoit ces variables: HUB_DOCKER_ADDR (adresse de la VM), HUB_PORT_<SERVICE> (port de la VM choisi pour chaque
+# service qui a « ports »: son premier port y est publié), HUB_REPO_<DÉPÔT> (dossier de chaque dépôt du projet, dépôts
+# liés compris), HUB_SECRET (secret propre à cette relecture). « x-hub-open: <service> »: le service que tu ouvres.
+# Noms en majuscules, tout autre caractère que A-Z et 0-9 devient « _ » (mon-api → HUB_REPO_MON_API).
+upname() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9' '_'; }
+STACK_URL=""
+docker_stack() {
+  local rf="$1" ids used p svc pmap='{}' open
+  how="recette de relecture du projet (Brains)"
+  [[ "${HUB_DOCKER_ADDR:-}" =~ ^[A-Za-z0-9.-]{1,253}$ ]] || fail "adresse de la VM Docker inconnue sur cette machine : redonne-lui l'accès (Infrastructure → VM Docker)"
+  step "Lecture de la recette de relecture du projet (Brains)…"
+  export "HUB_REPO_$(upname "$HUB_PROJECT")=$PWD"
+  if [[ -n "${HUB_LINKS:-}" && -f "$HUB_LINKS" ]]; then
+    while IFS=$'\t' read -r L LW; do [[ "$L" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && -d "$LW" ]] && export "HUB_REPO_$(upname "$L")=$LW"; done <"$HUB_LINKS"
+  fi
+  HUB_SECRET=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n'); export HUB_SECRET
+  to 120 docker compose -f "$rf" --project-directory "$PWD" config --no-interpolate --format json >.hub/preview-stack.json 2>.hub/preview-docker.log \
+    || fail "recette de relecture illisible : $(last .hub/preview-docker.log)"
+  PUB=$(jq -c '[(.services // {}) | to_entries[] | select((.value.ports // []) | length > 0) | .key]' .hub/preview-stack.json 2>/dev/null || echo '[]')
+  [[ "$PUB" != '[]' ]] || fail "la recette de relecture ne publie aucun service : ajoute « ports » au front et à l'API"
+  # un port libre de la VM par service publié (ceux déjà publiés par d'autres piles évités), dans la plage de Docker
+  used=$(to 60 docker ps --format '{{.Ports}}' 2>/dev/null | grep -oE ':[0-9]+->' | tr -dc '0-9\n')
+  for svc in $(jq -r '.[]' <<<"$PUB"); do
+    for _ in 1 2 3 4 5 6 7 8 9 10; do p=$(( 32768 + (RANDOM * 32768 + RANDOM) % 28000 )); grep -qx "$p" <<<"$used" || break; done
+    used+=$'\n'"$p"; export "HUB_PORT_$(upname "$svc")=$p"; pmap=$(jq -c --arg s "$svc" --argjson p "$p" '. + {($s): $p}' <<<"$pmap")
+  done
+  to 120 docker compose -f "$rf" --project-directory "$PWD" config --format json >.hub/preview-compose.src.json 2>.hub/preview-docker.log \
+    || fail "recette de relecture : $(last .hub/preview-docker.log)"
+  # mêmes règles que pour un fichier compose (VM partagée), puis le premier port de chaque service publié sur son port
+  jq --arg o "$owner" --arg a "$app" --arg b "${HUB_BRANCH:-oui}" --argjson P "$pmap" --slurpfile src .hub/preview-compose.src.json "$COMPOSE_CLEAN"'
+    | .services |= with_entries(if $P[.key] then .value.ports = [{mode: "ingress", target: ($src[0].services[.key].ports[0].target), published: ($P[.key] | tostring), protocol: "tcp"}] else . end)' \
+    .hub/preview-compose.src.json >.hub/preview-compose.json 2>>.hub/preview-docker.log || fail "recette de relecture : adaptation impossible pour la VM partagée"
+  step "Construction et démarrage de l'application complète (recette de relecture) sur la VM Docker… cela peut prendre plusieurs minutes"
+  to 1800 docker compose -p "$project" -f .hub/preview-compose.json --project-directory "$PWD" up -d --build >>.hub/preview-docker.log 2>&1 \
+    || fail "docker compose up a échoué : $(last .hub/preview-docker.log)"
+  ids=$(to 60 docker ps -q --filter "label=com.docker.compose.project=$project" 2>/dev/null)
+  [[ -n "$ids" ]] || fail "la recette de relecture n'a démarré aucun service"
+  # shellcheck disable=SC2086
+  targets=$(targets_of $ids)
+  # le service à ouvrir: x-hub-open, sinon le service publié au port le plus « web » (3000 avant 4000…)
+  open=$(jq -r '."x-hub-open" // empty' .hub/preview-stack.json 2>/dev/null)
+  if [[ -z "$open" ]] || ! jq -e --arg s "$open" 'index($s) != null' <<<"$PUB" >/dev/null; then
+    open=$(jq -r --slurpfile src .hub/preview-compose.src.json '
+      def rank($p): ([80, 8080, 3000, 8000, 5000, 5173, 4200, 4000] | index($p)) // 100;
+      map({s: ., r: rank($src[0].services[.].ports[0].target)}) | sort_by(.r) | .[0].s' <<<"$PUB")
+  fi
+  STACK_URL="http://$HUB_DOCKER_ADDR:$(jq -r --arg s "$open" '.[$s]' <<<"$pmap")"
 }
 
 # Tant que la relecture est ouverte: l'application doit tourner (un conteneur arrêté = échec, avec la fin de son journal).
@@ -184,12 +237,19 @@ fi
 if [[ $mode == docker ]]; then
   trap 'docker_down; jq -nc "{type:\"result\",subtype:\"success\",is_error:false,result:\"aperçu arrêté, conteneur supprimé\"}"; exit 0' INT TERM
   cf=""; for f in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do [[ -f "$f" ]] && { cf="$f"; break; }; done
-  if [[ -n "$cf" ]]; then docker_compose "$cf"
+  rf="${HUB_BRAINS:-$HOME/brains}/projects/${HUB_PROJECT:-}/review.compose.yaml"
+  if [[ "${HUB_PROJECT:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$HUB_PROJECT" != *..* && -f "$rf" ]]; then docker_stack "$rf"
+  elif [[ -n "$cf" ]]; then docker_compose "$cf"
   elif [[ -f Dockerfile ]]; then docker_image
   else docker_generic; fi
   [[ "$(jq length <<<"$targets")" -gt 0 ]] || fail "aucun port exposé par l'application (ajoute EXPOSE au Dockerfile, ou ports/expose dans le fichier compose)"
-  state --arg how "$how" --argjson t "$targets" --arg addr "${HUB_DOCKER_ADDR:-}" '{ready:true, how:$how, where:"docker", addr:$addr, docker:{targets:$t}}'
-  say "Application lancée sur la VM Docker ($how, conteneur $(jq -r '.[0].container' <<<"$targets")). Le hub ouvre le lien dès qu'elle répond."
+  if [[ -n "$STACK_URL" ]]; then                          # publiée sur la VM: lien direct, que le hub vérifie avant de l'annoncer
+    state --arg how "$how" --argjson t "$targets" --arg addr "$HUB_DOCKER_ADDR" --arg url "$STACK_URL" '{ready:true, how:$how, where:"docker", addr:$addr, url:$url, docker:{targets:$t}}'
+    say "Application complète lancée sur la VM Docker ($how) : $STACK_URL. Le hub ouvre le lien dès qu'elle répond."
+  else
+    state --arg how "$how" --argjson t "$targets" --arg addr "${HUB_DOCKER_ADDR:-}" '{ready:true, how:$how, where:"docker", addr:$addr, docker:{targets:$t}}'
+    say "Application lancée sur la VM Docker ($how, conteneur $(jq -r '.[0].container' <<<"$targets")). Le hub ouvre le lien dès qu'elle répond."
+  fi
   watch_docker
 fi
 

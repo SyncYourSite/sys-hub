@@ -310,7 +310,8 @@ start() {
     daddr=$(sed -n 's/^HUB_DOCKER_ADDR=\([A-Za-z0-9.-]\{1,253\}\)$/\1/p' "$HUB/docker/env" | head -1)
     export DOCKER_HOST=ssh://syshub-docker HUB_DOCKER_OWNER="$owner" COMPOSE_PROJECT_NAME="hub-$owner" HUB_DOCKER_ADDR="$daddr"; dock=1
   fi
-  if [[ -n "$app" ]]; then export HUB_PREVIEW_APP="$app" HUB_BRANCH="$branch"; fi
+  # la relecture lit la recette de son projet dans les Brains (projects/<projet>/review.compose.yaml), s'il en a une
+  if [[ -n "$app" ]]; then export HUB_PREVIEW_APP="$app" HUB_BRANCH="$branch" HUB_PROJECT="$repo" HUB_BRAINS="$BRAINS"; fi
   if [[ "$kind" == agent && $dock == 1 ]]; then
     cat >>"$rolefile" <<DOCK
 

@@ -122,6 +122,12 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
   (front, API, base…) et donne son adresse dans `.hub/review.json` (`"app": "http://<VM>:<port>"`), la relecture ouvre
   celle-là, sans rien reconstruire, si le code n'a pas changé depuis le test et si elle répond. Sinon le hub lance
   l'application de la branche comme avant.
+- **Recette de relecture d'un projet** : le fichier `projects/<projet>/review.compose.yaml` des Brains décrit l'application
+  complète (front, API des dépôts liés, base, données de démo). Quand le hub lance l'application de la branche pour une
+  relecture, il s'en sert : chaque service qui a `ports` est publié sur l'adresse de la VM Docker, sur un port choisi pour
+  cette relecture, et le fichier reçoit `HUB_DOCKER_ADDR`, `HUB_PORT_<SERVICE>`, `HUB_REPO_<DÉPÔT>` (dépôts liés compris)
+  et `HUB_SECRET`, par exemple `NEXT_PUBLIC_API_BASE_URL: http://${HUB_DOCKER_ADDR}:${HUB_PORT_API}/api`.
+  `x-hub-open: <service>` dit quel service ouvrir. Tout est supprimé de la VM quand la relecture est décidée.
 - **Ton Mac comme serveur iOS** : un guide en 5 étapes ajoute ton Mac avec les capacités `build` et `ios`, pour que les
   agents compilent avec Xcode et pilotent le Simulateur iOS.
 

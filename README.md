@@ -118,6 +118,12 @@ forced command carries the orders, and a single journal records everything.
   end, API, database…) and gives its address in `.hub/review.json` (`"app": "http://<VM>:<port>"`), the review opens
   that one, rebuilding nothing, as long as the code has not changed since the test and it answers. Otherwise the hub
   starts the branch's application as before.
+- **A project's review recipe**: the Brains file `projects/<project>/review.compose.yaml` describes the whole application
+  (front end, API from linked repositories, database, demo data). When the hub starts the branch's application for a
+  review, it uses it: every service with `ports` is published on the Docker VM's address, on a port picked for that
+  review, and the file gets `HUB_DOCKER_ADDR`, `HUB_PORT_<SERVICE>`, `HUB_REPO_<REPOSITORY>` (linked ones included) and
+  `HUB_SECRET`, for example `NEXT_PUBLIC_API_BASE_URL: http://${HUB_DOCKER_ADDR}:${HUB_PORT_API}/api`.
+  `x-hub-open: <service>` says which service to open. Everything is removed from the VM once the review is decided.
 - **Your Mac as an iOS worker**: a 5-step guide adds your Mac with the `build` and `ios` capabilities, so agents can build
   with Xcode and drive the iOS Simulator.
 

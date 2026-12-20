@@ -1,0 +1,121 @@
+// Relecture d'un projet qui a une recette de relecture dans les Brains (projects/<projet>/review.compose.yaml): l'application
+// COMPLÈTE (front, API, base…) tourne sur la VM Docker, ses services publiés sur l'adresse de la VM (ports choisis par le
+// script), le front reçoit l'adresse publique de l'API. Le hub donne le lien direct quand elle répond, et tout est supprimé
+// de la VM quand la relecture est décidée.
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { AddressInfo } from 'node:net';
+import { makeHub, waitFor, type TestHub } from './helpers.ts';
+import { createServerFor } from '../src/server.ts';
+
+const NODES = [{ id: 'dev', caps: ['build'], max_parallel: 2 }, { id: 'qa1', caps: ['qa'], max_parallel: 1 }, { id: 'vm', caps: ['docker'], max_parallel: 1 }];
+const flow = `
+name: t-review-stack
+repo: demo
+steps:
+  - { id: task, type: input }
+  - { id: build, type: agent, role: build, node_cap: build, push: true, tools: [Edit], prompt: "STUB write index.html <h1>Factures de la branche</h1>\\nSTUB write .hub/review.json {\\"summary\\":\\"Factures\\",\\"open\\":\\"/index.html\\"}\\nSTUB commit feat" }
+  - { id: review, type: gate }
+  - { id: ship, type: command, command: ship }
+edges:
+  - { id: e1, from: task, to: build, label: "Fais-le." }
+  - { id: e2, from: build, to: review }
+  - { id: e3, from: review, to: ship, when: ok }
+`;
+/** Accès à la VM Docker pour la machine de test; la VM du bac à sable a l'adresse 127.0.0.1 (ports publiés joignables). */
+const grantDocker = (t: TestHub, node: string) => {
+  const d = join(t.sb.root, 'nodes', node, 'hub', 'docker'); mkdirSync(d, { recursive: true });
+  writeFileSync(join(d, 'env'), 'DOCKER_HOST=ssh://syshub-docker\nHUB_DOCKER_ADDR=127.0.0.1\n');
+};
+const dockerState = (t: TestHub) => { const f = join(t.sb.stubState, 'docker.json'); return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : { containers: [] }; };
+const envOf = (c: any) => Object.fromEntries((c.Config.Env as string[]).map((x) => [x.split('=')[0], x.split('=').slice(1).join('=')]));
+
+describe('relecture: recette du projet dans les Brains, application complète publiée sur la VM', () => {
+  it('front + API: ports de la VM choisis, adresse de l\'API donnée au front, lien direct quand il répond, tout supprimé après la décision', async () => {
+    const t = makeHub({ nodes: NODES });
+    // l'API d'un autre dépôt: un dossier à part (dans un vrai projet, ${HUB_REPO_<DÉPÔT LIÉ>})
+    const api = mkdtempSync(join(tmpdir(), 'syshub-api-')); writeFileSync(join(api, 'index.html'), '<p>API en marche</p>');
+    try {
+      grantDocker(t, 'qa1');
+      const p = join(t.sb.brains, 'projects', 'demo'); mkdirSync(p, { recursive: true });
+      writeFileSync(join(p, 'team.yml'), 'hosts: [{ node: vm, mode: test-host }]\n'); t.hub.forgetConf('demo');
+      writeFileSync(join(p, 'review.compose.yaml'), `
+x-hub-open: front
+services:
+  db:
+    image: mysql:8.0
+    environment: { MYSQL_ROOT_PASSWORD: "\${HUB_SECRET}" }
+  api:
+    build: { context: ${JSON.stringify(api)} }
+    ports: ["4000"]
+    environment: { FRONTEND_URL: "http://\${HUB_DOCKER_ADDR}:\${HUB_PORT_FRONT}", JWT_SECRET: "\${HUB_SECRET}" }
+  front:
+    build: { context: "\${HUB_REPO_DEMO}" }
+    ports: ["3000"]
+    environment: { NEXT_PUBLIC_API_BASE_URL: "http://\${HUB_DOCKER_ADDR}:\${HUB_PORT_API}/api" }
+`);
+      const pr = await t.hub.engine.start(flow, 'Page des factures');
+      const g = await waitFor(() => t.hub.db.get<{ id: string; preview_run: string | null }>(`SELECT id, preview_run FROM gates WHERE pipeline_run_id=? AND state='pending'`, pr), 40_000, 'porte de relecture');
+      assert.ok(g.preview_run, 'application de la branche lancée');
+      const info = await waitFor(() => { const i = t.hub.previews.info(g.id); return i?.state === 'ready' && i; }, 90_000, 'application prête');
+      assert.equal(info.published, true, 'lien direct sur la VM, sans relais du hub'); assert.equal(info.where, 'docker'); assert.equal(info.host, 'vm');
+      assert.match(info.how ?? '', /recette de relecture/); assert.equal(info.open, '/index.html');
+      // les conteneurs de la pile: ports publiés sur ceux choisis par le script, variables remplies
+      const mine = dockerState(t).containers.filter((c: any) => c.Config.Labels['syshub.owner'] === g.preview_run);
+      const by = (s: string) => mine.find((c: any) => c.Config.Labels['com.docker.compose.service'] === s);
+      const [front, apiC, db] = [by('front'), by('api'), by('db')]; assert.ok(front && apiC && db, 'front, API et base démarrés');
+      const fp = front.NetworkSettings.Ports['3000/tcp'][0].HostPort; const ap = apiC.NetworkSettings.Ports['4000/tcp'][0].HostPort;
+      assert.equal(info.url, `http://127.0.0.1:${fp}`, 'le service à ouvrir (x-hub-open), sur son port de la VM');
+      assert.equal(envOf(front).NEXT_PUBLIC_API_BASE_URL, `http://127.0.0.1:${ap}/api`, 'le front reçoit l\'adresse publique de l\'API');
+      assert.equal(envOf(apiC).FRONTEND_URL, `http://127.0.0.1:${fp}`, 'l\'API connaît l\'origine du front (CORS)');
+      assert.match(envOf(apiC).JWT_SECRET, /^[0-9a-f]{48}$/); assert.equal(envOf(db).MYSQL_ROOT_PASSWORD, envOf(apiC).JWT_SECRET, 'un secret par relecture');
+      assert.deepEqual(db.NetworkSettings.Ports, {}, 'la base n\'est pas publiée');
+      assert.equal(front.Config.Labels['syshub.preview'], t.hub.db.get<{ branch: string }>('SELECT branch FROM pipeline_runs WHERE id=?', pr)!.branch, 'étiquettes du hub');
+      // l'humain ouvre le front, qui joint l'API sur la VM
+      assert.match(await (await fetch(`${info.url}/index.html`)).text(), /Factures de la branche/);
+      assert.match(await (await fetch(`http://127.0.0.1:${ap}/index.html`)).text(), /API en marche/);
+      await t.hub.engine.decideGate(g.id, 'ok', '');
+      await waitFor(() => t.hub.previews.info(g.id)?.state === 'stopped', 30_000, 'aperçu arrêté après la décision');
+      await waitFor(() => !dockerState(t).containers.some((c: any) => c.Config.Labels['syshub.owner'] === g.preview_run), 30_000, 'pile supprimée de la VM');
+    } finally { await t.close(); rmSync(api, { recursive: true, force: true }); }
+  });
+
+  it('Réglages du projet: la recette est vérifiée, enregistrée dans les Brains, relue, et retirée quand elle est vide', async () => {
+    const t = makeHub({ nodes: NODES });
+    const server = createServerFor(t.hub); await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/projects/demo/review-recipe`;
+    const put = async (text: string) => { const r = await fetch(base, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }) }); return { s: r.status, b: await r.json() as any }; };
+    try {
+      mkdirSync(join(t.sb.brains, 'projects', 'demo'), { recursive: true });
+      const f = join(t.sb.brains, 'projects', 'demo', 'review.compose.yaml');
+      assert.deepEqual(await (await fetch(base)).json(), { text: '', path: 'projects/demo/review.compose.yaml' });
+      for (const [bad, why] of [['services: [', /YAML illisible/], ['image: nginx', /bloc « services »/], ['services:\n  front: { image: nginx }', /aucun service publié/],
+        ['x-hub-open: db\nservices:\n  db: { image: mysql }\n  front: { image: nginx, ports: ["80"] }', /x-hub-open/]] as [string, RegExp][]) {
+        const r = await put(bad); assert.equal(r.s, 422, bad); assert.match(r.b.errors[0], why); assert.ok(!existsSync(f), 'rien d\'enregistré');
+      }
+      const good = 'x-hub-open: front\r\nservices:\r\n  front: { image: nginx, ports: ["80"] }';
+      assert.equal((await put(good)).s, 200);
+      assert.equal(readFileSync(f, 'utf8'), good.replace(/\r\n/g, '\n') + '\n', 'fins de ligne Unix, une fin de ligne finale');
+      assert.equal((await (await fetch(base)).json() as any).text, readFileSync(f, 'utf8'));
+      assert.equal((await put('  \n')).s, 200); assert.ok(!existsSync(f), 'vide: retirée');
+    } finally { server.closeAllConnections(); await new Promise(r => server.close(r)); await t.close(); }
+  });
+
+  it('recette qui ne publie rien: la relecture dit quoi corriger', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      grantDocker(t, 'qa1');
+      const p = join(t.sb.brains, 'projects', 'demo'); mkdirSync(p, { recursive: true });
+      writeFileSync(join(p, 'team.yml'), 'hosts: [{ node: vm, mode: test-host }]\n'); t.hub.forgetConf('demo');
+      writeFileSync(join(p, 'review.compose.yaml'), 'services:\n  front:\n    build: { context: "${HUB_REPO_DEMO}" }\n');
+      const pr = await t.hub.engine.start(flow, 'Page des factures');
+      const g = await waitFor(() => t.hub.db.get<{ id: string }>(`SELECT id FROM gates WHERE pipeline_run_id=? AND state='pending'`, pr), 40_000, 'porte de relecture');
+      const info = await waitFor(() => { const i = t.hub.previews.info(g.id); return i?.state === 'failed' && i; }, 60_000, 'échec expliqué');
+      assert.match(info.note ?? '', /ne publie aucun service/);
+      await t.hub.engine.cancel(pr).catch(() => {});
+    } finally { await t.close(); }
+  });
+});
