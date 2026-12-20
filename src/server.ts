@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
 import { parse as parseYaml } from 'yaml';
 import { validateMcp, MCP_CATALOG } from './mcp.ts';
-import { validateProjectConf, writeProjectConf, PROJECT_RE, brainsAlias, aliasError } from './projectconf.ts';
+import { validateProjectConf, writeProjectConf, writeProjectLinks, validateLinks, PROJECT_RE, brainsAlias, aliasError } from './projectconf.ts';
 import { keyPrefix } from './tasks.ts';
 import { readdirSync } from 'node:fs';
 import { STEPS, dockerOnly, adminCredOf } from './setup.ts';
@@ -141,7 +141,14 @@ export function createServerFor(hub: Hub): Server {
     for (const p of listPipelines(cfg.brains)) set.add(p.project);
     for (const n of db.all<{ last_health: string | null }>('SELECT last_health FROM nodes')) { try { for (const r of Object.keys(JSON.parse(n.last_health ?? '{}').repos ?? {})) if (PROJECT_RE.test(r)) set.add(r); } catch { /* santé illisible */ } }
     for (const gone of deleter.removedNames()) set.delete(gone);
-    return [...set].sort().map(name => { const c = hub.confOf(name); return { name, key: keyPrefix(name), configured: c.exists, workflow: c.workflow || null }; });
+    return [...set].sort().map(name => { const c = hub.confOf(name); return { name, key: keyPrefix(name), configured: c.exists, workflow: c.workflow || null, links: c.links }; });
+  };
+  /** Les dépôts liés de chaque projet qui en a (Brains: projects/<projet>/team.yml), pour l'interface. */
+  const projectLinks = () => {
+    const out: Record<string, { name: string; slug: string }[]> = {};
+    let dirs: string[] = []; try { dirs = readdirSync(join(cfg.brains, 'projects')).filter(d => PROJECT_RE.test(d)); } catch { /* pas encore de projets */ }
+    for (const p of dirs) { const l = hub.confOf(p).links; if (l.length && !deleter.blocked(p)) out[p] = l; }
+    return out;
   };
   /** Projet supprimé (ou en train de l'être): rien ne lui redonne du travail ni ne recrée son dossier (tâche, session,
    *  workflow, proposition). 409 avec la raison; « Ajouter un projet » le rend de nouveau utilisable. */
@@ -213,7 +220,7 @@ export function createServerFor(hub: Hub): Server {
       res.write(': ok\n\n'); clients.add(res); req.on('close', () => clients.delete(res)); return;
     }
     if (m === 'GET' && a === 'state') {
-      return send(res, 200, { nodes: runs.nodeRows(), runs: runs.list(60).map(summary), pipelineRuns: engine.list(), inbox: inbox(), pipelines: listPipelines(cfg.brains), config: { transport: cfg.transport } });
+      return send(res, 200, { nodes: runs.nodeRows(), runs: runs.list(60).map(summary), pipelineRuns: engine.list(), inbox: inbox(), pipelines: listPipelines(cfg.brains), links: projectLinks(), config: { transport: cfg.transport } });
     }
     if (m === 'GET' && a === 'inbox') return send(res, 200, inbox());
     if (m === 'GET' && a === 'uploads' && b && !c) return sendUpload(res, hub.uploads.file(b));
@@ -432,18 +439,30 @@ export function createServerFor(hub: Hub): Server {
         // projet supprimé (ou en train de l'être): plus rien n'écrit dans son dossier des Brains. Le changement de projet
         // enregistre le contexte du projet quitté: sans effet ici.
         if (deleter.blocked(p) && m === 'POST' && c === 'memory') return send(res, 200, { changed: false, commit: null, pushed: false, removed: true });
-        if (deleter.blocked(p) && m === 'PUT' && (c === 'settings' || c === 'notes')) throw new HttpError(409, `le projet ${p} est supprimé`);
+        if (deleter.blocked(p) && (m === 'PUT' || m === 'POST') && (c === 'settings' || c === 'notes' || c === 'links')) throw new HttpError(409, `le projet ${p} est supprimé`);
         if (c === 'settings' && m === 'GET') return send(res, 200, { conf: hub.confOf(p), options: settingsOptions(p) });
         if (c === 'settings' && m === 'PUT') {
           // projects/Demo serait le dossier de demo (disque qui ignore la casse): la vraie raison avant toute validation
           const other = brainsAlias(cfg.brains, p); if (other) throw bad(aliasError(p, other));
-          const v = validateProjectConf(body, p, { nodes: hub.nodes(), roles: hub.ctx().roles ?? new Set(), mcp: new Set(Object.keys(hub.mcp.cur.servers)), pipelines: hub.pipelinesOf(p) });
+          // sans « links » (page qui ne les montre pas): les dépôts liés déjà enregistrés restent
+          const input = body.links === undefined ? { ...body, links: hub.confOf(p).links.map(l => l.slug) } : body;
+          const v = validateProjectConf(input, p, { nodes: hub.nodes(), roles: hub.ctx().roles ?? new Set(), mcp: new Set(Object.keys(hub.mcp.cur.servers)), pipelines: hub.pipelinesOf(p) });
           if (!v.conf) return send(res, 422, { errors: v.errors });
           const file = writeProjectConf(cfg.brains, v.conf); hub.forgetConf(p);
           const pub = await hub.publish([file], `réglages de l'équipe du projet ${p}`);
           hub.logs.add({ source: 'hub', node: null, level: 'info', kind: 'brains', text: `réglages du projet ${p} enregistrés${pub.error ? ` (${pub.error})` : pub.pushed ? ' et publiés' : ''}` });
           bus.emit('push', { type: 'project', data: p });
           return send(res, 200, { ok: true, conf: hub.confOf(p), publish: pub });
+        }
+        // dépôts liés seuls (front, back…): l'équipe n'est pas touchée (un projet sans réglages garde ceux par défaut)
+        if (c === 'links' && m === 'PUT') {
+          const other = brainsAlias(cfg.brains, p); if (other) throw bad(aliasError(p, other));
+          const v = validateLinks(body.links, p); if (v.errors.length) return send(res, 422, { errors: v.errors });
+          const file = writeProjectLinks(cfg.brains, p, v.links); hub.forgetConf(p);
+          const pub = await hub.publish([file], `dépôts liés du projet ${p}`);
+          hub.logs.add({ source: 'hub', node: null, level: 'info', kind: 'brains', text: `dépôts liés du projet ${p} : ${v.links.map(l => l.slug).join(', ') || 'aucun'}${pub.error ? ` (${pub.error})` : pub.pushed ? ' (publiés)' : ''}` });
+          bus.emit('push', { type: 'project', data: p });
+          return send(res, 200, { ok: true, links: hub.confOf(p).links, publish: pub });
         }
         if (c === 'memory' && m === 'GET') return send(res, 200, hub.memory.file(p));
         if (c === 'memory' && m === 'POST') { const r = await hub.memory.save(p, String(body.why ?? 'changement de projet').slice(0, 60)); bus.emit('push', { type: 'project', data: p }); return send(res, 200, r); }
@@ -483,10 +502,12 @@ export function createServerFor(hub: Hub): Server {
           if (m === 'POST' && (c === 'push' || c === 'pr' || c === 'commit')) {
             const t = hub.tasks.get(b); if (!t.branch) throw bad('la tâche n\'a pas encore de branche');
             // poussée depuis le serveur où la tâche a été travaillée (son commit y est), sinon depuis la référence
-            if (c === 'push') return send(res, 200, await hub.git.push(t.project, t.branch, workspaceOf(t.project, t.pipelineRunId, t.branch)?.run.node_id));
+            // dépôts liés du projet (front, back…): la même branche, poussée et proposée dans chacun
+            const links = hub.confOf(t.project).links.map(l => l.name);
+            if (c === 'push') return send(res, 200, await hub.git.pushAll(t.project, links, t.branch, workspaceOf(t.project, t.pipelineRunId, t.branch)?.run.node_id));
             if (c === 'pr') {
               // texte publié sur GitHub: celui que tu as écrit, sinon le minimum (jamais la description complète de la tâche)
-              const r = await hub.git.pr(t.project, t.branch, redact(String(body.title ?? '') || `${t.key} ${t.title}`), redact(String(body.body ?? '') || `Tâche ${t.key} : ${t.title}\n\nOuverte depuis SyS Hub.`));
+              const r = await hub.git.prAll(t.project, links, t.branch, redact(String(body.title ?? '') || `${t.key} ${t.title}`), redact(String(body.body ?? '') || `Tâche ${t.key} : ${t.title}\n\nOuverte depuis SyS Hub.`));
               if (t.status !== 'done') hub.tasks.update(b, { status: 'review' }, 'hub');
               return send(res, 200, r);
             }

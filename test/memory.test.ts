@@ -336,13 +336,13 @@ describe('API : projets, notes et contexte', () => {
 
   it('GET /api/projects: demo avec la clé DEMO; configuré et workflow par défaut une fois team.yml écrit', async () => {
     const list = await (await fetch(s.base + '/api/projects')).json() as any[];
-    assert.deepEqual(list.find(p => p.name === 'demo'), { name: 'demo', key: 'DEMO', configured: false, workflow: null });
+    assert.deepEqual(list.find(p => p.name === 'demo'), { name: 'demo', key: 'DEMO', configured: false, workflow: null, links: [] });
     mkdirSync(join(t.sb.brains, 'projects', 'mon-site'), { recursive: true });
     writeFileSync(join(t.sb.brains, 'projects', 'demo', 'team.yml'), 'workflow: demo/team-feature.yml\ndev: { workers: 1 }\n');
     t.hub.forgetConf('demo');
     const l2 = await (await fetch(s.base + '/api/projects')).json() as any[];
     assert.deepEqual(l2.map(p => p.name), ['demo', 'mon-site'], 'triés par nom');
-    assert.deepEqual(l2[0], { name: 'demo', key: 'DEMO', configured: true, workflow: 'demo/team-feature.yml' });
+    assert.deepEqual(l2[0], { name: 'demo', key: 'DEMO', configured: true, workflow: 'demo/team-feature.yml', links: [] });
     assert.equal(l2[1].key, 'MS');
   });
 

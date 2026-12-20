@@ -2,7 +2,7 @@
 // (consoles des agents ou graphe). Un fil d'Ariane permet de remonter à tout moment.
 // Chaque carte a son menu « ⋯ » (Ouvrir, Réglages, Supprimer…); la fenêtre « Supprimer le projet » est en bas de ce fichier.
 import { S, $, h, fill, api, ago, toast, showModal } from './core.js';
-import { icon, iconOf, projects } from './flow.js';
+import { icon, iconOf, projects, projectLinks, linkedTo } from './flow.js';
 import { claudeBanner, loggedOut } from './claude.js';
 
 const ACTIVE = { running: 'en cours', waiting: 'attend ta décision', stuck: 'bloqué' };
@@ -11,12 +11,14 @@ export const projOf = () => (S.pipelineId ? S.pipelineId.split('/')[0] : S.proj 
 
 // projets supprimés depuis cet onglet → jusqu'à quand les cacher: un état lu juste avant la fin de la suppression les montrerait encore
 const gone = new Map();
-/** Projets = dépôts clonés sur les machines + dossiers de projets de Brains (qui portent les workflows). */
+/** Projets = dépôts clonés sur les machines + dossiers de projets de Brains (qui portent les workflows). Un dépôt lié à
+ *  un autre projet (le front d'un back…) est montré sur la carte de ce projet, pas à part (sauf s'il a ses workflows). */
 export function allProjects() {
-  const m = new Map(); const now = Date.now();
-  for (const p of projects()) m.set(p.name, { name: p.name, nodes: p.nodes, pipes: [] });
-  for (const p of S.state.pipelines) { if (!m.has(p.project)) m.set(p.project, { name: p.project, nodes: [], pipes: [] }); m.get(p.project).pipes.push(p); }
-  return [...m.values()].filter((p) => !(gone.get(p.name) > now)).sort((a, b) => a.name.localeCompare(b.name));
+  const m = new Map(); const now = Date.now(); const links = projectLinks();
+  for (const p of projects()) m.set(p.name, { name: p.name, nodes: p.nodes, pipes: [], links: [] });
+  for (const p of S.state.pipelines) { if (!m.has(p.project)) m.set(p.project, { name: p.project, nodes: [], pipes: [], links: [] }); m.get(p.project).pipes.push(p); }
+  for (const [name, ls] of Object.entries(links)) if (m.has(name)) m.get(name).links = ls;
+  return [...m.values()].filter((p) => !(gone.get(p.name) > now) && !(linkedTo(p.name) && !p.pipes.length)).sort((a, b) => a.name.localeCompare(b.name));
 }
 const runsOfProject = (name, ids) => S.state.pipelineRuns.filter((r) => r.repo === name || ids.has(r.pipeline));
 
@@ -76,6 +78,7 @@ export async function renderProjectsPage() {
       h('button', { class: 'pcard', 'data-project': p.name, onclick: () => openProject(p.name) },
         h('div', { class: 'pc-h' }, h('span', { class: 'pc-ic' }, icon('repo')), h('b', { text: p.name }), h('span', { class: 'grow' }), chips(runs)),
         h('div', { class: 'muted sm', text: p.nodes.length ? `Cloné sur ${p.nodes.map((x) => x.node).join(', ')}` : 'Pas encore cloné sur une machine' }),
+        p.links.length ? h('div', { class: 'pc-links', title: 'Dépôts liés : chaque agent les a aussi, sur la même branche' }, icon('repo', 'xs'), h('span', { class: 'muted sm', text: `+ ${p.links.map((l) => l.name).join(', ')}` })) : null,
         h('div', { class: 'pc-f' }, h('span', { text: `${p.pipes.length} workflow${p.pipes.length > 1 ? 's' : ''}` }), h('span', { class: 'muted', text: last ? `dernier lancement il y a ${ago(last.created_at)}` : 'jamais lancé' }), h('span', { class: 'go', text: 'Ouvrir →' }))),
       cardActions(p.name));
   });

@@ -4,7 +4,7 @@
 // Un clic sur une branche ou un commit montre ses changements; « Pousser » envoie une branche sur origin depuis son serveur.
 // Tout passe par les commandes fixes des serveurs (git.sh).
 import { S, h, fill, api, toast, svg, ago, confirmDialog, showModal, labelFor } from './core.js';
-import { icon } from './flow.js';
+import { icon, projectLinks } from './flow.js';
 import { kindOf, GROUPS } from './team.js';
 
 const G = () => (S.git ||= {});
@@ -61,6 +61,13 @@ function noPush(b) {
   return null;
 }
 const diverged = (b) => `Origin a ${many(b.behind, 'commit', 'commits')} de ${b.name} que la copie de ${b.node || 'son serveur'} n'a pas (branche amendée ou rebasée ?) : récupère-les d'abord, sinon origin refuse le push. Le hub ne force jamais un push.`;
+/** Ce qu'une action (push, pull request, commit) a donné dans chaque dépôt d'un projet à plusieurs dépôts (le sien et ses
+ *  dépôts liés), en une phrase; vide pour un projet à un seul dépôt. */
+export function reposText(r, verb = 'fait') {
+  if (!r || !Array.isArray(r.repos) || r.repos.length < 2) return '';
+  return r.repos.map((x) => `${x.repo} : ${x.error ? `échec (${x.error})` : x.skipped ? 'rien à faire' : x.url ? (x.exists ? `déjà ouverte, ${x.url}` : x.url)
+    : x.upToDate ? 'déjà à jour' : x.committed === false ? 'rien à enregistrer' : x.sha ? `commit ${x.sha}` : verb}`).join(' · ');
+}
 const pushedText = (name, x) => (x && x.upToDate ? `Rien à pousser : ${name} est déjà à jour sur origin${x.node ? ` (${x.node})` : ''}.` : `${name} poussée sur origin${x && x.node ? ` depuis ${x.node}` : ''}.`);
 
 /** Fenêtre modale (Échap ou clic à côté pour fermer, le focus reste dedans). Renvoie close(). */
@@ -371,7 +378,12 @@ export function renderGitPanel(el, project, opts = {}) {
   filter.value = v.filter;
   const upd = h('button', { class: 'sm gv-upd', 'data-key': 'git-refresh', title: `Relire les branches (git fetch sur ${nodes.join(', ')})`,
     onclick: async () => { upd.disabled = true; upd.lastChild.textContent = 'Mise à jour…'; await loadGit(project, true); again(); } }, icon('refresh', 'xs'), h('span', { text: 'Mettre à jour' }));
-  const bar = h('div', { class: 'gv-bar' }, opts.compact ? null : h('b', { class: 'gv-title', text: 'Git' }), filter, h('span', { class: 'grow' }), upd,
+  // projet sur plusieurs dépôts (front, back…): le dépôt dont l'arbre est montré
+  const root = opts.root || project; const linked = (projectLinks()[root] || []).map((l) => l.name);
+  const repoSel = linked.length ? h('select', { class: 'gv-repo', 'data-key': 'git-repo', 'aria-label': 'Dépôt montré', title: 'Le dépôt du projet ou un dépôt lié',
+    onchange: (e) => { (S.gitRepo ||= {})[root] = e.target.value; renderGitPanel(el, e.target.value, opts); } },
+  [root, ...linked].map((n) => h('option', { value: n, text: n, selected: n === project }))) : null;
+  const bar = h('div', { class: 'gv-bar' }, opts.compact ? null : h('b', { class: 'gv-title', text: 'Git' }), repoSel, filter, h('span', { class: 'grow' }), upd,
     // panneau étroit: « + » seul (cockpit.css), son nom reste lu
     h('button', { class: 'sm', 'data-key': 'git-branch', 'aria-label': 'Nouvelle branche', title: 'Nouvelle branche depuis main, poussée sur origin', onclick: () => newBranchDialog(project, again) }, icon('plus', 'xs'), h('span', { class: 'gv-bt', text: 'Branche' })));
   const readAt = d.at || st.at;
@@ -500,7 +512,7 @@ export function prDialog(project, b, task) {
     h('div', { class: 'hint', text: 'Ouverte sur GitHub avec le compte connecté sur le serveur (gh), avec ce titre et cette description seulement. La tâche liée passe « À relire ».' }),
     h('div', { class: 'row end' }, h('button', { text: 'Annuler', onclick: () => close() }), h('button', { class: 'primary', text: 'Ouvrir la pull request', onclick: async () => {
       const r = await gitAct(task ? `/api/tasks/${task.id}/pr` : `/api/git/${project}/pr`, { branch: b.name, title: title.value, body: text.value }, 'Pull request ouverte.');
-      if (r) { close(); if (r.url) toast(`Pull request ouverte : ${r.url}`); S.hooks.refresh(); }
+      if (r) { close(); const all = reposText(r, 'ouverte'); if (all) toast(`Pull requests : ${all}`); else if (r.url) toast(`Pull request ouverte : ${r.url}`); S.hooks.refresh(); }
     } }))));
   title.focus();
 }
@@ -527,4 +539,5 @@ export async function commitDialog(task) {
   if (!ok) return;
   const r = await gitAct(`/api/tasks/${task.id}/commit`, { message: msg.value }, 'Commit enregistré.');
   if (r && !r.committed) toast(r.reason === 'rien à enregistrer' ? 'Rien à enregistrer : tout est déjà commité.' : 'Pas de commit.');
+  else if (r && reposText(r)) toast(`Commit : ${reposText(r)}`);
 }

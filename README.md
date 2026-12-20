@@ -104,6 +104,10 @@ forced command carries the orders, and a single journal records everything.
   server per app.
 - **MCP per server**: a table to install or remove each MCP on each machine, plus ready-made ones (Xcode, iOS Simulator,
   Playwright, Context7). A team only gets an MCP on the servers where it is installed.
+- **A project on several repositories** (a back end and its front end, say): add **linked repositories** to the project
+  (when you add it, or in its settings). Every agent gets them next to the project's repository, on the same task branch;
+  commit, push, team merges and pull requests cover each repository that has changes, and the Git panel switches between
+  them. A linked repository the task did not touch gets no empty branch.
 - **Your Mac as an iOS worker**: a 5-step guide adds your Mac with the `build` and `ios` capabilities, so agents can build
   with Xcode and drive the iOS Simulator.
 

@@ -8,13 +8,14 @@
 //   hosts:    [{ node: docker-vm, mode: test-host }]   # test-host: tests + conteneurs · host: conteneurs seulement
 //   apps:     [{ name: web, server: docker-vm }]       # chaque application (conteneur) sur son serveur
 //   sessions: { reuse: true }                          # un agent continue (en copie) sa session précédente du projet
+//   links:    [acme/mon-app-front]                     # dépôts liés (front d'un back…): chaque agent les a aussi, sur sa branche
 //
 // Effet sur les workflows du projet (moteur): une étape ne part que sur les serveurs de son équipe (si l'un d'eux a la
 // capacité demandée), une étape « équipe » prend le nombre de devs réglé ici, et les outils/MCP de l'équipe s'ajoutent à
 // ceux de l'étape (un MCP n'est ajouté que s'il est réellement installé sur le serveur choisi).
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { parse as parseYaml, stringify } from 'yaml';
+import { parse as parseYaml, parseDocument, stringify } from 'yaml';
 import type { NodeConf } from './types.ts';
 
 /** Le chemin projects/<projet> des Brains ouvre-t-il le dossier d'un AUTRE projet ? Sur un disque qui ignore la casse
@@ -42,7 +43,15 @@ export interface ProjectConf {
   /** reuse: une nouvelle session d'agent continue (en copie) la session récente du même rôle sur la même machine, pour
    *  garder ce qu'il sait déjà du code (oui par défaut). Jamais la session d'un autre projet. */
   sessions: { reuse: boolean };
+  /** Dépôts liés (ex. le front d'un projet back): clonés sur les machines comme le dépôt du projet; chaque agent les reçoit
+   *  à côté du sien, sur la même branche de tâche (commit, push, fusion d'équipe et pull request sur chacun). name: le
+   *  dossier sur les machines (le nom du dépôt), slug: propriétaire/nom sur GitHub. */
+  links: ProjectLink[];
 }
+export interface ProjectLink { name: string; slug: string }
+/** propriétaire/nom d'un dépôt GitHub (le nom devient un dossier sur les machines: jamais « .. ») */
+export const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+export const MAX_LINKS = 5;
 export type Team = 'dev' | 'test' | 'security';
 
 // des points permis (acme.github.io), jamais au début: « . » et « .. » ne peuvent pas être un nom; pas de « / »
@@ -74,7 +83,7 @@ export function defaultConf(project: string, nodes: NodeConf[], roles?: Set<stri
     test: { servers: testServers, testers: 1, role: pick('qa', 'reviewer'), tools: [], mcp: [] },
     security: { enabled: true, servers: testServers, role: pick('security', 'reviewer', 'qa'), tools: [], mcp: [] },
     hosts: has('docker').map(node => ({ node, mode: 'test-host' as const })), apps: [],
-    sessions: { reuse: true },
+    sessions: { reuse: true }, links: [],
   };
 }
 
@@ -89,6 +98,9 @@ export function readProjectConf(brains: string, project: string, nodes: NodeConf
   if (!existsSync(f) || brainsAlias(brains, project)) return d;          // le team.yml d'un autre projet n'est pas le sien
   let y: any; try { y = parseYaml(readFileSync(f, 'utf8')) ?? {}; } catch { return d; }
   if (!y || typeof y !== 'object' || Array.isArray(y)) return d;          // une liste n'est pas des réglages
+  const links = linksOf(y.links, project);
+  // seulement des dépôts liés (ajoutés avec le projet): l'équipe n'est pas réglée, ses valeurs par défaut restent en vigueur
+  if (Object.keys(y).every(k => k === 'links')) return { ...d, links };
   const g = (k: string) => (y[k] && typeof y[k] === 'object' ? y[k] : {});
   const dv = g('dev'), ts = g('test'), sc = g('security');
   return {
@@ -100,7 +112,46 @@ export function readProjectConf(brains: string, project: string, nodes: NodeConf
     apps: Array.isArray(y.apps) ? y.apps.filter((x: any) => x && x.name).map((x: any) => ({ name: String(x.name), server: String(x.server ?? '') })) : [],
     // absent (ancien fichier): oui; « sessions: false » ou un « non » écrit à la main (reuse: no, off, non, "false", 0): non
     sessions: { reuse: !isOff(y.sessions) && !isOff(g('sessions').reuse) },
+    links,
   };
+}
+/** Les dépôts liés écrits dans team.yml (« propriétaire/nom », ou { repo: … }): les valides, sans doublon, jamais le projet. */
+function linksOf(v: unknown, project: string): ProjectLink[] {
+  const out: ProjectLink[] = [];
+  for (const x of Array.isArray(v) ? v : []) {
+    const slug = String((x && typeof x === 'object' ? (x as any).repo ?? (x as any).slug : x) ?? '').trim();
+    const l = linkOf(slug); if (!l || l.name.toLowerCase() === project.toLowerCase() || out.some(o => o.name.toLowerCase() === l.name.toLowerCase())) continue;
+    out.push(l); if (out.length >= MAX_LINKS) break;
+  }
+  return out;
+}
+const linkOf = (slug: string): ProjectLink | null => SLUG_RE.test(slug) && PROJECT_RE.test(slug.split('/')[1]!) ? { name: slug.split('/')[1]!, slug } : null;
+/** Vérifie une liste de dépôts liés venue de l'interface: la version propre, ou les erreurs (même règles que la lecture). */
+export function validateLinks(v: unknown, project: string): { links: ProjectLink[]; errors: string[] } {
+  const errors: string[] = []; const links: ProjectLink[] = [];
+  if (v !== undefined && v !== null && !Array.isArray(v)) return { links, errors: ['Dépôts liés : une liste de « propriétaire/nom »'] };
+  for (const x of (v as unknown[] | undefined) ?? []) {
+    const slug = String((x && typeof x === 'object' ? (x as any).slug ?? (x as any).repo : x) ?? '').trim(); if (!slug) continue;
+    const l = linkOf(slug);
+    if (!l) { errors.push(`Dépôt lié « ${slug.slice(0, 80)} » : attendu propriétaire/nom (ex. acme/mon-app-front)`); continue; }
+    if (l.name.toLowerCase() === project.toLowerCase()) { errors.push(`Dépôt lié « ${slug} » : c'est le dépôt du projet lui-même`); continue; }
+    if (links.some(o => o.name.toLowerCase() === l.name.toLowerCase())) { errors.push(`Dépôt lié « ${slug} » : un autre dépôt lié porte déjà le nom ${l.name} (même dossier sur les machines)`); continue; }
+    links.push(l);
+  }
+  if (links.length > MAX_LINKS) errors.push(`${MAX_LINKS} dépôts liés au plus`);
+  return { links, errors };
+}
+/** Écrit seulement les dépôts liés dans team.yml (le reste du fichier, commentaires compris, est gardé tel quel). Sans
+ *  team.yml, le fichier ne contient qu'eux: l'équipe reste celle par défaut. Renvoie le chemin dans les Brains. */
+export function writeProjectLinks(brains: string, project: string, links: ProjectLink[]): string {
+  const f = fileOf(brains, project);
+  const other = brainsAlias(brains, project); if (other) throw new Error(aliasError(project, other));
+  mkdirSync(join(f, '..'), { recursive: true });
+  const doc = existsSync(f) ? parseDocument(readFileSync(f, 'utf8')) : parseDocument(`# Réglages du projet ${project}. Écrit par le hub.\n# links: dépôts liés (front, back…) que chaque agent reçoit à côté du dépôt du projet\n`);
+  if (doc.errors.length || (doc.contents && !(doc.contents as any).items)) throw new Error(`projects/${project}/team.yml illisible : corrige-le d'abord`);
+  if (links.length) doc.set('links', links.map(l => l.slug)); else doc.delete('links');
+  writeFileSync(`${f}.tmp`, String(doc)); renameSync(`${f}.tmp`, f);
+  return `projects/${project}/team.yml`;
 }
 
 /** Vérifie des réglages venus de l'interface. Renvoie la version propre, ou la liste des erreurs. */
@@ -155,8 +206,9 @@ export function validateProjectConf(input: any, project: string, ctx: { nodes: N
       else errors.push('Sessions : « reprendre la session précédente » doit valoir oui ou non (true ou false)');
     }
   }
+  const lk = validateLinks(i.links, project); errors.push(...lk.errors);
   if (errors.length) return { errors };
-  return { conf: { project, exists: true, workflow, dev, test, security, hosts, apps, sessions }, errors };
+  return { conf: { project, exists: true, workflow, dev, test, security, hosts, apps, sessions, links: lk.links }, errors };
 }
 
 export function writeProjectConf(brains: string, c: ProjectConf): string {
@@ -171,8 +223,9 @@ export function writeProjectConf(brains: string, c: ProjectConf): string {
     security: { enabled: c.security.enabled, ...g(c.security) },
     hosts: c.hosts, apps: c.apps,
     sessions: { reuse: c.sessions?.reuse !== false },
+    ...(c.links?.length ? { links: c.links.map(l => l.slug) } : {}),
   };
-  const text = `# Réglages du projet ${c.project} : son équipe et ses serveurs. Écrit par le hub (page « Réglages du projet »).\n# dev/test/security: serveurs, nombre d'agents, rôle, outils et MCP en plus · hosts: test-host (tests + conteneurs) ou host (conteneurs seulement)\n# sessions.reuse: un agent continue sa session précédente du projet (même machine, même rôle) au lieu de repartir de zéro\n${stringify(body)}`;
+  const text = `# Réglages du projet ${c.project} : son équipe et ses serveurs. Écrit par le hub (page « Réglages du projet »).\n# dev/test/security: serveurs, nombre d'agents, rôle, outils et MCP en plus · hosts: test-host (tests + conteneurs) ou host (conteneurs seulement)\n# sessions.reuse: un agent continue sa session précédente du projet (même machine, même rôle) au lieu de repartir de zéro\n# links: dépôts liés (front, back…) que chaque agent reçoit à côté du dépôt du projet, sur la même branche\n${stringify(body)}`;
   writeFileSync(`${f}.tmp`, text); renameSync(`${f}.tmp`, f);
   return `projects/${c.project}/team.yml`;
 }

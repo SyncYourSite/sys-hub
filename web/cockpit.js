@@ -14,7 +14,7 @@
 import { S, $, h, fill, api, toast, act, ago, fmtCost, confirmDialog, nodeState, labelFor } from './core.js';
 import { feedOf, loadFeed, questionUI, approvalUI, retryUI } from './blocks.js';
 import { renderConsole, composer, shortPath } from './console.js';
-import { icon } from './flow.js';
+import { icon, projectLinks } from './flow.js';
 import { teamModel, activityOf, botState, GROUPS, confOf, RECENT_MS, pinStore, knownRuns } from './team.js';
 import { renderTeamSide } from './shell.js';
 import { miniBoard, loadTasks } from './tasks.js';
@@ -856,10 +856,12 @@ function drawCode(model) {
 // ---------- Git ----------
 function drawGit() {
   const el = $('#ck-git-body'); if (!el || !S.project) return; const c = CK();
-  const st = S.git && S.git[S.project];
-  const sig = JSON.stringify([S.project, st && st.at, st && st.error, (S.gitSel || {})[S.project], (S.state.runs || []).filter((r) => r.repo === S.project && ACTIVE.includes(r.state)).map((r) => `${r.id}:${r.state}`)]);
+  // projet sur plusieurs dépôts: celui choisi dans le panneau (le sien par défaut)
+  const want = (S.gitRepo || {})[S.project]; const repo = want && (projectLinks()[S.project] || []).some((l) => l.name === want) ? want : S.project;
+  const st = S.git && S.git[repo];
+  const sig = JSON.stringify([S.project, repo, st && st.at, st && st.error, (S.gitSel || {})[repo], (S.state.runs || []).filter((r) => r.repo === S.project && ACTIVE.includes(r.state)).map((r) => `${r.id}:${r.state}`)]);
   if (sig === c.gitSig && el.childElementCount) return; c.gitSig = sig;
-  renderGitPanel(el, S.project, { compact: true });
+  renderGitPanel(el, repo, { compact: true, root: S.project });
 }
 /** Le petit tableau des tâches: redessiné même avec le focus dedans (la carte suivie au clavier le garde, par data-task),
  *  seulement pas pendant que tu tapes une nouvelle tâche. */

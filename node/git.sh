@@ -140,6 +140,13 @@ case "$cmd" in
     okbr "$br" || bad
     [[ "$br" =~ ^(main|master)$ ]] && { echo "pas de push direct sur $br : passe par une pull request" >&2; exit 64; }
     G rev-parse -q --verify "refs/heads/$br" >/dev/null || { echo "branche $br absente de ce serveur (rien à pousser d'ici)" >&2; exit 3; }
+    # jamais poussée et aucun commit à elle (le dépôt lié d'un projet que la tâche n'a pas touché, une session qui n'a rien
+    # commité): pas de branche vide sur origin. Le hub essaie la copie d'un autre serveur.
+    if ! G rev-parse -q --verify "refs/remotes/origin/$br" >/dev/null; then
+      b=$(base_ref)
+      if [[ "$b" != HEAD ]] && [[ "$(G rev-list --count "$b..refs/heads/$br" 2>/dev/null || echo 1)" == 0 ]]; then
+        echo "branche $br sans commit à elle sur ce serveur (rien à pousser d'ici)" >&2; exit 3; fi
+    fi
     # --porcelain: une ligne par référence (« = » déjà à jour, « ! » refusée): le hub apprend si quelque chose est parti
     # d'ici (changed: false, rien à pousser: une autre copie de la branche a peut-être le travail), et un refus se dit en
     # français en dernière ligne, pas avec les conseils de git (« hint: … »)

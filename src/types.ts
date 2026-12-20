@@ -30,6 +30,9 @@ export interface TaskSpec {
   /** Application d'une relecture (script preview): son nom (étiquette syshub.app du conteneur) et la VM Docker du projet qui
    *  l'héberge (docker_host, lu par le hub seulement). Absent: aperçu sur la machine, comme un bloc « preview » du workflow. */
   app?: string; docker_host?: string;
+  /** Dépôts liés du projet (noms des dossiers sur la machine, ex. le front d'un back): la machine crée pour chacun un
+   *  worktree sur la même branche, à côté de celui du dépôt (commit, push, fusion et nettoyage les suivent). */
+  links?: string[];
   /** Modèle Claude de la session (alias « sonnet », « opus », « haiku »… ou nom complet). Absent: celui du compte. */
   model?: string;
   /** Reprise du même passage (autorisation, réponse, discussion, relance d'une étape bloquée): le verdict déjà écrit est gardé. */

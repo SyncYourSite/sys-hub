@@ -153,6 +153,10 @@ export const isStub = (nodeId) => { const n = S.state && S.state.nodes.find((x) 
 export const stubNodes = () => (S.state ? S.state.nodes.filter((n) => /lab-stub/.test(n.claude_version || '')).map((n) => n.id) : []);
 
 /** Projets GitHub disponibles: les dépôts clonés sur les machines (d'après leur dernier contrôle de santé). */
+/** Dépôts liés (front, back…) de chaque projet, d'après ses réglages: { projet: [{ name, slug }] }. */
+export const projectLinks = () => (S.state && S.state.links) || {};
+/** Le projet auquel un dépôt est lié (ex. mon-app-front → mon-app), sinon null. */
+export function linkedTo(name) { for (const [p, ls] of Object.entries(projectLinks())) if (ls.some((l) => l.name === name)) return p; return null; }
 export function projects() {
   const out = new Map();
   for (const n of (S.state && S.state.nodes) || []) {

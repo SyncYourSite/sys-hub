@@ -218,7 +218,13 @@ export function parseDiff(out: string) {
 interface Opts { transport: Transport; nodes: () => NodeConf[]; db: Db; log: (m: string) => void; devServers: (project: string) => string[]; waitMs?: number }
 
 // « branche X absente de ce serveur » (push), « dépôt X absent de ce serveur »: essayer le serveur suivant qui peut l'avoir
-const ABSENT = /absente? de ce serveur/;
+const ABSENT = /absente? de ce serveur|sans commit à elle sur ce serveur/;
+/** Rien à pousser de ce dépôt: aucun serveur n'a la branche (un dépôt lié que la tâche n'a pas touché). */
+const NOTHING = /absente? de ce serveur|absente des serveurs|rien à pousser/;
+/** Pas de pull request possible: rien sur cette branche dans ce dépôt (gh: « No commits between », branche absente…). */
+const NO_PR = /No commits between|could not find any commits|Head sha can't be blank|Head ref must be a branch|must first push|head branch .* (does not exist|not found)/i;
+/** Ce qu'une action Git a donné dans chaque dépôt d'un projet à plusieurs dépôts (le sien, puis ses dépôts liés). */
+export interface RepoOutcome { repo: string; node?: string; pushed?: true; upToDate?: true; url?: string | null; exists?: true; skipped?: true; reason?: string; error?: string }
 
 export class GitView {
   private o: Opts; private cache = new Map<string, GitGraph>(); private inflight = new Map<string, Promise<GitGraph>>();
@@ -368,6 +374,37 @@ export class GitView {
     this.o.log(`pull request ${url ?? ''} ouverte pour ${branch} (${project})`.replace('  ', ' '));
     return { node: n.id, branch, url };
   }
+  /** Push d'une branche dans le dépôt du projet PUIS dans chacun de ses dépôts liés (front, back…). Un dépôt qui n'a pas
+   *  la branche (la tâche n'y a rien changé) est passé (skipped); l'échec d'un dépôt est dit sans arrêter les autres.
+   *  Rien n'est parti nulle part: l'erreur du dépôt du projet. */
+  async pushAll(project: string, links: string[], branch: string, nodeId?: string | null) {
+    const res: RepoOutcome[] = [];
+    let main: Awaited<ReturnType<GitView['push']>> | null = null; let mainErr: Error | null = null;
+    for (const repo of [project, ...links]) {
+      try { const r = await this.push(repo, branch, nodeId); if (repo === project) main = r; res.push({ repo, pushed: true, node: r.node, ...(r.upToDate ? { upToDate: true } : {}) }); }
+      catch (e) { const m = (e as Error).message; if (repo === project) mainErr = e as Error; res.push(NOTHING.test(m) ? { repo, skipped: true, reason: m } : { repo, error: m }); }
+    }
+    if (!links.length) { if (mainErr) throw mainErr; return main!; }
+    if (!res.some(x => x.pushed)) throw mainErr ?? new Error(res.map(x => `${x.repo} : ${x.error ?? x.reason}`).join(' ; '));
+    return { ...(main ?? { node: res.find(x => x.pushed)!.node!, branch, pushed: true as const }), repos: res };
+  }
+  /** Pull request de la branche dans le dépôt du projet et dans chaque dépôt lié qui a la branche. Une pull request déjà
+   *  ouverte est donnée avec son adresse; un dépôt sans changement sur cette branche est passé. */
+  async prAll(project: string, links: string[], branch: string, title: string, body: string) {
+    if (!links.length) return this.pr(project, branch, title, body);
+    const res: RepoOutcome[] = []; let first: Error | null = null;
+    for (const repo of [project, ...links]) {
+      try { const r = await this.pr(repo, branch, title, body); res.push({ repo, url: r.url, node: r.node }); }
+      catch (e) {
+        const m = (e as Error).message; first ??= e as Error;
+        const url = /https?:\/\/\S+\/pull\/\d+/.exec(m)?.[0];
+        res.push(url ? { repo, url, exists: true } : NO_PR.test(m) ? { repo, skipped: true, reason: m } : { repo, error: m });
+      }
+    }
+    if (!res.some(x => x.url)) throw first!;
+    const main = res[0]!;
+    return { node: main.node ?? res.find(x => x.node)?.node ?? null, branch, url: main.url ?? res.find(x => x.url)!.url!, repos: res };
+  }
   /** Commit de tout l'espace de travail d'une session (refusé tant que l'agent y travaille). */
   async commit(run: RunRow, message: string) {
     // une session du même espace (reprise après une réponse, discussion, relance) tourne: elle écrit peut-être encore
@@ -377,9 +414,13 @@ export class GitView {
     const n = this.o.nodes().find(x => x.id === run.node_id); if (!n) throw new Error('serveur de la session inconnu');
     const msg = cut(String(message ?? '').trim(), 2000); if (!msg) throw new Error('message requis');
     const out = await this.exec(n, `commit ${run.id}`, msg);
-    let j: { committed?: boolean; sha?: string; reason?: string } = {}; try { j = JSON.parse(lastLine(out)); } catch { /* sortie illisible */ }
+    let j: { committed?: boolean; sha?: string; reason?: string; repos?: { repo: string; committed: boolean; sha: string | null }[] } = {}; try { j = JSON.parse(lastLine(out)); } catch { /* sortie illisible */ }
     this.invalidate(run.repo);
-    if (j.committed) this.o.log(`commit ${j.sha} dans la branche ${run.branch} (${run.repo})`);
-    return { committed: !!j.committed, sha: j.sha ?? null, reason: j.reason ?? null, branch: run.branch };
+    // dépôts liés de l'espace (le même message dans chacun): chacun son arbre à relire, son commit au journal
+    const repos = Array.isArray(j.repos) ? j.repos.filter(x => x && typeof x.repo === 'string' && PROJECT_RE.test(x.repo)) : [];
+    for (const x of repos) if (x.repo !== run.repo) this.invalidate(x.repo);
+    if (repos.length) { for (const x of repos) if (x.committed) this.o.log(`commit ${x.sha} dans la branche ${run.branch} (${x.repo})`); }
+    else if (j.committed) this.o.log(`commit ${j.sha} dans la branche ${run.branch} (${run.repo})`);
+    return { committed: !!j.committed, sha: j.sha ?? null, reason: j.reason ?? null, branch: run.branch, ...(repos.length ? { repos } : {}) };
   }
 }

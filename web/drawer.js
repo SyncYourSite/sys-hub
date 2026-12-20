@@ -8,14 +8,13 @@ import { appPanel } from './apps.js';
 import { containersPanel } from './containers.js';
 import { current, drawEdges } from './canvas.js';
 import { renderConsole, agentList, composer } from './console.js';
-import { projects } from './flow.js';
+import { icon, projects, projectLinks, linkedTo } from './flow.js';
 import { loginPanel, loggedOut, loginButton } from './claude.js';
 import { connectedRepos } from './github.js';
 import { planePicker } from './plane.js';
 import { openBrowserView } from './docker.js';
 import { previewBlock } from './preview.js';
 import { observerBlock } from './observer.js';
-import { icon } from './flow.js';
 
 // à l'ouverture le focus entre dans le tiroir (sur son titre, ou sur le champ que le panneau a choisi); à la fermeture il revient
 // sur ce qui l'avait ouvert, retrouvé par sa clé s'il a été redessiné entre-temps. Une ouverture automatique (application de test
@@ -202,7 +201,7 @@ function inboxBody(items) {
 // ---------- lancer / flèche / session ----------
 function launchPanel(el) {
   const task = draft('launch-task', h('textarea', { id: 'launch-task', rows: 5, placeholder: 'Décris la tâche pour le workflow…' }));
-  const projs = projects();
+  const projs = projects().filter((p) => !linkedTo(p.name));
   const repo = h('select', { id: 'launch-repo' }, projs.map((p) => h('option', { value: p.name, selected: p.name === S.repo, text: `${p.name} (${p.nodes.map((x) => x.node).join(', ')})` })));
   const out = loggedOut();
   const pp = planePicker();
@@ -220,6 +219,23 @@ async function addRepoPanel(el) {
   const slug = h('input', { id: 'repo-slug', placeholder: owners[0] ? `${owners[0]}/mon-projet` : 'proprietaire/projet', autocomplete: 'off', spellcheck: 'false' });
   const have = new Set(projects().map((p) => p.name));
   const pick = { q: '', src: null, err: '' };
+  // dépôts liés (front d'un back…): chaque agent les aura aussi, sur la même branche; clonés avec le projet
+  const linked = [];
+  const SLUG = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+  const addLink = (v) => {
+    v = v.trim(); if (!SLUG.test(v) || v.includes('..')) { toast('Dépôt lié : format attendu propriétaire/nom'); return false; }
+    const name = v.split('/')[1].toLowerCase();
+    if (slug.value.trim().split('/')[1]?.toLowerCase() === name) { toast('C\'est déjà le dépôt du projet.'); return false; }
+    if (linked.some((x) => x.split('/')[1].toLowerCase() === name)) { toast(`Un dépôt lié s'appelle déjà ${v.split('/')[1]}.`); return false; }
+    if (linked.length >= 5) { toast('5 dépôts liés au plus.'); return false; }
+    linked.push(v); drawLinks(); drawList(); return true;
+  };
+  const dropLink = (v) => { const i = linked.indexOf(v); if (i >= 0) linked.splice(i, 1); drawLinks(); drawList(); };
+  const linkIn = h('input', { id: 'repo-link', placeholder: owners[0] ? `${owners[0]}/mon-projet-front` : 'proprietaire/projet-front', autocomplete: 'off', spellcheck: 'false',
+    onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); if (addLink(linkIn.value)) linkIn.value = ''; } } });
+  const linksBox = h('div', { class: 'rp-links', id: 'repo-links' });
+  const drawLinks = () => fill(linksBox, linked.length ? linked.map((v) => h('span', { class: 'chip rp-link', 'data-link': v }, icon('repo', 'xs'), v,
+    h('button', { class: 'ghost xs', type: 'button', title: `Retirer ${v}`, 'aria-label': `Retirer ${v}`, text: '✕', onclick: () => dropLink(v) }))) : h('span', { class: 'muted sm', text: 'Aucun : le projet n\'a qu\'un dépôt.' }));
   // tes dépôts: le compte GitHub du hub d'abord, sinon celui d'une machine connectée
   const load = async (refresh = false) => {
     pick.err = '';
@@ -234,18 +250,23 @@ async function addRepoPanel(el) {
   if (S.drawer !== d) return;                       // un autre panneau a été ouvert pendant le chargement
   const list = h('div', { class: 'rp-list', id: 'repo-picks', role: 'listbox', 'aria-label': 'Tes dépôts GitHub' });
   const search = h('input', { id: 'repo-q', type: 'search', placeholder: 'Chercher un dépôt…', autocomplete: 'off', oninput: () => { pick.q = search.value.trim().toLowerCase(); drawList(); } });
-  const choose = (name) => { slug.value = name; drawList(); go.focus(); };
+  const choose = (name) => { slug.value = name; dropLink(name); drawList(); go.focus(); };
   const drawList = () => {
     const all = pick.src ? pick.src.repos : [];
     const shown = all.filter((r) => !pick.q || r.nameWithOwner.toLowerCase().includes(pick.q) || (r.description || '').toLowerCase().includes(pick.q)).slice(0, 60);
     fill(list, shown.length ? shown.map((r) => {
       const name = r.nameWithOwner.split('/')[1]; const added = have.has(name); const sel = slug.value === r.nameWithOwner;
-      return h('button', { class: `rpi${sel ? ' on' : ''}`, type: 'button', role: 'option', 'aria-selected': String(sel), 'data-repo': r.nameWithOwner, onclick: () => choose(r.nameWithOwner) },
+      const isLink = linked.includes(r.nameWithOwner);
+      // un dépôt du projet choisi: « + Lier » l'ajoute comme dépôt lié (le front du back choisi…)
+      const linkBtn = slug.value.trim() && !sel ? h('button', { class: `ghost xs rp-linkbtn${isLink ? ' on' : ''}`, type: 'button', 'data-link-repo': r.nameWithOwner,
+        title: isLink ? 'Retirer des dépôts liés' : `Lier à ${slug.value.trim()} : les agents auront les deux dépôts`, text: isLink ? 'Lié ✓' : '+ Lier',
+        onclick: () => (isLink ? dropLink(r.nameWithOwner) : addLink(r.nameWithOwner)) }) : null;
+      return h('div', { class: 'rpi-w' }, h('button', { class: `rpi${sel ? ' on' : ''}`, type: 'button', role: 'option', 'aria-selected': String(sel), 'data-repo': r.nameWithOwner, onclick: () => choose(r.nameWithOwner) },
         icon('repo', 'xs'),
         h('span', { class: 'rp-main' }, h('span', { class: 'rp-name' }, h('span', { class: 'muted', text: `${r.nameWithOwner.split('/')[0]} / ` }), h('b', { text: name })),
           r.description ? h('span', { class: 'rp-desc muted', text: r.description }) : null),
         h('span', { class: 'rp-tags' }, added ? h('span', { class: 'chip ok', text: 'déjà ajouté' }) : null, r.isPrivate ? h('span', { class: 'chip', text: 'privé' }) : null,
-          r.archived ? h('span', { class: 'chip', text: 'archivé' }) : null, r.updatedAt ? h('span', { class: 'muted rp-when', text: ago(r.updatedAt) }) : null));
+          r.archived ? h('span', { class: 'chip', text: 'archivé' }) : null, r.updatedAt ? h('span', { class: 'muted rp-when', text: ago(r.updatedAt) }) : null)), linkBtn);
     }) : h('div', { class: 'muted rp-empty', text: all.length ? 'Aucun dépôt ne correspond.' : 'Aucun dépôt sur ce compte.' }),
     all.length > shown.length && !pick.q ? h('div', { class: 'muted rp-more', text: `${all.length - shown.length} autres : cherche-les par leur nom.` }) : null);
   };
@@ -271,21 +292,38 @@ async function addRepoPanel(el) {
   const out = h('div', { class: 'repo-res' });
   const go = h('button', { class: 'primary', id: 'repo-clone', text: 'Cloner sur toutes les machines', onclick: async () => {
     const v = slug.value.trim(); if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(v)) { toast('Format attendu : propriétaire/projet'); return; }
+    const pending = linkIn.value.trim(); if (pending && !addLink(pending)) return; linkIn.value = '';
+    const name = v.split('/')[1]; const repos = [v, ...linked.filter((x) => x.split('/')[1].toLowerCase() !== name.toLowerCase())];
     go.disabled = true; fill(out);
+    // les dépôts liés d'abord dans les réglages du projet (avec ceux qu'il avait déjà): les agents les recevront
+    if (repos.length > 1) {
+      const before = (projectLinks()[name] || []).map((l) => l.slug);
+      try { await api(`/api/projects/${encodeURIComponent(name)}/links`, 'PUT', { links: [...new Set([...before, ...repos.slice(1)])] }); }
+      catch (e) { out.append(h('div', { class: 'bad', text: `Dépôts liés pas enregistrés : ${e.message}` })); go.disabled = false; return; }
+    }
     for (const n of S.state.nodes) {
       const row = h('div', { class: 'repo-row' }, h('b', { text: n.id }), h('span', { class: 'muted', text: ' clonage…' })); out.append(row);
-      try { const r = await api(`/api/nodes/${n.id}/clone`, 'POST', { name: v.split('/')[1], slug: v }); fill(row, h('b', { text: n.id }), h('span', { class: 'ok', text: r.state === 'exists' ? ' déjà là' : ' cloné' })); }
-      catch (e) { fill(row, h('b', { text: n.id }), h('span', { class: 'bad', text: ` échec : ${e.message}` })); }
+      const parts = [];
+      for (const r of repos) {
+        const label = repos.length > 1 ? `${r.split('/')[1]} ` : '';
+        try { const x = await api(`/api/nodes/${n.id}/clone`, 'POST', { name: r.split('/')[1], slug: r }); parts.push(h('span', { class: 'ok', text: ` ${label}${x.state === 'exists' ? 'déjà là' : 'cloné'}` })); }
+        catch (e) { parts.push(h('span', { class: 'bad', text: ` ${label}échec : ${e.message}` })); }
+        fill(row, h('b', { text: n.id }), parts.flatMap((p, i) => (i ? [h('span', { class: 'muted', text: ' ·' }), p] : [p])));
+      }
       api(`/api/nodes/${n.id}/health`, 'POST', {}).catch(() => {});
     }
-    go.disabled = false; S.repo = v.split('/')[1]; setTimeout(() => S.hooks.refresh(), 800);
+    go.disabled = false; S.repo = name; setTimeout(() => S.hooks.refresh(), 800);
   } });
   slug.addEventListener('input', () => drawList());
   const draw = () => {
     fill(el, head('Ajouter un projet GitHub'),
       h('p', { class: 'hint', text: `Chaque machine clone le projet avec ses propres accès Git (compte GitHub connecté sur la machine, ou clé de déploiement).${owners.length ? ` Propriétaires autorisés : ${owners.join(', ')}.` : ''}` }),
-      picker(), h('div', { class: 'field' }, h('label', { for: 'repo-slug', text: 'Projet (propriétaire/nom)' }), slug), go, out);
-    drawList();
+      picker(), h('div', { class: 'field' }, h('label', { for: 'repo-slug', text: 'Projet (propriétaire/nom)' }), slug),
+      h('div', { class: 'field' }, h('label', { for: 'repo-link', text: 'Dépôts liés (optionnel) : ex. le front si le projet est le back' }), linksBox,
+        h('div', { class: 'row' }, linkIn, h('button', { class: 'sm', type: 'button', id: 'repo-link-add', onclick: () => { if (addLink(linkIn.value)) linkIn.value = ''; } }, icon('plus', 'xs'), 'Lier')),
+        h('div', { class: 'hint', text: 'Chaque agent reçoit le dépôt du projet et ses dépôts liés, sur la même branche de tâche. Le hub pousse et ouvre la pull request dans chacun. Dans la liste, « + Lier » en ajoute un.' })),
+      go, out);
+    drawLinks(); drawList();
   };
   draw();
   (pick.src ? search : tok).focus();

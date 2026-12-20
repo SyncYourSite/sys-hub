@@ -125,6 +125,63 @@ function sessionsCard(p) {
     h('div', { class: 'row' }, h('label', { class: 'cnt-l sess-l' }, sw, h('span', { 'aria-hidden': 'true', text: REUSE_LABEL }))));
 }
 
+// ---------- dépôts liés (front, back…) ----------
+const SLUG = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+/** Où chaque dépôt est cloné, d'après la dernière santé des machines: nom du dépôt → [machines]. */
+function clonedOn() {
+  const m = {};
+  for (const n of S.state.nodes || []) {
+    let hl = {}; try { hl = typeof n.last_health === 'string' ? JSON.parse(n.last_health) : n.last_health || {}; } catch { /* santé illisible */ }
+    for (const r of Object.keys(hl.repos || {})) (m[r] ||= []).push(n.id);
+  }
+  return m;
+}
+function linksCard(p) {
+  const c = draftOf(p); c.links ||= []; const op = opts(p); const mark = () => saveBar(p);
+  const saved = new Set(((S.pconf[p] && S.pconf[p].links) || []).map((l) => l.slug));
+  const where = clonedOn();
+  // les machines d'agents qui ont le projet (sinon toutes celles d'agents): là où ses agents travaillent
+  const agents = op.nodes.filter((n) => !n.dockerOnly); const withRepo = agents.filter((n) => (where[p] || []).includes(n.id));
+  const targets = withRepo.length ? withRepo : agents;
+  const input = h('input', { 'data-key': 'link-new', placeholder: 'propriétaire/nom (ex. acme/mon-app-front)', autocomplete: 'off', spellcheck: 'false',
+    onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } } });
+  const add = () => {
+    const v = input.value.trim(); if (!v) return;
+    if (!SLUG.test(v) || v.includes('..')) { toast('Format attendu : propriétaire/nom'); return; }
+    const name = v.split('/')[1];
+    if (name.toLowerCase() === p.toLowerCase()) { toast('C\'est le dépôt du projet lui-même.'); return; }
+    if (c.links.some((l) => l.name.toLowerCase() === name.toLowerCase())) { toast(`Un dépôt lié s'appelle déjà ${name}.`); return; }
+    if (c.links.length >= 5) { toast('5 dépôts liés au plus.'); return; }
+    c.links.push({ name, slug: v }); renderSettingsPage(true);
+  };
+  const cloneAll = async (l, btn) => {
+    btn.disabled = true; const bad = [];
+    for (const n of targets) {
+      try { await api(`/api/nodes/${encodeURIComponent(n.id)}/clone`, 'POST', { name: l.name, slug: l.slug }); } catch (e) { bad.push(`${n.id} : ${e.message}`); }
+      api(`/api/nodes/${encodeURIComponent(n.id)}/health`, 'POST', {}).catch(() => {});
+    }
+    btn.disabled = false;
+    toast(bad.length ? `${l.name} : échec sur ${bad.join(' ; ')}` : `${l.name} cloné sur ${targets.map((n) => n.id).join(', ')}.`);
+    setTimeout(() => { S.hooks.refresh(); if (S.tab === 'settings') renderSettingsPage(true); }, 1500);
+  };
+  const row = (l, i) => {
+    const on = where[l.name] || []; const missing = targets.filter((n) => !on.includes(n.id));
+    const isSaved = saved.has(l.slug);
+    const b = isSaved && missing.length ? h('button', { class: 'sm', 'data-key': `link-clone:${l.slug}`, title: `Le cloner sur ${missing.map((n) => n.id).join(', ')}` }, 'Cloner') : null;
+    if (b) b.onclick = () => cloneAll(l, b);
+    return h('div', { class: 'lk-row', 'data-link': l.slug }, icon('repo', 'xs'), h('b', { class: 'mono', text: l.slug }),
+      h('span', { class: 'muted sm', text: !isSaved ? 'à enregistrer' : on.length ? `cloné sur ${on.join(', ')}${missing.length ? ` · manque sur ${missing.map((n) => n.id).join(', ')}` : ''}` : 'pas encore cloné' }),
+      h('span', { class: 'grow' }), b,
+      h('button', { class: 'ghost sm', 'data-key': `link-del:${l.slug}`, title: `Ne plus lier ${l.slug} (le dépôt et ses copies restent)`, 'aria-label': `Retirer ${l.slug}`, onclick: () => { c.links.splice(i, 1); renderSettingsPage(true); mark(); } }, icon('trash', 'xs')));
+  };
+  return h('section', { class: 'card sc wide', 'data-links': '' },
+    h('div', { class: 'sc-h' }, h('span', { class: 'sc-ic' }, icon('repo', 'xs')), h('div', {}, h('h3', { text: 'Dépôts liés' }),
+      h('div', { class: 'hint', text: `Un projet sur plusieurs dépôts (ex. le front et le back) : chaque agent reçoit ${p} et ces dépôts, sur la même branche de tâche. Le hub pousse et ouvre la pull request dans chacun.` }))),
+    c.links.length ? h('div', { class: 'lk-list' }, c.links.map(row)) : h('div', { class: 'hint', text: 'Aucun : le projet n\'a qu\'un dépôt.' }),
+    h('div', { class: 'row' }, input, h('button', { class: 'sm', 'data-key': 'link-add', onclick: add }, icon('plus', 'xs'), 'Lier ce dépôt')),
+    c.links.some((l) => !saved.has(l.slug)) ? h('div', { class: 'hint', text: 'Enregistre, puis « Cloner » met le dépôt sur les machines du projet.' }) : null);
+}
+
 // ---------- hébergement ----------
 function hostCard(p) {
   const c = draftOf(p); const op = opts(p); const mark = () => saveBar(p);
@@ -291,7 +348,7 @@ export function renderSettingsPage(force = false) {
       h('section', { class: 'card sc wide wf' }, h('div', { class: 'sc-h' }, h('span', { class: 'sc-ic' }, icon('merge', 'xs')), h('div', {}, h('h3', { text: 'Workflow par défaut' }), h('div', { class: 'hint', text: 'Celui que prend une tâche quand tu la lances.' })), h('span', { class: 'grow' }),
         select([['', '— choisir à chaque fois —'], ...op.pipelines.map((x) => [x, x.split('/').pop().replace(/\.ya?ml$/, '')])], c.workflow, (v) => { c.workflow = v; saveBar(p); }, 'Workflow par défaut'),
         h('button', { class: 'sm', onclick: () => S.hooks.goTab('workflows') }, icon('merge', 'xs'), 'Créer ou adapter'))),
-      sessionsCard(p),
+      sessionsCard(p), linksCard(p),
       teamCard(p, 'dev', { title: 'Équipe DEV', hint: 'Un manager et des devs qui travaillent en parallèle, synchronisés par le workflow.', icon: 'code', cls: 'dev' }),
       teamCard(p, 'test', { title: 'Équipe TEST', hint: 'Les testeurs vérifient chaque branche avant ta relecture.', icon: 'test', cls: 'test' }),
       teamCard(p, 'security', { title: 'Sécurité', hint: 'Relit les changements du point de vue de la sécurité.', icon: 'shield', cls: 'sec' }),

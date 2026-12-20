@@ -1002,3 +1002,15 @@ button.vsc.bwr { background: none; cursor: pointer; font: inherit; font-size: 11
 .ne-warn { font-size: 13px; padding: 8px 10px; border-radius: 8px; border-left: 3px solid var(--wait); background: var(--panel2); }
 #ne-err:empty { display: none; }
 button.ghost.danger { color: var(--bad); }
+/* dépôts liés (front, back…): dans « Ajouter un projet » et sur la carte du projet */
+.rpi-w { display: flex; align-items: center; gap: 6px; }
+.rpi-w .rpi { flex: 1; min-width: 0; }
+.rp-linkbtn { flex: none; height: 30px; font-size: 12.5px; }
+.rp-linkbtn.on { border-color: var(--line2); }
+.rp-links { display: flex; flex-wrap: wrap; gap: 6px; margin: 2px 0 6px; }
+.rp-link { display: inline-flex; align-items: center; gap: 6px; }
+.rp-link button { height: 22px; min-width: 22px; padding: 0 6px; }
+.pc-links { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+.lk-list { display: flex; flex-direction: column; gap: 4px; margin: 4px 0 8px; }
+.lk-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; }
+[data-links] .row { gap: 8px; } [data-links] .row input { flex: 1; min-width: 220px; }

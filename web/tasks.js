@@ -9,7 +9,7 @@
 import { S, $, h, fill, api, toast, act, confirmDialog, showModal, typing, token, imagePicker, uploadImage, thumbs, openLightbox } from './core.js';
 import { icon, order, explainStuck } from './flow.js';
 import { teamModel, activityOf, GROUPS, confOf, knownRuns } from './team.js';
-import { openDiff, newBranchDialog, prDialog, commitDialog, loadGit } from './gitview.js';
+import { openDiff, newBranchDialog, prDialog, commitDialog, loadGit, reposText } from './gitview.js';
 import { shotButton, shotImg } from './observer.js';
 
 export const COLS = [
@@ -1317,7 +1317,8 @@ function panel(d, t0) {
         // le hub dit s'il a vraiment poussé (upToDate: rien n'était à pousser, la branche était déjà sur origin)
         run: () => act(async () => {
           const r = await api(`/api/tasks/${t.id}/push`, 'POST', {}); await loadGit(t.project, true);
-          toast(r && r.upToDate ? `Rien à pousser : ${t.branch} est déjà à jour sur origin${r.node ? ` (${r.node})` : ''}.` : `Branche poussée sur origin${r && r.node ? ` depuis ${r.node}` : ''}.`);
+          const all = reposText(r, 'poussée');
+          toast(all ? `Push de ${t.branch} : ${all}` : r && r.upToDate ? `Rien à pousser : ${t.branch} est déjà à jour sur origin${r.node ? ` (${r.node})` : ''}.` : `Branche poussée sur origin${r && r.node ? ` depuis ${r.node}` : ''}.`);
         }) },
       pr: { key: 'tp-pr', label: 'Pull request', ic: 'pr', run: () => prDialog(t.project, bref, t) },
       commit: { key: 'tp-commit', label: 'Commit', ic: 'commit',

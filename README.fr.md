@@ -108,6 +108,10 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
   conteneurs) ou *Host seulement*, avec un serveur par application.
 - **Des MCP par serveur** : un tableau pour installer ou retirer chaque MCP sur chaque machine, et des MCP prêts à
   l'emploi (Xcode, Simulateur iOS, Playwright, Context7). Une équipe ne reçoit un MCP que sur les serveurs où il est installé.
+- **Un projet sur plusieurs dépôts** (un back et son front, par exemple) : ajoute des **dépôts liés** au projet (à
+  l'ajout, ou dans ses réglages). Chaque agent les reçoit à côté du dépôt du projet, sur la même branche de tâche ; le
+  commit, le push, la fusion d'équipe et la pull request couvrent chaque dépôt qui a des changements, et le panneau Git
+  passe de l'un à l'autre. Un dépôt lié que la tâche n'a pas touché ne reçoit pas de branche vide.
 - **Ton Mac comme serveur iOS** : un guide en 5 étapes ajoute ton Mac avec les capacités `build` et `ios`, pour que les
   agents compilent avec Xcode et pilotent le Simulateur iOS.
 

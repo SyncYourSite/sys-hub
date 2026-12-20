@@ -106,6 +106,18 @@ start() {
       [[ "$a" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ && "$a" != *..* ]] || start_fail "argument invalide"
     done <"$RUN/args"
   fi
+  # dépôts liés du projet (front d'un back…), vérifiés AVANT tout worktree: un refus ne laisse ni dossier ni branche
+  links=()
+  if [[ -z "$wt_of" ]]; then
+    nl=$(jq -r '(.links // []) | length' "$RUN/task.json")
+    [[ "$nl" =~ ^[0-9]+$ ]] && (( nl <= 5 )) || start_fail "trop de depots lies (5 au plus)"
+    while IFS= read -r L; do
+      [[ -n "$L" ]] || continue
+      [[ "$L" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$L" != *..* && "$L" != "$repo" ]] || start_fail "depot lie invalide"
+      [[ -d "$WORK/$L/.git" ]] || start_fail "depot lie $L absent sur cette machine : clone-le depuis le hub (Reglages du projet, Depots lies)"
+      links+=("$L")
+    done < <(jq -r '(.links // [])[] | tostring' "$RUN/task.json")
+  fi
   if [[ -n "$wt_of" ]]; then                              # reprise (réponse, boucle): même worktree
     [[ "$wt_of" =~ ^[A-Za-z0-9_-]{8,64}$ && -f "$HUB/runs/$wt_of/wt" ]] || start_fail "wt_of invalide"
     WT=$(cat "$HUB/runs/$wt_of/wt"); [[ -d "$WT" ]] || start_fail "worktree absent"
@@ -131,6 +143,38 @@ start() {
     fi
   fi
   echo "$WT" >"$RUN/wt"
+  # Dépôts liés du projet (front d'un back…): un worktree par dépôt, sur la même branche, dans $WORK/.wt/.links/<run>/<dépôt>.
+  # Une reprise (wt_of) garde ceux de son worktree. Liste « dépôt<TAB>chemin » par ligne dans $RUN/links (push, commit,
+  # fusion d'équipe et cleanup la suivent).
+  if [[ -n "$wt_of" ]]; then
+    if [[ -f "$HUB/runs/$wt_of/links" ]]; then cp "$HUB/runs/$wt_of/links" "$RUN/links"; fi
+  else
+    for L in ${links[@]+"${links[@]}"}; do
+      LW="$WORK/.wt/.links/$id/$L"
+      if [[ ! -e "$LW/.git" ]]; then                       # un start rejoué retrouve le sien
+        mkdir -p "$WORK/.wt/.links/$id"
+        git -C "$WORK/$L" fetch origin --prune
+        if git -C "$WORK/$L" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+          if [[ "$detach" == true ]]; then git -C "$WORK/$L" worktree add --detach "$LW" "refs/remotes/origin/$branch"
+          else git -C "$WORK/$L" worktree add --no-track -B "$branch" "$LW" "refs/remotes/origin/$branch"
+            git -C "$LW" branch -q --set-upstream-to="refs/remotes/origin/$branch" 2>/dev/null || true; fi
+        elif [[ "$detach" != true ]] && git -C "$WORK/$L" show-ref --verify --quiet "refs/heads/$branch"; then
+          # branche déjà là mais jamais poussée (aucun commit dans ce dépôt): reprise telle quelle, jamais remise à zéro
+          git -C "$WORK/$L" worktree add "$LW" "$branch"
+        else
+          from="refs/remotes/origin/$base"
+          if ! git -C "$WORK/$L" show-ref --verify --quiet "$from"; then
+            for b in main master; do git -C "$WORK/$L" show-ref --verify --quiet "refs/remotes/origin/$b" && { from="refs/remotes/origin/$b"; break; }; done
+          fi
+          # testeur (copie détachée) et branche absente de ce dépôt: la tâche n'y a rien changé, sa base telle quelle
+          if [[ "$detach" == true ]]; then git -C "$WORK/$L" worktree add --detach "$LW" "$from"
+          else git -C "$WORK/$L" worktree add --no-track -b "$branch" "$LW" "$from"
+            git -C "$LW" branch -q --set-upstream-to="$from" 2>/dev/null || true; fi
+        fi
+      fi
+      printf '%s\t%s\n' "$L" "$LW" >>"$RUN/links"
+    done
+  fi
   mkdir -p "$WT/.hub"; rm -f "$WT/.hub/question.json"
   # images jointes par l'humain: dans .hub/attachments/ du worktree (jamais commitées: .hub/ est exclu de git)
   if [[ -d "$STAGE" ]]; then
@@ -179,6 +223,7 @@ start() {
       first=1
       while IFS= read -r rp; do
         [[ "$rp" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$rp" != "$repo" ]] || continue
+        if [[ -f "$RUN/links" ]] && cut -f1 "$RUN/links" | grep -qxF -- "$rp"; then continue; fi   # déjà là, à modifier
         if [[ -e "$WORK/$rp/.git" ]]; then
           adddirs+="$WORK/$rp"$'\n'
           (( first )) && printf '\n## Autres dépôts que tu peux lire\n' >>"$rolefile"; first=0
@@ -189,6 +234,18 @@ start() {
       done < <(jq -r '(.repos // [])[]' "$roleconf")
     fi
     [[ -n "$plugin" ]] && allowed="${allowed:+$allowed,}Skill"
+  fi
+  # dépôts liés: ouverts à l'agent (--add-dir) et décrits dans sa consigne; un script les trouve dans $HUB_LINKS
+  if [[ -s "$RUN/links" ]]; then
+    export HUB_LINKS="$RUN/links"
+    while IFS=$'\t' read -r L LW; do [[ -d "$LW" ]] && adddirs+="$LW"$'\n'; done <"$RUN/links"
+    if [[ "$kind" == agent ]]; then
+      { printf '\n## Dépôts liés du projet (à modifier aussi)\n'
+        printf 'Ce projet a plusieurs dépôts. Ton dossier courant est le dépôt %s ; les autres sont à côté, sur la même branche %s :\n' "$repo" "$branch"
+        while IFS=$'\t' read -r L LW; do printf -- '- %s : %s\n' "$L" "$LW"; done <"$RUN/links"
+        printf -- "- Modifie chacun là où la tâche le demande (ex. l'API et le front ensemble) et commite dans chaque dépôt modifié, comme dans le tien (git -C <chemin> ...).\n"
+        printf -- "- Le hub pousse ta branche dans chaque dépôt qui a des commits, et ouvre la pull request dans chacun.\n"; } >>"$rolefile"
+    fi
   fi
   # Docker partagé (VM dédiée, accès donné depuis le hub): les conteneurs de l'agent tournent là-bas, au nom de son
   # workflow; le hub les fait supprimer quand plus aucun agent de ce workflow ne travaille. L'application d'une relecture
@@ -325,23 +382,50 @@ case "$cmd" in
             if (( size < 8 || size > 5242880 )); then rm -f "$tmp"; echo "image vide ou trop grosse ($size octets)" >&2; exit 65; fi
             mv -f "$tmp" "$STAGE/$arg"
             printf '{"attached":true,"size":%s}\n' "$size" ;;
-  push)     b=$(jq -r .branch "$RUN/task.json"); git -C "$(wt)" push -u origin "$b"; echo '{"pushed":true}' ;;
+  push)     b=$(jq -r .branch "$RUN/task.json"); git -C "$(wt)" push -u origin "$b"
+            # dépôts liés: ceux où la branche a des commits à elle, ou déjà sur origin (un dépôt pas touché par la tâche ne
+            # reçoit pas de branche vide); une copie détachée (testeur) n'a rien à pousser
+            lp=()
+            while IFS=$'\t' read -r L LW; do
+              [[ -n "$L" && "$LW" == "$WORK/.wt/.links/"* && -d "$LW" ]] || continue
+              git -C "$LW" symbolic-ref -q HEAD >/dev/null || continue
+              if git -C "$LW" show-ref --verify --quiet "refs/remotes/origin/$b" || [[ -n "$(git -C "$LW" rev-list -n 1 HEAD --not --remotes=origin --)" ]]; then
+                git -C "$LW" push -u origin "$b"; lp+=("$L")
+              fi
+            done < <(cat "$RUN/links" 2>/dev/null || true)
+            if (( ${#lp[@]} )); then printf '%s\n' "${lp[@]}" | jq -R -s -c '{pushed:true, links:(split("\n")|map(select(length>0)))}'; else echo '{"pushed":true}'; fi ;;
   commit)   # commit demandé depuis le hub (bouton « Commit » d'une tâche): message sur stdin, tout l'espace de travail
             w="$(wt)"; [[ -n "$w" && -d "$w" ]] || { echo "espace de travail absent" >&2; exit 3; }
             # fusion, rebase ou cherry-pick laissé en plan: « add -A » marquerait les conflits comme réglés et le commit
             # garderait les marqueurs <<<<<<< dans les fichiers
             # les fichiers d'état de git, pas « rev-parse MERGE_HEAD »: une branche nommée MERGE_HEAD répondrait à sa place
-            if (cd "$w" && { [[ -n "$(git ls-files -u)" ]] || [[ -f "$(git rev-parse --git-path MERGE_HEAD)" ]] || [[ -f "$(git rev-parse --git-path CHERRY_PICK_HEAD)" ]] \
-                || [[ -f "$(git rev-parse --git-path REVERT_HEAD)" ]] || [[ -d "$(git rev-parse --git-path rebase-merge)" || -d "$(git rev-parse --git-path rebase-apply)" ]]; }) >/dev/null 2>&1; then
-              echo "fusion ou rebase en cours dans cet espace (conflits à régler) : rien n'est commité" >&2; exit 3
-            fi
+            unsettled() { (cd "$1" && { [[ -n "$(git ls-files -u)" ]] || [[ -f "$(git rev-parse --git-path MERGE_HEAD)" ]] || [[ -f "$(git rev-parse --git-path CHERRY_PICK_HEAD)" ]] \
+                || [[ -f "$(git rev-parse --git-path REVERT_HEAD)" ]] || [[ -d "$(git rev-parse --git-path rebase-merge)" || -d "$(git rev-parse --git-path rebase-apply)" ]]; }) >/dev/null 2>&1; }
+            if unsettled "$w"; then echo "fusion ou rebase en cours dans cet espace (conflits à régler) : rien n'est commité" >&2; exit 3; fi
             git -C "$w" symbolic-ref -q HEAD >/dev/null || { echo "copie détachée (testeur) : rien à commiter ici" >&2; exit 3; }
+            # dépôts liés de l'espace (pas une copie détachée): tous vérifiés AVANT le moindre commit
+            ln=(); lw=()
+            while IFS=$'\t' read -r L LW; do
+              [[ -n "$L" && "$LW" == "$WORK/.wt/.links/"* && -d "$LW" ]] || continue
+              git -C "$LW" symbolic-ref -q HEAD >/dev/null || continue
+              if unsettled "$LW"; then echo "fusion ou rebase en cours dans le dépôt lié $L (conflits à régler) : rien n'est commité" >&2; exit 3; fi
+              ln+=("$L"); lw+=("$LW")
+            done < <(cat "$RUN/links" 2>/dev/null || true)
             # le hub envoie 2000 caractères au plus (jusqu'à 4 octets chacun): jamais coupé, ni au milieu d'un caractère
             msg=$(head -c 8000 | tr -d '\000'); [[ -n "${msg//[[:space:]]/}" ]] || { echo "message vide" >&2; exit 64; }
             git -C "$w" add -A
-            if git -C "$w" diff --cached --quiet; then echo '{"committed":false,"reason":"rien à enregistrer"}'; exit 0; fi
-            git -C "$w" commit -q -m "$msg"
-            printf '{"committed":true,"sha":"%s"}\n' "$(git -C "$w" rev-parse --short HEAD)" ;;
+            sha=''; if ! git -C "$w" diff --cached --quiet; then git -C "$w" commit -q -m "$msg"; sha=$(git -C "$w" rev-parse --short HEAD); fi
+            if (( ${#ln[@]} == 0 )); then                  # sans dépôt lié: la réponse de toujours
+              if [[ -z "$sha" ]]; then echo '{"committed":false,"reason":"rien à enregistrer"}'; else printf '{"committed":true,"sha":"%s"}\n' "$sha"; fi
+              exit 0
+            fi
+            repos=$(jq -nc --arg r "$(jq -r .repo "$RUN/task.json")" --arg s "$sha" '[{repo:$r, committed:($s != ""), sha:(if $s == "" then null else $s end)}]')
+            for i in "${!ln[@]}"; do
+              git -C "${lw[$i]}" add -A; s2=''
+              if ! git -C "${lw[$i]}" diff --cached --quiet; then git -C "${lw[$i]}" commit -q -m "$msg"; s2=$(git -C "${lw[$i]}" rev-parse --short HEAD); fi
+              repos=$(jq -c --arg r "${ln[$i]}" --arg s "$s2" '. + [{repo:$r, committed:($s != ""), sha:(if $s == "" then null else $s end)}]' <<<"$repos")
+            done
+            jq -c '{committed:(map(.committed)|any), sha:(map(select(.committed))|.[0].sha), repos:.} + (if map(.committed)|any then {} else {reason:"rien à enregistrer"} end)' <<<"$repos" ;;
   preview-http)                                          # relais HTTP vers l'aperçu de relecture (127.0.0.1 de cette machine seulement)
             [[ "$(jq -r '.script // empty' "$RUN/task.json")" == preview ]] || { echo "pas un aperçu" >&2; exit 3; }
             f="$(wt)/.hub/preview.json"; [[ -f "$f" ]] || { echo "aperçu pas encore prêt" >&2; exit 3; }
@@ -349,5 +433,10 @@ case "$cmd" in
             exec "$HUB/bin/http-relay.sh" "http://127.0.0.1:$port" ;;   # même format que le relais de la VM Docker
   cleanup)  [[ -z "$(jq -r '.wt_of // empty' "$RUN/task.json")" ]] || { echo '{"cleanup":"not-owner"}'; exit 0; }
             repo=$(jq -r .repo "$RUN/task.json")
+            while IFS=$'\t' read -r L LW; do
+              [[ "$L" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$LW" == "$WORK/.wt/.links/$id/$L" ]] || continue
+              if [[ -d "$LW" ]]; then git -C "$WORK/$L" worktree remove --force "$LW" 2>/dev/null || true; fi
+            done < <(cat "$RUN/links" 2>/dev/null || true)
+            rmdir "$WORK/.wt/.links/$id" 2>/dev/null || true
             git -C "$WORK/$repo" worktree remove --force "$(wt)"; echo '{"cleaned":true}' ;;
 esac

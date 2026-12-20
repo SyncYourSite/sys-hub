@@ -92,7 +92,11 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   const confIf = (project: string | null | undefined) => project && PROJECT_RE.test(project) ? confOf(project) : null;
   // Un run d'agent reçoit les serveurs MCP « default » déjà appliqués sur sa machine, sauf si l'étape a dit autre chose (mcp: none | liste),
   // plus les outils et MCP que les réglages du projet donnent à son équipe (ex: Xcode pour les devs iOS) — seulement là où ils sont installés.
-  const taskHook = (node: NodeConf, t: TaskSpec, run?: { purpose: string | null }): TaskSpec => {
+  const taskHook = (node: NodeConf, t0: TaskSpec, run?: { purpose: string | null }): TaskSpec => {
+    // dépôts liés du projet (front, back…): la machine les met à côté du worktree, sur la même branche (tout type de run:
+    // la fusion d'une équipe et la relecture les voient aussi). Une reprise (wt_of) garde ceux de son worktree.
+    const links = confIf(t0.repo)?.links.map(l => l.name).filter(n => n !== t0.repo) ?? [];
+    const t = links.length && !t0.links ? { ...t0, links } : t0;
     if (t.kind && t.kind !== 'agent') return t;
     // les outils et MCP d'équipe (Réglages du projet): jamais pour une proposition de workflow (elle lit le web);
     // une étape qui a choisi ses MCP (mcp: none ou une liste) garde son choix

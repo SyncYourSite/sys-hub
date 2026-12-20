@@ -42,8 +42,13 @@ kept_why() {
   if [[ -z "$m" || "$(real "$m")" != "$W/$repo" ]]; then echo "$d dépend du dépôt ${m:-inconnu}, pas une copie du projet : laissé en place"; fi
   return 0
 }
-# un worktree créé par le hub: $WORK/.wt/<id de session>, vrai dossier (pas un lien)
-in_wt() { local r; [[ -n "$T" && -d "$1" && ! -L "$1" ]] || return 1; r=$(real "$1"); [[ "${r%/*}" == "$T" && "${r##*/}" =~ ^[A-Za-z0-9_-]{8,64}$ ]]; }
+# un worktree créé par le hub, vrai dossier (pas un lien): $WORK/.wt/<id de session>, ou, pour un dépôt lié à un autre
+# projet (front d'un back…), $WORK/.wt/.links/<id de session>/<ce dépôt>
+in_wt() {
+  local r s; [[ -n "$T" && -d "$1" && ! -L "$1" ]] || return 1; r=$(real "$1")
+  [[ "${r%/*}" == "$T" && "${r##*/}" =~ ^[A-Za-z0-9_-]{8,64}$ ]] && return 0
+  s=${r%/*}; [[ "${r##*/}" == "$repo" && "${s%/*}" == "$T/.links" && "${s##*/}" =~ ^[A-Za-z0-9_-]{8,64}$ ]]
+}
 # worktrees du dépôt, le clone lui-même en premier: « chemin<TAB>branche » par ligne (branche vide si détaché)
 wt_list() {
   local line p='' b=''
@@ -114,6 +119,8 @@ case "$cmd" in
     # un worktree resté (droits): la copie est gardée, sinon il ne serait plus rattaché à rien
     [[ -z "$left" ]] || fail "espace de travail $left pas supprimé (droits ?): copie gardée"
     to 30 git -C "$d" worktree prune >/dev/null 2>&1 || true
+    # dossiers de sessions des dépôts liés restés vides ($WORK/.wt/.links/<id>): seulement les vides
+    if [[ -n "$T" && -d "$T/.links" && ! -L "$T/.links" ]]; then find "$T/.links" -mindepth 1 -maxdepth 1 -type d -empty -delete 2>/dev/null || true; fi
     # dernière vérification juste avant d'effacer: vrai dossier, enfant direct de $WORK
     [[ ! -L "$d" && "$(real "$d")" == "$W/$repo" ]] || fail "$WORK/$repo a changé pendant la suppression: pas supprimé"
     wipe "$W/$repo"
