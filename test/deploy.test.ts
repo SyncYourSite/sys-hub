@@ -196,10 +196,15 @@ describe('compose.yaml et compose.demo.yaml: un premier lancement sans erreur af
       assert.equal(s.profiles, undefined, `compose.yaml: ${name} sans profil`);
       assert.notEqual(s.build?.target, 'demo', `compose.yaml: ${name} n'est pas la démo`);
     }
-    // Ni le hub ni la démo (qui n'a pas de jeton) n'écoutent hors du 127.0.0.1 de l'hôte.
-    for (const s of [...Object.values(hub.file.services), ...Object.values(demo.services)]) {
-      for (const p of s.ports ?? []) assert.match(p, /^127\.0\.0\.1:/);
+    // Ni le hub ni la démo (qui n'a pas de jeton) n'écoutent hors du 127.0.0.1 de l'hôte. Seuls les ports des relais du hub
+    // (VS Code, application d'une relecture, navigateur en direct: chacun son propre verrou) peuvent être publiés ailleurs,
+    // et seulement si .env le demande (HUB_RELAY_BIND): 127.0.0.1 par défaut, mêmes numéros dedans et dehors.
+    const RELAY = '${HUB_RELAY_BIND:-127.0.0.1}:${HUB_RELAY_PORTS:-8800-8819}:${HUB_RELAY_PORTS:-8800-8819}';
+    for (const [name, s] of [...Object.entries(hub.file.services), ...Object.entries(demo.services)]) {
+      for (const p of s.ports ?? []) if (!(name === 'hub' && p === RELAY)) assert.match(p, /^127\.0\.0\.1:/, `${name}: ${p}`);
     }
+    assert.ok(hub.file.services.hub?.ports?.includes(RELAY), 'ports des relais publiés');
+    assert.equal(hub.file.services.hub?.environment?.HUB_RELAY_PORTS, '${HUB_RELAY_PORTS:-8800-8819}', 'le hub connaît la même plage');
   });
 });
 

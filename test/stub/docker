@@ -24,7 +24,7 @@ const lock = () => {
     Atomics.wait(pause, 0, 0, 15);
   }
 };
-if (['compose', 'rm', 'network', 'volume', 'image', 'build', 'create', 'run', 'start', 'stop', 'restart', 'update'].includes(process.argv[2])) process.on('exit', lock());
+if (['compose', 'rm', 'network', 'volume', 'image', 'build', 'create', 'run', 'start', 'stop', 'restart', 'update', 'pull'].includes(process.argv[2])) process.on('exit', lock());
 const st = load();
 st.images ||= [];
 // écriture atomique: d'autres faux docker (et les processus des conteneurs) lisent l'état en même temps
@@ -148,6 +148,15 @@ switch (a[0]) {
     break;
   }
   case 'builder': out('Total: 0B'); break;
+  // image téléchargée (la VM a internet), sauf si st.nopull
+  case 'pull': { const img = a.filter((x) => !x.startsWith('-')).slice(1)[0]; if (st.nopull) { process.stderr.write(`Error response from daemon: pull access denied for ${img}\n`); process.exit(1); } if (!st.images.includes(img)) st.images.push(img); save(); out(img); break; }
+  // ports publiés d'un conteneur: « 0.0.0.0:<port> » par ligne, comme le vrai
+  case 'port': {
+    const c = find(a[1] || ''); if (!c) { process.stderr.write(`Error: No such container: ${a[1]}\n`); process.exit(1); }
+    const want = a[2] ? (a[2].includes('/') ? a[2] : `${a[2]}/tcp`) : null;
+    for (const [k, v] of Object.entries(c.NetworkSettings?.Ports ?? {})) if (!want || k === want) for (const b of v ?? []) out(`${b.HostIp}:${b.HostPort}`);
+    break;
+  }
   // flux en direct (docker-host.sh watch): les événements de st.events puis on attend; une série st.stats toutes les 200 ms,
   // précédée de ESC[H comme le vrai « docker stats » (sans --no-stream)
   case 'events': for (const e of st.events ?? []) out(JSON.stringify(e)); setInterval(() => {}, 1 << 30); break;
@@ -171,14 +180,15 @@ switch (a[0]) {
     save(); out(`Successfully tagged ${tag}`); break;
   }
   case 'create': case 'run': {
-    let i = 1; const labels = {}; const env = []; let name = ''; const expose = [];
+    let i = 1; const labels = {}; const env = []; let name = ''; const expose = []; const publish = [];
     for (; i < a.length && a[i].startsWith('-'); i++) {
       const [k, v] = a[i].includes('=') ? [a[i].slice(0, a[i].indexOf('=')), a[i].slice(a[i].indexOf('=') + 1)] : [a[i], undefined];
       const val = () => v ?? a[++i];
       if (k === '--name') name = val(); else if (k === '--label' || k === '-l') { const x = val(); labels[x.split('=')[0]] = x.split('=').slice(1).join('='); }
       else if (k === '-e' || k === '--env') env.push(val());
       else if (k === '--expose') expose.push(Number(val()));
-      else if (['--shm-size', '--memory', '--pids-limit', '--cap-drop', '--security-opt', '--add-host', '--restart', '--network', '-p', '-w', '--workdir', '--user', '-u', '--entrypoint'].includes(k)) { if (v === undefined) i++; }
+      else if (k === '-p' || k === '--publish') publish.push(val());
+      else if (['--shm-size', '--memory', '--pids-limit', '--cap-drop', '--security-opt', '--add-host', '--restart', '--network', '-w', '--workdir', '--user', '-u', '--entrypoint'].includes(k)) { if (v === undefined) i++; }
     }
     const image = a[i];
     // create: l'image est téléchargée au besoin (node:22-alpine du conteneur générique)
@@ -186,10 +196,12 @@ switch (a[0]) {
     if (!st.images.includes(image) && !st.pullable) { process.stderr.write(`Unable to find image '${image}'\n`); process.exit(125); }
     if (st.containers.some((c) => c.Name === `/${name}`)) { process.stderr.write(`Conflict. The container name "/${name}" is already in use\n`); process.exit(125); }
     if (labels['syshub.preview'] !== undefined) {
-      // application de relecture: create = sa commande (code copié ensuite par docker cp), run = image construite (Dockerfile)
-      const cmd = a[0] === 'create' ? a.slice(i + 1) : null;
+      // application de relecture: create = sa commande (code copié ensuite par docker cp), run = image construite (Dockerfile);
+      // run -p (relais « publish » de la VM): sa commande, sur un port libre de la machine qui joue le port publié de la VM
+      const cmd = a[0] === 'create' || publish.length ? a.slice(i + 1) : null;
       const exposed = [...expose, ...(st.imageExpose?.[image] ?? [])];
-      const c = await previewCtr({ name, image, labels, env, cmd, exposed, dir: a[0] === 'run' ? st.imageCtx?.[image] : undefined });
+      const c = await previewCtr({ name, image, labels, env, cmd, exposed, dir: a[0] === 'run' && !publish.length ? st.imageCtx?.[image] : undefined });
+      for (const p of publish) { const target = p.split(':').pop(); c.NetworkSettings.Ports[`${target}/tcp`] = [{ HostIp: '0.0.0.0', HostPort: String(c._port) }]; }
       st.containers.push(c); save();
       if (a[0] === 'run') { c.State.Status = 'running'; keep(c); save(); }
       out(c.Id); break;

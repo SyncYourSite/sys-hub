@@ -12,6 +12,9 @@ export interface NodeConf {
   caps: string[];
   max_parallel: number;
   local?: LocalNodeConf;            // transport local (tests, démo): exécute entry.sh sur cette machine
+  /** VM Docker: l'application d'une relecture est publiée sur l'adresse de cette machine (port choisi par Docker), lien
+   *  direct sans jeton; sinon relayée par le hub. */
+  publish_previews?: boolean;
 }
 
 export interface TaskSpec {

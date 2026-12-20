@@ -37,8 +37,12 @@ services:
       HUB_OBSIDIAN_CONFIG: /obsidian-config
       HUB_OBSIDIAN_PASSWORD: "${OBSIDIAN_PASSWORD:-}"
       HUB_TOKEN: "${HUB_TOKEN:?set it in .env (cp .env.example .env && chmod 600 .env, then generate one with openssl rand -hex 32), see docs/deploy.md. The demo needs no token: docker compose -f compose.demo.yaml up}"
+      # Relay ports: VS Code in the browser, "Open the app" of a review and the live test browser, each on a port of
+      # its own (its own address, never the hub's). The same numbers on both sides: the hub builds the links from them.
+      HUB_RELAY_PORTS: "${HUB_RELAY_PORTS:-8800-8819}"
     ports:
       - "127.0.0.1:${HUB_PORT_PUBLISHED:-8790}:8790"
+      - "${HUB_RELAY_BIND:-127.0.0.1}:${HUB_RELAY_PORTS:-8800-8819}:${HUB_RELAY_PORTS:-8800-8819}"
     volumes:
       - hub-data:/data        # SQLite database, the hub's key for each machine, known_hosts, uploads, task files
       - hub-brains:/brains    # the Brains: a Git clone of your Brains repository

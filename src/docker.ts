@@ -215,6 +215,20 @@ export class DockerHosts {
     return this.o.transport.exec(this.host(hostId), `docker-http ${container} ${port}`, request);
   }
 
+  /** Relecture sur une VM réglée « publier sur son adresse »: un relais publié sur la VM devant l'application du conteneur.
+   *  Rend le port de la VM. Erreur (code 64: scripts de la VM d'avant ce réglage) levée avec son message. */
+  async publish(hostId: string, container: string, port: number): Promise<{ port: number; container: string }> {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(container)) throw new Error('conteneur invalide');
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('port invalide');
+    const r = await this.o.transport.exec(this.host(hostId), `docker-publish ${container} ${port}`);
+    const why = r.stderr.trim().split('\n').pop() || `erreur ${r.code}`;
+    if (r.code === 64) throw new Error(`la VM Docker ${hostId} ne connaît pas encore cette commande (${why}) : relance l'étape « Scripts du moteur sur la machine » de son installation`);
+    if (r.code !== 0) throw new Error(why);
+    let j: any = null; try { j = JSON.parse(r.stdout.trim().split('\n').pop() || ''); } catch { /* illisible */ }
+    if (!j || !Number.isInteger(j.port) || j.port < 1 || j.port > 65535 || typeof j.container !== 'string') throw new Error('réponse illisible de la VM Docker');
+    return { port: j.port, container: j.container };
+  }
+
   // ---------- accès des machines de dev ----------
   /** Empreintes de la VM confirmées dans le hub (assistant d'installation): la machine de dev ne fera confiance qu'à elles. */
   private knownHosts(h: NodeConf): string[] {

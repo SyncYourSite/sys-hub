@@ -16,6 +16,7 @@ export function loadNodes(brainsDir: string): NodeConf[] {
     out.push({
       id: String(n.id), host: n.host, ssh_port: n.ssh_port, user: n.user, key: n.key, admin_user: n.admin_user,
       caps: Array.isArray(n.caps) ? n.caps.map(String) : [], max_parallel: Number(n.max_parallel ?? 2), local: n.local,
+      ...(n.publish_previews === true ? { publish_previews: true } : {}),
     });
   }
   return out;

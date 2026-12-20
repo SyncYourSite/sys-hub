@@ -63,7 +63,11 @@ export function previewBlock(g, rerender) {
       h('span', { class: 'grow' }), restart(g, rerender)),
       whereLine(pv), h('p', { class: 'rva-url mono', text: url }));
     if (pv.where === 'node' && pv.why) body.append(h('p', { class: 'rva-warn' }, h('b', { text: 'Pas de conteneur : ' }), `${pv.why}. L'application tourne directement sur ${pv.node || 'la machine'}.`));
-    body.append(h('p', { class: 'hint', text: `${pv.how ? `${pv.how[0].toUpperCase()}${pv.how.slice(1)}. ` : ''}Le lien marche depuis cet ordinateur ; l'application s'arrête quand tu décides.` }));
+    if (pv.publishError) body.append(h('p', { class: 'rva-warn', id: 'pv-puberr' }, h('b', { text: 'Pas publiée sur la VM : ' }), `${pv.publishError}. Le lien passe par le hub à la place.`));
+    const how = pv.how ? `${pv.how[0].toUpperCase()}${pv.how.slice(1)}. ` : '';
+    body.append(h('p', { class: 'hint', id: pv.published ? 'pv-published' : null, text: pv.published
+      ? `${how}Publiée sur la VM Docker ${pv.host || ''} : ce lien marche sans jeton depuis tout ton réseau, tant que la relecture est ouverte. Les erreurs de la page ne sont pas enregistrées pour la relecture. L'application s'arrête quand tu décides.`
+      : `${how}Le lien marche depuis cet ordinateur ; l'application s'arrête quand tu décides.` }));
   } else if (st === 'starting') {
     body.append(h('p', { class: 'rva-step' }, h('span', { class: 'rva-spin', 'aria-hidden': 'true' }), pv.step || 'L\'application de la branche démarre…'),
       whereLine(pv),

@@ -30,6 +30,7 @@ import { GitView } from './gitview.ts';
 import { ProjectMemory } from './context.ts';
 import { Observer } from './observer.ts';
 import { Uploads } from './uploads.ts';
+import { Relays, parsePortRange, type PortRange } from './relay.ts';
 
 export interface HubConfig {
   brains: string; data: string; port: number; host: string;
@@ -39,6 +40,17 @@ export interface HubConfig {
   brainsRepo?: string; owners?: string[];
   /** Relecture humaine: ouvrir le navigateur de cette machine sur l'application de test dès qu'elle est prête. */
   openBrowser?: boolean;
+  /** Ports des relais (VS Code, application d'une relecture, navigateur de test), publiés à côté du port du hub quand il
+   *  tourne en conteneur (HUB_RELAY_PORTS=8800-8819). Sans: 127.0.0.1 seulement (src/relay.ts). */
+  relayPorts?: PortRange | null;
+}
+
+/** L'adresse d'une machine pour un lien du navigateur: son adresse SSH (nom ou IPv4/IPv6), 127.0.0.1 pour une machine
+ *  locale (démo, tests); rien si elle est illisible. */
+function publicAddr(n: NodeConf): string | null {
+  if (!n.host) return n.local ? '127.0.0.1' : null;
+  if (/^[0-9a-fA-F:]{2,39}$/.test(n.host) && n.host.includes(':')) return `[${n.host}]`;
+  return /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/.test(n.host) && !n.host.includes('..') ? n.host : null;
 }
 
 export function loadConfig(file?: string, env = process.env): HubConfig {
@@ -53,11 +65,12 @@ export function loadConfig(file?: string, env = process.env): HubConfig {
     sshControlDir: y.ssh?.control_dir ? p(y.ssh.control_dir, '') : undefined, sshKey: y.ssh?.default_key, token: env.HUB_TOKEN ?? y.token,
     brainsRepo: env.HUB_BRAINS_REPO ?? y.brains_repo, owners: Array.isArray(y.github_owners) ? y.github_owners.map(String) : undefined,
     openBrowser: env.HUB_OPEN_BROWSER ? env.HUB_OPEN_BROWSER === '1' : y.review?.open_browser === true,
+    relayPorts: parsePortRange(env.HUB_RELAY_PORTS ?? y.relay_ports),
   };
 }
 
 export interface Hub {
-  cfg: HubConfig; db: Db; runs: RunManager; engine: PipelineEngine; previews: PreviewService; bus: EventEmitter; logs: LogStore; transport: Transport; mcp: McpSync; setup: SetupEngine; proposals: ProposalService; logins: ClaudeLogins; vscode: VsCodes; github: GitHubs; ghHub: GitHubAccount; obsidian: Obsidian; plane: Plane; docker: DockerHosts; browsers: Browsers;
+  cfg: HubConfig; relays: Relays; db: Db; runs: RunManager; engine: PipelineEngine; previews: PreviewService; bus: EventEmitter; logs: LogStore; transport: Transport; mcp: McpSync; setup: SetupEngine; proposals: ProposalService; logins: ClaudeLogins; vscode: VsCodes; github: GitHubs; ghHub: GitHubAccount; obsidian: Obsidian; plane: Plane; docker: DockerHosts; browsers: Browsers;
   nodes: () => NodeConf[]; ctx: () => ValidationCtx; reload: () => void; start: () => void; stop: () => Promise<void>;
   tasks: TaskBoard; git: GitView; memory: ProjectMemory; confOf: (project: string) => ProjectConf;
   /** Les workflows qu'un projet peut lancer (les siens et les communs); ownPipelinesOf: les siens seulement (dans son dossier). */
@@ -144,9 +157,14 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   // l'observateur se branche sur le relais de l'aperçu: chaque page de l'application testée passe par lui (tasks: créé plus bas)
   const observer = new Observer({ db, data: cfg.data, runs, nodes: () => nodes, confOf, tasks: () => tasks,
     log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'review', text }); } });
-  const previews = new PreviewService({ db, runs, openBrowser: !!cfg.openBrowser, log: text => logs.add({ source: 'hub', node: null, level: 'info', kind: 'review', text }), observer,
+  // un seul jeu de ports pour les trois relais (une plage publiée en conteneur, sinon 127.0.0.1)
+  const relays = new Relays({ range: cfg.relayPorts ?? null, host: cfg.host });
+  const previews = new PreviewService({ db, runs, relays, openBrowser: !!cfg.openBrowser, log: text => logs.add({ source: 'hub', node: null, level: 'info', kind: 'review', text }), observer,
     // application dans un conteneur de la VM Docker: relayée par la VM (docker créé plus bas, appelé seulement après)
-    dockerHttp: (host, ctr, port, req) => docker.http(host, ctr, port, req), plan: id => engine.previewPlan(id) });
+    dockerHttp: (host, ctr, port, req) => docker.http(host, ctr, port, req), plan: id => engine.previewPlan(id),
+    // VM réglée « publier les applications des relectures sur son adresse » (infra/nodes.yml: publish_previews)
+    dockerPublish: (host, ctr, port) => docker.publish(host, ctr, port),
+    publishAddr: (host) => { const n = nodes.find(x => x.id === host); return n?.publish_previews ? publicAddr(n) : null; } });
   const bus = new EventEmitter();
   logs.on('log', e => bus.emit('push', { type: 'log', data: e }));
   runs.on('run:stderr', (d: { runId: string; nodeId: string | null; lines: string[] }) => {
@@ -208,7 +226,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   });
   proposals.on('change', (id: string) => { bus.emit('push', { type: 'proposal', data: id }); bus.emit('push', { type: 'inbox', data: null }); });
   runs.on('run:finished', (r: RunRow) => { proposals.onRunFinished(r).catch(e => log(`proposition: ${(e as Error).message}`)); });
-  const vscode = new VsCodes({ transport, node: id => nodes.find(n => n.id === id), nodeIds: () => nodes.map(n => n.id), basePort: cfg.port || undefined,
+  const vscode = new VsCodes({ transport, relays, node: id => nodes.find(n => n.id === id), nodeIds: () => nodes.map(n => n.id), basePort: cfg.port || undefined,
     log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'vscode', text }); },
     // « lance le workflow… » écrit dans le chat Claude de VS Code: la demande déposée sur la machine démarre le workflow ici
     onRequest: async (node, r) => {
@@ -252,7 +270,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   const docker = new DockerHosts({ db, transport, nodes: () => nodes, data: cfg.data,
     log: (text, level) => { logs.add({ source: 'hub', node: null, level: level ?? 'info', kind: 'docker', text }); }, onChange: () => bus.emit('push', { type: 'docker', data: null }),
     installClient: id => setup.dockerClient(id), onLive: (host, data) => bus.emit('push', { type: 'docker-live', data: { host, ...data } }) });
-  const browsers = new Browsers({ db, transport, nodes: () => nodes, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'docker', text }); } });
+  const browsers = new Browsers({ db, transport, relays, nodes: () => nodes, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'docker', text }); } });
   runs.prepare = (r, n, t) => browsers.prepare(r, n, t);
   const ghHub = new GitHubAccount({ data: cfg.data, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'github', text }); bus.emit('push', { type: 'github', data: 'hub' }); } });
   const github = new GitHubs({ transport, node: id => nodes.find(n => n.id === id),
@@ -266,7 +284,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
       if (snap && !setup.isRunning(id) && snap.steps.some(s => s.id === 'login' && s.state === 'manual')) setup.run(id, {}).catch(e => log(`installation de ${id} après connexion: ${(e as Error).message}`));
     } });
   return {
-    cfg, db, runs, engine, previews, bus, logs, transport, mcp, setup, proposals, logins, vscode, github, ghHub, obsidian, plane, docker, browsers, nodes: () => nodes, ctx,
+    cfg, relays, db, runs, engine, previews, bus, logs, transport, mcp, setup, proposals, logins, vscode, github, ghHub, obsidian, plane, docker, browsers, nodes: () => nodes, ctx,
     tasks, git, memory: memory!, confOf, publish, pipelinesOf, ownPipelinesOf, forgetConf: (p?: string) => { if (p) confCache.delete(p); else confCache.clear(); },
     observer, reload, uploads,
     start: () => { indexBrains(db, cfg.brains); mcp.reload(); runs.start(); engine.recover(); previews.recover(); mcp.watch(); docker.start(); if (mcp.cur.exists && mcp.valid) void mcp.pushAll();

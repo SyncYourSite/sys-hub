@@ -107,6 +107,63 @@ describe('relecture: l\'application de la branche tourne sur la VM Docker du pro
     } finally { await t.close(); }
   });
 
+  it('VM réglée « publier sur son adresse »: lien direct vers un relais publié sur la VM (port choisi par Docker), supprimé avec l\'application', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      grantDocker(t, 'qa1');
+      teamYml(t, 'hosts: [{ node: vm, mode: test-host }]\napps: [{ name: site, server: vm }]\n');
+      t.hub.setup.editNode('vm', { publish_previews: true });
+      assert.equal(t.hub.nodes().find((n) => n.id === 'vm')!.publish_previews, true);
+      assert.match(readFileSync(join(t.sb.brains, 'infra', 'nodes.yml'), 'utf8'), /publish_previews: true/);
+      const pr = await t.hub.engine.start(flow(), 'Ajoute une page de contact');
+      const g = await gateOf(t, pr);
+      const run = t.hub.runs.get(g.preview_run!)!;
+      const info = await waitFor(() => { const i = t.hub.previews.info(g.id, '10.0.0.5:8790'); return i?.state === 'ready' && i; }, 60_000, 'application prête');
+      assert.equal(info.published, true); assert.equal(info.publishError, undefined);
+      assert.match(info.url!, /^http:\/\/127\.0\.0\.1:\d+$/, 'adresse de la VM (machine locale du test: 127.0.0.1), pas celle du hub');
+      assert.equal(info.open, '/index.html', 'pas de secret: le lien va directement à la VM');
+      // le relais sur la VM: même propriétaire que l'application (supprimé avec elle), seul à publier un port
+      const pub = dockerState(t).containers.find((c: any) => c.Name.startsWith('/syshub-pub-'));
+      assert.ok(pub, 'relais publié sur la VM');
+      assert.deepEqual([pub.Config.Labels['syshub.owner'], pub.Config.Labels['syshub.app'], pub.Config.Labels['syshub.publish']], [run.id, 'site', info.container]);
+      assert.equal(pub.NetworkSettings.Ports['8080/tcp'][0].HostIp, '0.0.0.0');
+      assert.equal(`http://127.0.0.1:${pub.NetworkSettings.Ports['8080/tcp'][0].HostPort}`, info.url);
+      const app = dockerState(t).containers.find((c: any) => c.Name === `/${info.container}`);
+      assert.deepEqual(app.NetworkSettings.Ports, {}, 'l\'application elle-même ne publie rien');
+      // ton navigateur → VM (port publié) → relais → application, sans le hub
+      const page = await fetch(`${info.url}/index.html`); assert.equal(page.status, 200);
+      assert.match(await page.text(), /Contact de la branche/);
+      // demandé deux fois (relance du hub…): le même relais
+      const again = await t.hub.docker.publish('vm', info.container!, (await waitFor(() => dockerState(t).containers.find((c: any) => c.Name === `/${info.container}`)?._port, 5000, 'port')));
+      assert.equal(`http://127.0.0.1:${again.port}`, info.url); assert.equal(again.container, pub.Name.slice(1));
+      await assert.rejects(() => t.hub.transport.exec(t.hub.nodes().find((n) => n.id === 'vm')!, 'docker-publish conteneur-inconnu 80').then((r) => { if (r.code) throw new Error(r.stderr); }), /introuvable/);
+      await t.hub.engine.decideGate(g.id, 'ok', '');
+      await waitFor(() => t.hub.previews.info(g.id)?.state === 'stopped', 30_000, 'aperçu arrêté après la décision');
+      await waitFor(() => !dockerState(t).containers.some((c: any) => c.Name.startsWith('/syshub-pub-')), 30_000, 'relais supprimé de la VM');
+      t.hub.setup.editNode('vm', { publish_previews: false });
+      assert.equal(t.hub.nodes().find((n) => n.id === 'vm')!.publish_previews, undefined);
+      assert.doesNotMatch(readFileSync(join(t.sb.brains, 'infra', 'nodes.yml'), 'utf8'), /publish_previews/);
+    } finally { await t.close(); }
+  });
+
+  it('VM réglée « publier sur son adresse » mais qui n\'y arrive pas (scripts d\'avant ce réglage): lien par le hub, et la raison', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      grantDocker(t, 'qa1');
+      teamYml(t, 'hosts: [{ node: vm, mode: test-host }]\napps: [{ name: site, server: vm }]\n');
+      t.hub.setup.editNode('vm', { publish_previews: true });
+      t.hub.docker.publish = async () => { throw new Error('la VM Docker vm ne connaît pas encore cette commande (commande refusée) : relance l\'étape « Scripts du moteur sur la machine » de son installation'); };
+      const pr = await t.hub.engine.start(flow(), 'Ajoute une page de contact');
+      const g = await gateOf(t, pr);
+      const info = await waitFor(() => { const i = t.hub.previews.info(g.id); return i?.state === 'ready' && i; }, 60_000, 'application prête');
+      assert.equal(info.published, undefined); assert.match(info.publishError ?? '', /Scripts du moteur/);
+      const page = await fetch(`${info.url}/index.html`); assert.equal(page.status, 200, 'relayée par le hub');
+      assert.ok(!dockerState(t).containers.some((c: any) => c.Name.startsWith('/syshub-pub-')));
+      await t.hub.engine.decideGate(g.id, 'fix', 'à revoir');
+      await waitFor(() => t.hub.previews.info(g.id)?.state === 'stopped', 30_000, 'aperçu arrêté');
+    } finally { await t.close(); }
+  });
+
   it('preview: false → aucune application; relancer est refusé', async () => {
     const t = makeHub({ nodes: NODES });
     try {

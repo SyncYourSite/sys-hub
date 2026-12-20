@@ -16,6 +16,9 @@ export function openEditNode(n) {
   const admin = inp('ne-admin', n.admin_user || '', { placeholder: 'root' });
   const caps = inp('ne-caps', (n.caps || []).join(', '), { placeholder: 'build, qa' });
   const par = inp('ne-par', n.max_parallel ?? 2, { type: 'number', min: 1, max: 16 });
+  // VM Docker: l'application d'une relecture publiée sur l'adresse de la machine (lien direct, sans jeton)
+  const pub = h('input', { id: 'ne-pub', type: 'checkbox' }); pub.checked = !!n.publish_previews;
+  const docker = () => caps.value.split(/[,\s]+/).includes('docker');
   const warn = h('div', { class: 'ne-warn', id: 'ne-warn', 'aria-live': 'polite' });
   const err = h('div', { class: 'bad', id: 'ne-err', 'aria-live': 'polite' });
   const changed = () => ({ moved: !local && (host.value.trim() !== (n.host || '') || Number(port.value || 22) !== Number(n.ssh_port ?? 22)), newUser: !local && user.value.trim() !== (n.user || 'agent') });
@@ -26,9 +29,14 @@ export function openEditNode(n) {
     warn.classList.toggle('on', c.moved || c.newUser);
   };
   for (const i of [host, port, user]) i.addEventListener('input', showWarn);
+  const pubBox = h('label', { class: 'ne-pub', for: 'ne-pub' }, pub, h('span', {},
+    h('b', { text: 'Publier les applications des relectures sur l\'adresse de cette machine' }),
+    h('span', { class: 'hint', text: ` « Ouvrir l'application » va alors directement à ${n.host || 'cette machine'}, sur un port choisi par Docker : lien rapide, websockets compris, mais visible sans jeton par toute machine de ton réseau qui la joint, tant que la relecture est ouverte. Sinon le lien passe par le hub, avec un secret.` })));
+  const showPub = () => pubBox.classList.toggle('hidden', !docker());
+  caps.addEventListener('input', showPub); showPub();
   const save = h('button', { class: 'primary', id: 'ne-save', text: 'Enregistrer', onclick: async () => {
     const list = caps.value.split(/[,\s]+/).map((x) => x.trim()).filter(Boolean);
-    const body = { caps: list, max_parallel: Number(par.value) };
+    const body = { caps: list, max_parallel: Number(par.value), ...(list.includes('docker') ? { publish_previews: pub.checked } : {}) };
     if (!local) Object.assign(body, { host: host.value.trim(), ssh_port: Number(port.value || 22), user: user.value.trim(), admin_user: admin.value.trim() });
     save.disabled = true; fill(err);
     try {
@@ -44,7 +52,7 @@ export function openEditNode(n) {
       field('ne-host', 'Adresse', host), field('ne-port', 'Port SSH', port),
       field('ne-user', 'Utilisateur des agents', user, 'Sans droits, créé par l\'installation.'), field('ne-admin', 'Compte administrateur', admin, 'Sert seulement pendant l\'installation.')),
     h('div', { class: 'ne-grid' }, field('ne-caps', 'Capacités', caps, 'Séparées par des virgules : build, qa, architect…'), field('ne-par', 'Sessions en parallèle', par, 'De 1 à 16.')),
-    warn, err,
+    pubBox, warn, err,
     h('div', { class: 'row end' }, h('button', { id: 'ne-cancel', text: 'Annuler', onclick: () => close() }), save)));
   (local ? caps : host).focus();
 }

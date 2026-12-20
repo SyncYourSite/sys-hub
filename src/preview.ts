@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { spawn } from 'node:child_process';
-import type { AddressInfo } from 'node:net';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { Relays } from './relay.ts';
 import type { Db } from './db.ts';
 import type { RunManager } from './runs.ts';
 import type { NodeConf, RunRow } from './types.ts';
@@ -38,6 +39,9 @@ export interface PreviewInfo {
   step?: string; why?: string;
   /** state « none » (aucune application lancée): pourquoi, et le projet (lien vers ses réglages). */
   reason?: 'disabled' | 'no-repo' | 'no-host' | 'no-node' | 'no-script' | 'not-started'; project?: string;
+  /** published: lien direct sur l'adresse de la VM Docker (réglage de la VM), sans le hub ni jeton. publishError: la VM
+   *  devait la publier mais n'a pas pu (le lien passe alors par le hub). */
+  published?: boolean; publishError?: string;
 }
 /** Où lancer l'application d'une relecture, d'après les réglages du projet: la VM Docker « Test et hébergement » (de préférence
  *  celle de la 1re application hébergée), la machine qui a le code et qui lance le conteneur (1er serveur de TEST, sinon de DEV),
@@ -56,6 +60,9 @@ export function reviewTarget(conf: ProjectConf, nodes: NodeConf[]): { host: stri
 /** Ce que la relecture prévoit pour son application (moteur: PipelineEngine.previewPlan). */
 export type PlanOf = (gateId: string) => ({ mode: 'explicit' | 'auto' | 'none'; project: string; reason?: PreviewInfo['reason']; target?: { host: string; node: string } }) | null;
 type DockerHttp = (host: string, container: string, port: number, request: string) => Promise<{ code: number; stdout: string; stderr: string }>;
+/** VM réglée « publier les applications des relectures sur son adresse »: publishAddr la donne (sinon null), dockerPublish
+ *  publie l'application d'un conteneur et rend le port de la VM. */
+type DockerPublish = (host: string, container: string, port: number) => Promise<{ port: number }>;
 interface DockTarget { host: string; container: string; port: number }
 const CTR_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const sleep = (ms: number) => new Promise(res => setTimeout(res, ms));
@@ -104,16 +111,31 @@ function openInBrowser(url: string) {
   try { const c = spawn(cmd, [url], { stdio: 'ignore', detached: true }); c.on('error', () => {}); c.unref(); } catch { /* pas de navigateur */ }
 }
 
-type Live = { info: PreviewInfo; server?: Server; polling?: boolean; opened?: boolean };
+/** port: celui du relais; key: son secret quand les relais sont publiés (lien « Ouvrir l'application » → cookie). */
+type Live = { info: PreviewInfo; server?: Server; polling?: boolean; opened?: boolean; port?: number; key?: string };
+/** Paramètre du lien qui porte le secret de l'aperçu; retiré (redirection) dès que le cookie est posé. */
+const KEY_PARAM = '__syshub_key';
+const keyCookie = (port: number) => `syshub_pv_${port}`;
+/** Cookies du hub et de ses relais: le navigateur les envoie à tous les ports d'une même adresse, donc aussi à l'application
+ *  de la branche. Jamais transmis: secrets des aperçus, cookie d'Obsidian, jeton de VS Code. */
+const HUB_COOKIE = /^(syshub[_-][A-Za-z0-9_-]*|vscode-tkn)=/;
+const sameKey = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+/** Le chemin d'ouverture, avec le secret de l'aperçu ajouté à sa requête. */
+function withKey(open: string, key: string): string {
+  const i = open.indexOf('#'); const path = i < 0 ? open : open.slice(0, i); const hash = i < 0 ? '' : open.slice(i);
+  return `${path}${path.includes('?') ? '&' : '?'}${KEY_PARAM}=${key}${hash}`;
+}
 
 export class PreviewService extends EventEmitter {
   private live = new Map<string, Live>();
   private guides = new Map<string, ReviewGuide | null>();
   /** Application d'un run « preview » qui tourne dans un conteneur de la VM Docker: les requêtes y vont par docker-http. */
   private dock = new Map<string, DockTarget>();
-  private o: { db: Db; runs: RunManager; openBrowser: boolean; log: (m: string) => void; observer?: RelayObserver; dockerHttp?: DockerHttp; plan?: PlanOf };
-  constructor(o: { db: Db; runs: RunManager; openBrowser: boolean; log: (m: string) => void; observer?: RelayObserver; dockerHttp?: DockerHttp; plan?: PlanOf }) {
-    super(); this.o = o;
+  private o: { db: Db; runs: RunManager; openBrowser: boolean; log: (m: string) => void; observer?: RelayObserver; dockerHttp?: DockerHttp; plan?: PlanOf; relays?: Relays;
+    dockerPublish?: DockerPublish; publishAddr?: (host: string) => string | null; publishWaitMs?: number };
+  private relays: Relays;
+  constructor(o: PreviewService['o']) {
+    super(); this.o = o; this.relays = o.relays ?? new Relays({ range: null, host: '127.0.0.1' });
     o.runs.on('run:state', (r: RunRow) => { if (r?.purpose === 'preview') void this.onRun(r); });
   }
 
@@ -204,7 +226,7 @@ export class PreviewService extends EventEmitter {
           if (!list.length) { failed('aucune adresse valable pour joindre l\'application dans son conteneur'); return; }
           up ||= Date.now();
           let last: { code: number; why: string } | undefined;
-          for (const x of list) { const a = await this.answers({ host, ...x }); if (a === true) { await this.serve(gateId, runId, String(j.how ?? ''), { host, ...x }, cur); return; } last = a; }
+          for (const x of list) { const a = await this.answers({ host, ...x }); if (a === true) { await this.serveDocker(gateId, runId, String(j.how ?? ''), { host, ...x }, cur); return; } last = a; }
           // la VM refuse la commande (scripts d'avant la relecture sur Docker) ou n'a pas curl: attendre n'y changerait rien
           if (last?.code === 64) { failed(`la VM Docker ${host} refuse de relayer l'application (${last.why}) : ses scripts sont trop anciens. Relance l'étape « Scripts du moteur sur la machine » de son installation, puis « Relancer l'application »`); return; }
           if (last && /curl absent/.test(last.why)) { failed(`curl manque sur la VM Docker ${host} (le hub en a besoin pour joindre l'application) : installe-le (sudo apt-get install -y curl), puis « Relancer l'application »`); return; }
@@ -222,23 +244,65 @@ export class PreviewService extends EventEmitter {
     } finally { cur.polling = false; }
   }
 
+  /** Application qui répond dans son conteneur: publiée sur l'adresse de la VM si elle est réglée pour (lien direct), sinon
+   *  (ou si la VM n'y arrive pas) relayée par le hub. */
+  private async serveDocker(gateId: string, runId: string, how: string, dock: DockTarget, cur: Live) {
+    const mine = () => this.live.get(gateId) === cur && cur.info.runId === runId;
+    const addr = this.o.publishAddr?.(dock.host) ?? null;
+    if (!addr || !this.o.dockerPublish) { await this.serve(gateId, runId, how, dock, cur); return; }
+    let why: string;
+    try {
+      const p = await this.o.dockerPublish(dock.host, dock.container, dock.port);
+      if (!mine()) return;
+      const url = `http://${addr}:${p.port}`;
+      // le relais de la VM démarre: le lien n'est annoncé que quand il répond (vu du hub; sinon pare-feu de la VM, sans doute)
+      const t0 = Date.now(); let up = false;
+      while (!up && Date.now() - t0 < (this.o.publishWaitMs ?? 15_000) && mine()) {
+        up = await fetch(url, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(2000) }).then(() => true, () => false);
+        if (!up) await sleep(400);
+      }
+      if (!mine()) return;
+      if (!up) throw new Error(`le port ${p.port} de ${addr} ne répond pas depuis le hub (pare-feu de la VM ?)`);
+      this.dock.set(runId, dock); await this.guide(gateId).catch(() => null);
+      if (!mine()) return;
+      cur.info = { ...cur.info, state: 'ready', url, how, open: this.openPath(gateId), step: undefined, published: true, publishError: undefined,
+        where: 'docker', host: dock.host, container: dock.container };
+      this.o.log(`aperçu prêt pour la relecture (${how}, conteneur ${dock.container} sur ${dock.host}), publié sur la VM : ${url}`);
+      this.emit('change', gateId);
+      if (this.o.openBrowser && !cur.opened) { cur.opened = true; openInBrowser(url + cur.info.open); }
+      return;
+    } catch (e) { why = (e as Error).message.slice(0, 300); }
+    if (!mine()) return;
+    this.o.log(`aperçu: publication sur la VM ${dock.host} impossible (${why}), lien par le hub à la place`);
+    await this.serve(gateId, runId, how, dock, cur, why);
+  }
+
   /** cur: l'application que waitReady attendait. Relancée entre-temps (réponse tardive de l'ancienne): rien n'est servi, le
-   *  lien de la relecture reste celui de la nouvelle quand elle répondra. */
-  private async serve(gateId: string, runId: string, how: string, dock: DockTarget | null, cur: Live) {
+   *  lien de la relecture reste celui de la nouvelle quand elle répondra. publishError: la VM devait la publier, en vain. */
+  private async serve(gateId: string, runId: string, how: string, dock: DockTarget | null, cur: Live, publishError?: string) {
     const mine = () => this.live.get(gateId) === cur && cur.info.runId === runId;
     if (!mine()) return;
-    const server = createServer((req, res) => { void this.relay(gateId, runId, req, res); });
-    await new Promise<void>((res, rej) => { server.once('error', rej); server.listen(0, '127.0.0.1', () => res()); });
+    // publié (hub en conteneur): joignable par d'autres que toi, donc un secret dans le lien du hub, puis un cookie. Choisi
+    // avant l'ouverture du port: aucune requête n'arrive sans lui.
+    const lock = { key: this.relays.exposed ? randomBytes(18).toString('hex') : undefined, port: 0 };
+    const server = createServer((req, res) => { void this.relay(gateId, runId, req, res, lock); });
+    let port: number;
+    try { port = await this.relays.listen(server); lock.port = port; }
+    catch (e) {
+      if (mine()) { cur.info = { ...cur.info, state: 'failed', step: undefined, note: (e as Error).message }; this.emit('change', gateId); }
+      return;
+    }
     if (!mine()) { server.close(); return; }
     if (dock) this.dock.set(runId, dock); else this.dock.delete(runId);
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    cur.server = server; await this.guide(gateId).catch(() => null);
+    const url = this.relays.url(port);
+    cur.server = server; cur.port = port; cur.key = lock.key;
+    await this.guide(gateId).catch(() => null);
     if (!mine()) return;                                             // relancée pendant la lecture du guide: son relais est déjà fermé
-    cur.info = { ...cur.info, state: 'ready', url, how, open: this.openPath(gateId), step: undefined,
+    cur.info = { ...cur.info, state: 'ready', url, how, open: this.openPath(gateId), step: undefined, published: undefined, publishError,
       ...(dock ? { where: 'docker' as const, host: dock.host, container: dock.container } : { where: 'node' as const, container: undefined }) };
-    this.o.log(`aperçu prêt pour la relecture (${how}${dock ? `, conteneur ${dock.container} sur ${dock.host}` : cur.info.node ? `, sur ${cur.info.node}` : ''}): ${url}`);
+    this.o.log(`aperçu prêt pour la relecture (${how}${dock ? `, conteneur ${dock.container} sur ${dock.host}` : cur.info.node ? `, sur ${cur.info.node}` : ''}): ${this.relays.exposed ? `port ${port}` : url}`);
     this.emit('change', gateId);
-    if (this.o.openBrowser && !cur.opened) { cur.opened = true; openInBrowser(url + cur.info.open); }
+    if (this.o.openBrowser && !cur.opened && !cur.key) { cur.opened = true; openInBrowser(url + cur.info.open); }
   }
 
   /** Une requête du navigateur, envoyée à l'application de la branche: réponse lue, ou la raison de l'échec. Conteneur de la
@@ -250,13 +314,39 @@ export class PreviewService extends EventEmitter {
     return { p, err: p ? '' : (r.stderr || 'réponse illisible').trim().slice(0, 300) };
   }
 
-  private async relay(gateId: string, runId: string, req: IncomingMessage, res: ServerResponse) {
+  /** Relais publié: le lien du hub porte le secret (→ cookie, puis la même adresse sans lui); sans l'un ni l'autre, refusé.
+   *  false: la réponse est déjà envoyée. */
+  private admit(cur: { key?: string; port: number }, req: IncomingMessage, res: ServerResponse): boolean {
+    if (!cur.key) return true;
+    if (!cur.port) { this.deny(res); return false; }
+    const name = keyCookie(cur.port);
+    const c = String(req.headers.cookie ?? '').split(';').map(s => s.trim()).find(s => s.startsWith(`${name}=`))?.slice(name.length + 1);
+    let u: URL; try { u = new URL(req.url ?? '/', 'http://x'); } catch { res.writeHead(400).end(); return false; }
+    const k = u.searchParams.get(KEY_PARAM);
+    if (k !== null) {
+      if (!sameKey(k, cur.key)) { this.deny(res); return false; }
+      u.searchParams.delete(KEY_PARAM);
+      res.writeHead(302, { location: `${u.pathname}${u.search}`, 'set-cookie': `${name}=${cur.key}; Path=/; HttpOnly; SameSite=Lax`, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' }).end();
+      return false;
+    }
+    if (c && sameKey(c, cur.key)) return true;
+    this.deny(res); return false;
+  }
+  private deny(res: ServerResponse) {
+    res.writeHead(403, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+      .end('<!doctype html><meta charset="utf-8"><title>Accès refusé</title><p style="font:15px system-ui;margin:2em">Ouvre l\'application depuis le hub : bouton « Ouvrir l\'application » de la relecture.</p>');
+  }
+
+  private async relay(gateId: string, runId: string, req: IncomingMessage, res: ServerResponse, lock: { key?: string; port: number }) {
     try {
+      if (!this.admit(lock, req, res)) return;
       if (this.o.observer && await this.o.observer.handle(gateId, req, res)) return;
       const t0 = Date.now();
       const chunks: Buffer[] = []; let size = 0;
       for await (const c of req) { size += (c as Buffer).length; if (size > 8_000_000) { res.writeHead(413); res.end('requête trop grosse'); return; } chunks.push(c as Buffer); }
-      const headers = FWD_REQ.filter(k => typeof req.headers[k] === 'string').map(k => [k, req.headers[k] as string]);
+      const headers = FWD_REQ.filter(k => typeof req.headers[k] === 'string').map(k => [k, req.headers[k] as string])
+        .map(([k, v]) => (k === 'cookie' ? [k, v!.split(';').map(s => s.trim()).filter(s => s && !HUB_COOKIE.test(s)).join('; ')] : [k, v]))
+        .filter(([, v]) => v !== '');
       const body = Buffer.concat(chunks);
       const { p, err } = await this.fetchApp(runId, JSON.stringify({ method: req.method ?? 'GET', path: req.url ?? '/', headers, body: body.length ? body.toString('base64') : '' }));
       if (!p) {
@@ -296,9 +386,14 @@ export class PreviewService extends EventEmitter {
     return found;
   }
 
-  info(gateId: string): PreviewInfo | null {
+  /** reqHost: l'en-tête Host de la page du hub: le lien prend la même adresse quand les relais sont publiés. */
+  info(gateId: string, reqHost?: string): PreviewInfo | null {
     const g = this.o.db.get<{ preview_run: string | null; state: string }>('SELECT preview_run, state FROM gates WHERE id=?', gateId);
-    const cur = this.live.get(gateId); if (cur && (!g || cur.info.runId === g.preview_run)) return cur.info;   // relancée: l'ancienne ne compte plus
+    const cur = this.live.get(gateId);
+    if (cur && (!g || cur.info.runId === g.preview_run)) {                                                 // relancée: l'ancienne ne compte plus
+      if (cur.info.state !== 'ready' || !cur.port || !cur.key) return cur.info;
+      return { ...cur.info, url: this.relays.url(cur.port, reqHost), open: withKey(cur.info.open || '/', cur.key) };
+    }
     if (!g) return null;
     if (!g.preview_run) {
       // aucune application lancée: dire pourquoi (pas de serveur de test, preview: false…), pour que la relecture l'affiche

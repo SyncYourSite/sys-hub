@@ -35,6 +35,8 @@ const WHITELIST = [
   /^docker-(active|reap|stacks|status|allow|revoke|watch)$/, /^docker-stop [pr]_[a-z0-9]{6,40}$/, /^docker-log( [0-9]{1,4})?$/, /^docker-client-(key|config|status|remove)$/, /^docker-browser-start [pr]_[a-z0-9]{6,40} r_[a-z0-9]{6,40}$/, /^docker-browser-(pipe|stop) r_[a-z0-9]{6,40}$/, /^docker-browser-image$/,
   // relecture: relais HTTP vers l'application de la branche, dans un conteneur du hub sur la VM Docker
   /^docker-http [A-Za-z0-9][A-Za-z0-9_.-]{0,127} [1-9][0-9]{0,4}$/,
+  // …ou publiée sur l'adresse de la VM (réglage de la VM): un relais TCP dans un conteneur à côté, port choisi par Docker
+  /^docker-publish [A-Za-z0-9][A-Za-z0-9_.-]{0,127} [1-9][0-9]{0,4}$/,
   // conteneurs d'une machine depuis l'interface (bouton « Conteneurs »): liste, actions, redémarrage auto, journal
   /^docker-ps$/, /^docker-ctl (start|stop|restart|rm) [A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/,
   /^docker-policy [A-Za-z0-9][A-Za-z0-9_.-]{0,127} (no|always|unless-stopped|on-failure)$/, /^docker-clogs [A-Za-z0-9][A-Za-z0-9_.-]{0,127}( [0-9]{1,4})?$/,
@@ -47,7 +49,8 @@ export function assertCommand(cmd: string): void {
 /** Copie d'un projet supprimé (src/projectdel.ts): la supprimer (gros dépôt, espaces de travail avec node_modules, disque
  *  lent) peut durer plus que le délai du transport; la vérifier juste avant, une minute. Le hub donne les mêmes délais. */
 export const REPO_REMOVE_MS = 180_000; export const REPO_CHECK_MS = 60_000;
-const LONGER: [RegExp, number][] = [[/^repo-remove /, REPO_REMOVE_MS], [/^repo-check /, REPO_CHECK_MS]];
+const LONGER: [RegExp, number][] = [[/^repo-remove /, REPO_REMOVE_MS], [/^repo-check /, REPO_CHECK_MS],
+  [/^docker-publish /, 180_000]];   // la première fois, la VM télécharge l'image du relais (node:22-alpine)
 /** Délai d'une commande: celui du transport, au moins le sien pour celles qui durent plus. */
 export function timeoutFor(command: string, base: number): number {
   const x = LONGER.find(([re]) => re.test(command)); return x ? Math.max(base, x[1]) : base;

@@ -84,7 +84,7 @@ interface Opts {
   /** propriétaires actifs et dernières mesures du flux en direct (DockerHosts) */
   docker: { activeOwners(): string[]; live: Record<string, { stats: LiveStat[]; at: number }> };
   /** application de test d'une relecture (PreviewService.info) */
-  previews?: { info(gateId: string): { state: string; url?: string; open?: string } | null };
+  previews?: { info(gateId: string, reqHost?: string): { state: string; url?: string; open?: string } | null };
   /** flux du hub: un conteneur qui change (docker-live) ou une action (docker) périme la liste du serveur */
   bus?: EventEmitter; cacheMs?: number;
 }
@@ -118,7 +118,8 @@ export class ProjectApps {
   }
 
   /** Les apps d'un projet, dans l'ordre des réglages: serveur, mode, conteneurs, état, qui s'en sert, mesures en direct. */
-  async list(project: string, o: { fresh?: boolean } = {}): Promise<{ project: string; at: number; apps: AppView[] }> {
+  /** o.host: l'en-tête Host de la page du hub (liens des relectures, quand les relais sont publiés). */
+  async list(project: string, o: { fresh?: boolean; host?: string } = {}): Promise<{ project: string; at: number; apps: AppView[] }> {
     const conf = this.o.confOf(project); const nodes = this.o.nodes();
     const servers = [...new Set(conf.apps.map(a => a.server))];
     const snaps = new Map<string, Snap & { config?: boolean }>(await Promise.all(servers.map(async (s): Promise<[string, Snap & { config?: boolean }]> => {
@@ -130,7 +131,7 @@ export class ProjectApps {
     const active = new Set(this.o.docker.activeOwners());
     const repoOf = this.memo((owner: string) => !OWNER.test(owner) ? null
       : this.o.db.get<{ repo: string }>(`SELECT repo FROM ${owner.startsWith('p_') ? 'pipeline_runs' : 'runs'} WHERE id=?`, owner)?.repo ?? null);
-    const reviews = this.reviews(project);
+    const reviews = this.reviews(project, o.host);
     const out: AppView[] = [];
     for (const a of conf.apps) {
       const snap = snaps.get(a.server)!; const mode = conf.hosts.find(x => x.node === a.server)?.mode ?? null;
@@ -165,12 +166,12 @@ export class ProjectApps {
   private memo<T>(f: (k: string) => T) { const m = new Map<string, T>(); return (k: string) => { if (!m.has(k)) m.set(k, f(k)); return m.get(k)!; }; }
 
   /** Relectures du projet dont l'application de test est prête (URL du relais du hub). */
-  private reviews(project: string) {
+  private reviews(project: string, host?: string) {
     if (!this.o.previews) return [];
     const out: { url: string; gateId: string; prId: string }[] = [];
     for (const g of this.o.db.all<{ id: string; pipeline_run_id: string }>(`SELECT g.id, g.pipeline_run_id FROM gates g JOIN pipeline_runs p ON p.id=g.pipeline_run_id
         WHERE g.state='pending' AND g.preview_run IS NOT NULL AND p.repo=? ORDER BY g.created_at DESC`, project)) {
-      const i = this.o.previews.info(g.id);
+      const i = this.o.previews.info(g.id, host);
       if (i && i.state === 'ready' && i.url) out.push({ url: i.url + (i.open || '/'), gateId: g.id, prId: g.pipeline_run_id });
     }
     return out;

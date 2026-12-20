@@ -252,7 +252,7 @@ export function createServerFor(hub: Hub): Server {
         if (m === 'GET' && c === 'feed') return send(res, 200, runs.feed(b, Number(url.searchParams.get('after') ?? 0)));
         if (m === 'GET' && c === 'chain') return send(res, 200, runs.chain(b).map(id => chainEntry(runs.get(id)!)));
         if (m === 'GET' && c === 'artifacts' && d) { if (!/^[a-z0-9][a-z0-9._-]*$/.test(d)) throw bad('nom invalide'); const t = await runs.artifact(b, d); if (t === null) throw new HttpError(404, 'artefact absent'); return send(res, 200, { name: d, text: t }); }
-        if (c === 'browser' && m === 'POST') return send(res, 200, await hub.browsers.open(b));          // visionneuse en direct (port local relayé)
+        if (c === 'browser' && m === 'POST') return send(res, 200, await hub.browsers.open(b, req.headers.host));   // visionneuse en direct (port relayé)
         if (c === 'browser' && m === 'DELETE') { await hub.browsers.stopBrowser(b); return send(res, 200, { ok: true }); }
         if (m === 'POST') {
           if (c === 'cancel') { await runs.cancel(b); return send(res, 200, { ok: true }); }
@@ -369,9 +369,9 @@ export function createServerFor(hub: Hub): Server {
     if (a === 'vsweb' && b) {
       if (!hub.nodes().some(n => n.id === b)) throw new HttpError(404, 'machine inconnue');
       try {
-        if (m === 'GET' && !c) return send(res, 200, await hub.vscode.status(b));
-        if (m === 'POST' && c === 'install') { hub.vscode.install(b); return send(res, 202, await hub.vscode.status(b)); }
-        if (m === 'POST' && c === 'start') return send(res, 200, await hub.vscode.start(b));
+        if (m === 'GET' && !c) return send(res, 200, await hub.vscode.status(b, req.headers.host));
+        if (m === 'POST' && c === 'install') { hub.vscode.install(b); return send(res, 202, await hub.vscode.status(b, req.headers.host)); }
+        if (m === 'POST' && c === 'start') return send(res, 200, await hub.vscode.start(b, req.headers.host));
         if (m === 'POST' && c === 'stop') { await hub.vscode.stop(b); return send(res, 200, { ok: true }); }
         // à qui parle le chat Claude de VS Code: une session d'agent de cette machine, sinon l'agent de la machine (rôle)
         if (m === 'PUT' && c === 'focus') {
@@ -418,7 +418,7 @@ export function createServerFor(hub: Hub): Server {
     if (m === 'GET' && a === 'apps' && !b) {
       const p = String(url.searchParams.get('project') ?? '');
       if (!PROJECT_RE.test(p)) throw bad('projet invalide');
-      return send(res, 200, await apps.list(p, { fresh: url.searchParams.get('fresh') === '1' }));
+      return send(res, 200, await apps.list(p, { fresh: url.searchParams.get('fresh') === '1', host: req.headers.host }));
     }
     // ---- VM Docker partagée: conteneurs des agents, nettoyeur, accès des machines de dev ----
     if (a === 'docker') {
@@ -628,7 +628,8 @@ export function createServerFor(hub: Hub): Server {
           const str = (v: unknown) => v === undefined || v === null || v === '' ? undefined : String(v).trim();
           try {
             const r = hub.setup.editNode(b, { host: str(body.host), ssh_port: num(body.ssh_port), user: str(body.user), admin_user: str(body.admin_user),
-              caps: Array.isArray(body.caps) ? body.caps.map(String) : undefined, max_parallel: num(body.max_parallel) });
+              caps: Array.isArray(body.caps) ? body.caps.map(String) : undefined, max_parallel: num(body.max_parallel),
+              publish_previews: typeof body.publish_previews === 'boolean' ? body.publish_previews : undefined });
             return send(res, 200, { ...r, snapshot: hub.setup.snapshot(b) });
           } catch (e) { throw new HttpError(/session\(s\) tournent|installation en cours/.test((e as Error).message) ? 409 : 400, (e as Error).message); }
         }
@@ -739,7 +740,7 @@ export function createServerFor(hub: Hub): Server {
       // fixTarget: où repartirait une correction (null: « Demander une correction » est refusée, fixWhy dit pourquoi);
       // images: celles de la décision
       return send(res, 200, { id: g.id, pipelineRunId: g.pipeline_run_id, stepId: g.step_id, state: g.state, decision: g.decision, comment: g.comment, createdAt: g.created_at,
-        pipeline: pr?.pipeline, task: pr?.task, branch: pr?.branch, preview: hub.previews.info(b), guide: await hub.previews.guide(b).catch(() => null), observer: hub.observer.view(b),
+        pipeline: pr?.pipeline, task: pr?.task, branch: pr?.branch, preview: hub.previews.info(b, req.headers.host), guide: await hub.previews.guide(b).catch(() => null), observer: hub.observer.view(b),
         ...engine.fixInfo(b), images: engine.gateImages(g.images) });
     }
     if (m === 'POST' && a === 'gates' && b && c === 'preview') { try { return send(res, 200, { runId: await engine.restartPreview(b) }); } catch (e) { throw bad((e as Error).message); } }
@@ -814,7 +815,9 @@ export function createServerFor(hub: Hub): Server {
     if (!f || req.method !== 'GET') { res.writeHead(404, SEC); res.end('introuvable'); return; }
     const p = join(WEB, f);
     if (!existsSync(p)) { res.writeHead(404, SEC); res.end('introuvable'); return; }
-    res.writeHead(200, { ...SEC, 'Content-Type': MIME[extname(f)] ?? 'application/octet-stream', 'Cache-Control': 'no-store' });
+    // la page du hub affiche VS Code et le navigateur de test dans une iframe: à son adresse quand les relais sont publiés
+    const csp = hub.relays.exposed ? { 'Content-Security-Policy': SEC['Content-Security-Policy'].replace('http://127.0.0.1:*', hub.relays.frameSrc(req.headers.host)) } : {};
+    res.writeHead(200, { ...SEC, ...csp, 'Content-Type': MIME[extname(f)] ?? 'application/octet-stream', 'Cache-Control': 'no-store' });
     res.end(readFileSync(p));
   });
   // websockets: seulement l'écran d'Obsidian (service de docker compose); tout le reste est refusé

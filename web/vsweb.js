@@ -61,6 +61,8 @@ export function renderCodePage() {
           h('span', { id: 'vs-wf-state', class: 'muted vs-wfst' }),
           h('button', { class: 'ghost vs-fold', id: 'vs-fold', onclick: () => { v.fold = !v.fold; $('#vs-wf-box').classList.toggle('folded', v.fold); $('#vs-fold').textContent = v.fold ? 'Afficher' : 'Replier'; }, text: 'Replier' })),
         h('div', { class: 'vs-wfb', id: 'vs-steps' })),
+      // hub ouvert en http ailleurs que sur 127.0.0.1: VS Code non plus n'est pas une adresse « sûre » pour le navigateur
+      h('p', { class: 'hint vs-secure hidden', id: 'vs-secure' }),
       h('div', { class: 'vs-body' },
         h('div', { class: 'vs-frame', id: 'vs-frame' }),
         h('aside', { class: 'vs-side' },
@@ -85,6 +87,15 @@ function update() {
   $('#vs-stop').classList.toggle('hidden', !st || !st.running);
   $('#vs-tab').classList.toggle('hidden', !st || !st.running); if (st && st.url) $('#vs-tab').href = frameSrc(st, v.folder);
   for (const id of ['vs-install', 'vs-start', 'vs-stop']) $(`#${id}`).disabled = v.busy || !!(st && st.installing);
+  // les panneaux de VS Code (dont le chat Claude) ont besoin d'une adresse sûre: https, ou 127.0.0.1 / localhost
+  let origin = ''; try { origin = st && st.url ? new URL(st.url).origin : ''; } catch { /* adresse illisible */ }
+  const unsafe = origin && !window.isSecureContext && !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(origin);
+  const sec = $('#vs-secure'); sec.classList.toggle('hidden', !unsafe);
+  if (unsafe && sec.dataset.origin !== origin) {
+    sec.dataset.origin = origin;
+    fill(sec, `Chrome ne juge pas cette adresse sûre (http sans 127.0.0.1) : les panneaux de VS Code, dont le chat Claude, risquent de rester vides. Pour cette machine, ouvre chrome://flags/#unsafely-treat-insecure-origin-as-secure, ajoute `,
+      h('code', { text: origin }), ', choisis « Enabled », puis relance Chrome.');
+  }
   // VS Code lui-même (iframe gardée telle quelle tant que la machine et l'adresse ne changent pas)
   const frame = $('#vs-frame'); const want = st && st.running && st.url ? st.url : '';
   if (frame.dataset.url !== want) {
@@ -177,13 +188,16 @@ function renderFolders() {
   const runs = (S.state.runs || []).filter((r) => r.nodeId === v.node && !r.preview && (LIVE.includes(r.state) || r.state === 'done')).slice(0, 8);
   const seen = new Set(); const wts = [];
   for (const r of runs) { const o = r.wtOwner || r.id; if (!seen.has(o)) { seen.add(o); wts.push({ r, path: `${work}/.wt/${o}` }); } }
-  const sig = JSON.stringify([work, v.folder, repos, wts.map((w) => [w.path, w.r.state, w.r.stepId]), !!(st && st.running)]);
+  // branche par défaut de chaque dépôt, dite par la machine (sa santé: « bases »), celle de son clone
+  const n = (S.state.nodes || []).find((x) => x.id === v.node);
+  let bases = {}; try { bases = (typeof n?.last_health === 'string' ? JSON.parse(n.last_health) : n?.last_health || {}).bases || {}; } catch { /* santé illisible */ }
+  const sig = JSON.stringify([work, v.folder, repos, wts.map((w) => [w.path, w.r.state, w.r.stepId]), !!(st && st.running), bases]);
   if (el.dataset.sig === sig) return; el.dataset.sig = sig;
   if (!st || !st.running) { fill(el, h('div', { class: 'hint', text: 'Lance VS Code pour ouvrir un dossier.' })); return; }
   const row = (path, ico, title, sub) => h('button', { class: `vs-row${v.folder === path ? ' on' : ''}`, 'data-folder': path, title: path, onclick: () => openFolder(path) },
     icon(ico, 'xs'), h('span', { class: 'vs-t' }, h('b', { text: title }), sub ? h('span', { class: 'muted', text: sub }) : null));
   fill(el, row(work, 'box', 'Tous les dossiers', work),
-    repos.map((name) => row(`${work}/${name}`, 'repo', name, 'le projet (branche main)')),
+    repos.map((name) => row(`${work}/${name}`, 'repo', name, typeof bases[name] === 'string' ? `le dépôt (branche ${bases[name]})` : 'le dépôt')),
     wts.map(({ r, path }) => row(path, ROLE_ICON[r.role] || 'agent', `${r.stepId || r.role || 'session'} · ${r.branch || ''}`, `espace de travail de l'agent (${r.state === 'done' ? 'terminé' : 'en cours'})`)));
 }
 

@@ -402,7 +402,7 @@ export class SetupEngine extends EventEmitter {
 
   /** Modifie une machine. Adresse ou port changés: l'empreinte et toute l'installation sont à refaire (c'est peut-être
    *  une autre machine). Utilisateur des agents changé: à refaire depuis sa création. Le reste s'applique tout de suite. */
-  editNode(id: string, p: Partial<Omit<NewNode, 'id'>>): { node: NodeConf; reset: string | null } {
+  editNode(id: string, p: Partial<Omit<NewNode, 'id'>> & { publish_previews?: boolean }): { node: NodeConf; reset: string | null } {
     const cur = this.d.nodes().find(n => n.id === id); if (!cur) throw new Error('machine inconnue');
     const isLocal = !!cur.local;
     const next: NewNode = { id, host: p.host ?? cur.host, ssh_port: p.ssh_port ?? cur.ssh_port, user: p.user ?? cur.user, admin_user: p.admin_user ?? cur.admin_user,
@@ -414,6 +414,8 @@ export class SetupEngine extends EventEmitter {
     if ((moved || newUser) && this.busy(id)) throw new Error(`${this.busy(id)} session(s) tournent sur ${id} : attends qu'elles finissent (ou arrête-les) avant de changer son adresse ou son utilisateur`);
     if (this.running.has(id)) throw new Error('installation en cours sur cette machine : attends qu\'elle s\'arrête');
     const fields: Record<string, unknown> = { caps: next.caps, max_parallel: next.max_parallel ?? 2 };
+    // VM Docker: applications des relectures publiées sur son adresse (null: le champ est retiré, relais du hub)
+    if (p.publish_previews !== undefined) fields.publish_previews = p.publish_previews ? true : null;
     if (!isLocal) Object.assign(fields, { host: next.host, ssh_port: next.ssh_port ?? 22, user: next.user ?? 'agent', admin_user: next.admin_user });
     const oldTag = cur.host ? this.hostTag(cur) : null;
     updateNodeInYaml(this.d.brains, id, fields);
@@ -422,7 +424,7 @@ export class SetupEngine extends EventEmitter {
     if (moved) { reset = 'hostkey'; this.creds.delete(id); if (oldTag) this.forgetHostKey(oldTag, id); }
     else if (newUser) reset = 'user';
     if (reset) { this.reset(id, reset); this.d.setPaused(id, true); }
-    const was: Record<string, unknown> = { host: cur.host, ssh_port: cur.ssh_port ?? 22, user: cur.user ?? 'agent', admin_user: cur.admin_user, caps: cur.caps, max_parallel: cur.max_parallel };
+    const was: Record<string, unknown> = { host: cur.host, ssh_port: cur.ssh_port ?? 22, user: cur.user ?? 'agent', admin_user: cur.admin_user, caps: cur.caps, max_parallel: cur.max_parallel, publish_previews: cur.publish_previews ? true : null };
     const what = Object.keys(fields).filter(k => JSON.stringify(fields[k]) !== JSON.stringify(was[k])).join(', ') || 'rien de changé';
     this.d.log(id, 'info', `machine ${id} modifiée (${what})${reset ? ` : installation à refaire depuis « ${STEPS.find(s => s.id === reset)!.title} »` : ''}`);
     this.emit('change', id);

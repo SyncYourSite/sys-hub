@@ -91,6 +91,10 @@ case "${cmd:-}" in
     # relais HTTP de la relecture vers l'application de la branche, dans un conteneur du hub (requête JSON sur stdin)
     [[ "${a1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ && "${a2:-}" =~ ^[1-9][0-9]{0,4}$ ]] || bad
     exec "$HUB/bin/docker-host.sh" http "$a1" "$a2" ;;
+  docker-publish)
+    # VM réglée pour publier les applications des relectures: un relais publié sur un port choisi par Docker
+    [[ "${a1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ && "${a2:-}" =~ ^[1-9][0-9]{0,4}$ ]] || bad
+    exec "$HUB/bin/docker-host.sh" publish "$a1" "$a2" ;;
   docker-browser-image)
     [[ -z "${a1:-}" ]] || bad
     exec "$HUB/bin/docker-host.sh" browser-image ;;

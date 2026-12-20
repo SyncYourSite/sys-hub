@@ -323,7 +323,7 @@ Caddy keeps the address of the page, so the hub's protection against requests fr
 ## 9. Security notes
 
 - **The token opens everything.** Whoever has `HUB_TOKEN` can drive agents on all your machines. Treat it like a password: use a long random value, keep `.env` readable by you only, and never commit it (Git ignores `.env`). To change it, edit `.env`, run `docker compose up -d`, then enter the new token in the page.
-- **Ports:** the hub and the demo are published on `127.0.0.1` only. Docker publishes ports past host firewalls such as ufw or firewalld. With HTTPS, Caddy's 80 and 443 are the only public ports.
+- **Ports:** the hub, its relay ports ([section 10](#10-vs-code-review-apps-and-the-live-browser)) and the demo are published on `127.0.0.1` only. Docker publishes ports past host firewalls such as ufw or firewalld. With HTTPS, Caddy's 80 and 443 are the only public ports.
 - **The container:**
   - it runs as a user without rights (uid 1000), on a read-only filesystem;
   - it has no Linux capabilities, and `no-new-privileges` is on;
@@ -335,17 +335,25 @@ Caddy keeps the address of the page, so the hub's protection against requests fr
 - **Never mount the Docker socket** into the hub: it would give root access to the host. This is why Obsidian runs as its own service, which the hub does not control.
 - **The demo** has no token: keep its port on `127.0.0.1`.
 
-## 10. What does not work in a container yet
+## 10. VS Code, review apps and the live browser
 
-Some features open a link to `127.0.0.1` on a port of their own:
+Three features open on a port of their own, next to the hub's:
 
 - the app of a branch, with « Ouvrir l'application » during a review;
 - VS Code in the browser;
 - the live test browser.
 
-Obsidian does work in a container: it is the `obsidian` service (see [5](#5-day-to-day)).
+Each one gets its own address (its own port), never the hub's. The app written by the agents, or a VS Code extension, can therefore never read the hub's token. In a container, the hub takes these ports from `HUB_RELAY_PORTS` (default `8800-8819`, 200 ports at most), and Compose publishes them like the hub's port, on `127.0.0.1`. The links take the address you use for the hub: from http://127.0.0.1:8790 you get http://127.0.0.1:8801, from http://10.0.0.5:8790 you get http://10.0.0.5:8801.
 
-Inside a container, `127.0.0.1` is the container itself, so these links do not open from your browser. Everything else works, including workflows, agents, reviews and the setup wizard. If you need these features now, run the hub with Node directly, as described in the [README](../README.md#using-it-for-real).
+- **The same numbers inside and outside.** The hub builds the links from the port it listens on, so publish `8800-8819` as `8800-8819`. To change it, set `HUB_RELAY_PORTS` in `.env`, then run `docker compose up -d`.
+- **If you reach the hub from another computer** on your local network, publish these ports the same way as the hub's port. For example, set `HUB_RELAY_BIND=0.0.0.0` in `.env` (trusted network only), then run `docker compose up -d`. Open the ports in the server's firewall if it has one.
+- **Hub deployed by a platform (Dokploy, Portainer…) with its own copy of the compose file:** add the same two things to that copy, under the `hub` service: `HUB_RELAY_PORTS: "8800-8819"` in `environment`, and `- "8800-8819:8800-8819"` in `ports` (with the same address as the hub's port). Then redeploy.
+- **Each one has its own lock.** The app of a review needs the link from the review (a secret, then a cookie): without it, the page says to open it from the hub. VS Code checks its own token, and the live browser a per-browser token.
+- **Plain http on another computer:** Chrome only treats `https://`, `127.0.0.1` and `localhost` as secure addresses. VS Code's panels, including the Claude chat, need one. The VS Code page of the hub then gives you the address to add in `chrome://flags/#unsafely-treat-insecure-origin-as-secure` (one per machine).
+- **Behind HTTPS (Caddy, [section 8](#8-remote-access-over-https))** these three stay in plain http on their own ports: they do not work through Caddy yet.
+- **Review apps straight from the Docker VM (optional, per VM).** In Infrastructure, « Modifier » on the Docker VM, check « Publier les applications des relectures sur l'adresse de cette machine ». « Ouvrir l'application » then goes straight to `http://<VM address>:<port>`: a small relay container next to the app, published on a port Docker picks (usually 32768 to 60999), removed with the app when you decide. It is faster than the hub's relay and websockets work. The other side: during the review, any computer that reaches the VM opens the app without a token, and the page's errors are not recorded for the review. The hub checks the link before showing it; if the VM cannot publish it (scripts from before this setting, firewall), the link goes through the hub and the review says why. After an update, rerun « Scripts du moteur sur la machine » on the VM.
+
+Obsidian works in a container through the hub's own port: it is the `obsidian` service (see [5](#5-day-to-day)).
 
 The image has no browser (`playwright-core` is a development dependency). Only the demo uses it, to take real screenshots. Without it, the demo shows drawn screenshots instead.
 
@@ -364,4 +372,4 @@ The image has no browser (`playwright-core` is a development dependency). Only t
 | `ssh-add -l` in the container: "Could not open a connection" | The agent is not shared. Check `compose.override.yaml` and run `docker compose up -d` from a shell where `SSH_AUTH_SOCK` is set. |
 | `ssh-add -l` in the container: "Permission denied" | Linux: give uid 1000 access to the socket, with `setfacl` as shown in [4.2](#42-add-your-machines-the-setup-wizard). |
 | `git push` of the Brains fails | The hub's deploy key needs **write** access on the Brains repository (see [4.1](#41-your-brains-repository)). |
-| « Ouvrir l'application », VS Code or the live browser do not open | Not available in a container yet: see [section 10](#10-what-does-not-work-in-a-container-yet). |
+| « Ouvrir l'application », VS Code or the live browser do not open | Their ports (`8800-8819`) must be reachable from your browser, like the hub's port: see [section 10](#10-vs-code-review-apps-and-the-live-browser). « plus de port libre dans la plage »: close a VS Code, a review or a live browser, or widen `HUB_RELAY_PORTS`. |

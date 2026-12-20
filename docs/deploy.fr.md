@@ -323,7 +323,7 @@ Caddy garde l'adresse de la page, donc la protection du hub contre les requêtes
 ## 9. Sécurité
 
 - **Le jeton ouvre tout.** Qui a `HUB_TOKEN` peut piloter des agents sur toutes tes machines. Traite-le comme un mot de passe : une longue valeur aléatoire, un `.env` lisible par toi seul, et jamais de commit (Git ignore `.env`). Pour le changer, modifie `.env`, lance `docker compose up -d`, puis entre le nouveau jeton dans la page.
-- **Ports :** le hub et la démo ne sont publiés que sur `127.0.0.1`. Docker publie ses ports en passant outre les pare-feu de l'hôte, comme ufw ou firewalld. Avec HTTPS, les 80 et 443 de Caddy sont les seuls ports publics.
+- **Ports :** le hub, ses ports de relais ([section 10](#10-vs-code-lapplication-dune-relecture-et-le-navigateur-en-direct)) et la démo ne sont publiés que sur `127.0.0.1`. Docker publie ses ports en passant outre les pare-feu de l'hôte, comme ufw ou firewalld. Avec HTTPS, les 80 et 443 de Caddy sont les seuls ports publics.
 - **Le conteneur :**
   - il tourne avec un utilisateur sans droits (uid 1000), sur un système de fichiers en lecture seule ;
   - il n'a aucune capacité Linux, et `no-new-privileges` est activé ;
@@ -335,17 +335,25 @@ Caddy garde l'adresse de la page, donc la protection du hub contre les requêtes
 - **Ne monte jamais le socket Docker** dans le hub : ce serait un accès root à l'hôte. Obsidian tourne pour ça dans son propre service, que le hub ne pilote pas.
 - **La démo** n'a pas de jeton : garde son port sur `127.0.0.1`.
 
-## 10. Ce qui ne marche pas encore en conteneur
+## 10. VS Code, l'application d'une relecture et le navigateur en direct
 
-Certaines fonctions ouvrent un lien vers `127.0.0.1`, sur un port à elles :
+Trois fonctions s'ouvrent sur un port à elles, à côté de celui du hub :
 
 - l'application d'une branche, avec « Ouvrir l'application » pendant une relecture ;
 - VS Code dans le navigateur ;
 - le navigateur de test en direct.
 
-Obsidian, lui, marche en conteneur : c'est le service `obsidian` (voir [5](#5-au-quotidien)).
+Chacune a sa propre adresse (son port), jamais celle du hub. L'application écrite par les agents, ou une extension de VS Code, ne peut donc jamais lire le jeton du hub. En conteneur, le hub prend ces ports dans `HUB_RELAY_PORTS` (par défaut `8800-8819`, 200 ports au plus), et Compose les publie comme le port du hub, sur `127.0.0.1`. Les liens prennent l'adresse que tu utilises pour le hub : depuis http://127.0.0.1:8790, tu obtiens http://127.0.0.1:8801 ; depuis http://10.0.0.5:8790, http://10.0.0.5:8801.
 
-Dans un conteneur, `127.0.0.1` est le conteneur lui-même : ces liens ne s'ouvrent donc pas depuis ton navigateur. Tout le reste marche, y compris les workflows, les agents, les relectures et l'assistant d'installation. Si tu as besoin de ces fonctions maintenant, lance le hub directement avec Node, comme l'explique le [README](../README.fr.md#utiliser-pour-de-vrai).
+- **Les mêmes numéros dedans et dehors.** Le hub fait les liens avec le port sur lequel il écoute : publie donc `8800-8819` en `8800-8819`. Pour en changer, mets `HUB_RELAY_PORTS` dans `.env`, puis lance `docker compose up -d`.
+- **Si tu joins le hub depuis un autre ordinateur** de ton réseau local, publie ces ports de la même façon que le port du hub. Par exemple, mets `HUB_RELAY_BIND=0.0.0.0` dans `.env` (réseau de confiance seulement), puis lance `docker compose up -d`. Ouvre aussi ces ports dans le pare-feu du serveur, s'il en a un.
+- **Hub déployé par une plateforme (Dokploy, Portainer…) avec sa propre copie du fichier compose :** ajoute les deux mêmes choses dans cette copie, sous le service `hub` : `HUB_RELAY_PORTS: "8800-8819"` dans `environment`, et `- "8800-8819:8800-8819"` dans `ports` (avec la même adresse que le port du hub). Puis redéploie.
+- **Chacune a son propre verrou.** L'application d'une relecture demande le lien de la relecture (un secret, puis un cookie) : sans lui, la page dit de l'ouvrir depuis le hub. VS Code vérifie son propre jeton, et le navigateur en direct un jeton propre à chaque navigateur.
+- **En http simple depuis un autre ordinateur :** Chrome ne juge sûres que les adresses `https://`, `127.0.0.1` et `localhost`. Les panneaux de VS Code, dont le chat Claude, en ont besoin. La page VS Code du hub te donne alors l'adresse à ajouter dans `chrome://flags/#unsafely-treat-insecure-origin-as-secure` (une par machine).
+- **Derrière HTTPS (Caddy, [section 8](#8-accès-à-distance-en-https))**, ces trois fonctions restent en http simple sur leurs propres ports : elles ne passent pas encore par Caddy.
+- **L'application d'une relecture directement depuis la VM Docker (au choix, par VM).** Dans Infrastructure, « Modifier » sur la VM Docker, coche « Publier les applications des relectures sur l'adresse de cette machine ». « Ouvrir l'application » va alors directement à `http://<adresse de la VM>:<port>` : un petit conteneur relais à côté de l'application, publié sur un port choisi par Docker (en général entre 32768 et 60999), supprimé avec l'application quand tu décides. C'est plus rapide que le relais du hub, et les websockets marchent. En contrepartie, pendant la relecture, tout ordinateur qui joint la VM ouvre l'application sans jeton, et les erreurs de la page ne sont pas enregistrées pour la relecture. Le hub vérifie le lien avant de l'afficher ; si la VM n'arrive pas à la publier (scripts d'avant ce réglage, pare-feu), le lien passe par le hub et la relecture dit pourquoi. Après une mise à jour, relance « Scripts du moteur sur la machine » sur la VM.
+
+Obsidian marche en conteneur par le port du hub lui-même : c'est le service `obsidian` (voir [5](#5-au-quotidien)).
 
 L'image n'a pas de navigateur (`playwright-core` est une dépendance de développement). Seule la démo s'en sert, pour prendre de vraies captures. Sans lui, la démo montre des captures dessinées à la place.
 
@@ -364,4 +372,4 @@ L'image n'a pas de navigateur (`playwright-core` est une dépendance de dévelop
 | `ssh-add -l` dans le conteneur : « Could not open a connection » | L'agent n'est pas partagé. Vérifie `compose.override.yaml` et lance `docker compose up -d` depuis un shell où `SSH_AUTH_SOCK` est défini. |
 | `ssh-add -l` dans le conteneur : « Permission denied » | Linux : donne à l'uid 1000 l'accès au socket, avec `setfacl` comme en [4.2](#42-ajouter-tes-machines-avec-lassistant). |
 | Le `git push` des Brains échoue | La clé de déploiement du hub doit avoir l'accès en **écriture** sur le dépôt Brains (voir [4.1](#41-ton-dépôt-brains)). |
-| « Ouvrir l'application », VS Code ou le navigateur en direct ne s'ouvrent pas | Pas encore disponible en conteneur : vois la [section 10](#10-ce-qui-ne-marche-pas-encore-en-conteneur). |
+| « Ouvrir l'application », VS Code ou le navigateur en direct ne s'ouvrent pas | Leurs ports (`8800-8819`) doivent être joignables depuis ton navigateur, comme celui du hub : vois la [section 10](#10-vs-code-lapplication-dune-relecture-et-le-navigateur-en-direct). « plus de port libre dans la plage » : ferme un VS Code, une relecture ou un navigateur en direct, ou agrandis `HUB_RELAY_PORTS`. |

@@ -137,7 +137,7 @@ forced command carries the orders, and a single journal records everything.
 - **Screenshots in your feedback**: paste or drop images in a review comment, an answer or a message to an agent. The
   agent receives them as files it can open. A correction always goes back to an agent (the manager, for a team), and the
   task moves back to *In progress* at once.
-- **Review gates, with the app ready**: every review starts the branch's app in a container on the project's *Test & Host* Docker VM, with nothing to configure (`preview: false` turns it off). The review gives you its link, relayed by the hub to `127.0.0.1`, next to the checklist written by the agent. Then you approve or ask for changes.
+- **Review gates, with the app ready**: every review starts the branch's app in a container on the project's *Test & Host* Docker VM, with nothing to configure (`preview: false` turns it off). The review gives you its link, relayed by the hub on a port of its own (`127.0.0.1`, or the published relay ports in a container), next to the checklist written by the agent. Then you approve or ask for changes.
 - **An observer while you test**: through that link, the hub notes JavaScript errors, failed requests and your clicks (never what you type), with screenshots of the tab once you allow them. Each problem becomes a task in one click, with the page, the steps that led to it, the error and the screenshots. *Analyze with an agent* sends a Claude agent to find the cause in the code and complete the task. It uses your Claude usage, so it only runs when you click.
 - **Inbox and alerts**: one place lists everything that is waiting for you, grouped by task, in plain words.
 
@@ -239,9 +239,10 @@ flowchart TB
 | Secrets are masked | Detected secrets (API keys, tokens, private keys) are masked before anything is stored or displayed. |
 | Local by default | The hub refuses to listen outside `127.0.0.1` without `HUB_TOKEN`. VS Code and Obsidian are relayed with a per-session token. |
 | Narrow Docker access | A dev machine's key on the Docker VM can only run `docker system dial-stdio`, and the machine checks the VM fingerprint confirmed in the hub. The hub's key there only runs the whitelisted cleanup and browser commands. |
-| Review apps stay inside the VM | The branch's app runs in a container with no published port. The hub reaches it with a whitelisted `docker-http` command, only for containers it labelled. Compose files are cleaned first: no published port, bind mount, privileged mode, host network or other stack's container. |
+| Review apps stay inside the VM | The branch's app runs in a container with no published port. The hub reaches it with a whitelisted `docker-http` command, only for containers it labelled. A Docker VM can opt in to publishing review apps on its own address (a relay container on a port Docker picks, removed with the app): then they are reachable without a token from your network during the review. Compose files are cleaned first: no published port, bind mount, privileged mode, host network or other stack's container. |
 | The tested page is untrusted | Events and screenshots sent by the page under review are limited in size and rate, cleaned, kept as text or checked images, and never executed. What you type is never recorded. |
-| The live browser stays local | Its viewer listens only inside its container. The hub relays it to `127.0.0.1`, and each request carries a per-browser token. |
+| The live browser stays local | Its viewer listens only inside its container. The hub relays it on a port of its own (`127.0.0.1`, or the published relay ports in a container), and each request carries a per-browser token. |
+| Relays never share the hub's address | VS Code, a review's app and the live browser each open on their own port, so code written by agents never runs at the hub's address. In a container, a review's app also needs a secret from the hub's link (then a cookie). |
 | The Plane key stays on the hub | Stored with mode 600, never logged and never sent to the UI. Text coming from Plane is given to agents as quoted data, not as instructions. |
 
 ## Quick start (demo, no account needed)

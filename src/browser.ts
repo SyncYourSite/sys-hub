@@ -4,22 +4,29 @@
 //   et passe son nom à la machine de dev (run.sh y branche le serveur MCP « hubbrowser » par docker exec).
 // - La page de visionnage du conteneur n'écoute que son 127.0.0.1: le hub ouvre un port local (127.0.0.1 du Mac) et relaie
 //   chaque connexion par la commande « docker-browser-pipe » (clé du hub restreinte, aucune redirection de port ssh).
+// - Hub en conteneur (plage de relais publiée, src/relay.ts): un relais HTTP sur un port de la plage, devant ce tunnel. La
+//   page de visionnage n'accepte que l'hôte 127.0.0.1 et ne se laisse afficher que par 127.0.0.1: le relais lui présente
+//   cet hôte, et autorise la page du hub (même adresse, autre port) à l'afficher. Son jeton (?t=) reste exigé.
 // - Le conteneur porte le propriétaire du workflow: le nettoyeur de la VM le supprime avec le reste quand c'est fini.
 import { createServer, type Server, type Socket } from 'node:net';
+import { Agent, createServer as createHttpServer, request as httpRequest, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
+import { Relays, hostOf } from './relay.ts';
 import type { Db } from './db.ts';
 import type { Transport } from './transport.ts';
 import type { NodeConf, RunRow, TaskSpec } from './types.ts';
 import { StartLater, StartRefused } from './runs.ts';
 
 export interface BrowserRow { key: string; host: string; owner: string; container: string; token: string; created_at: number }
-interface Tunnel { server: Server; port: number; socks: Set<Socket>; idle: NodeJS.Timeout | null }
+/** front: le relais HTTP publié (plage de relais réglée), devant le tunnel; frontPort: son port. */
+interface Tunnel { server: Server; port: number; socks: Set<Socket>; idle: NodeJS.Timeout | null; front?: HttpServer; frontPort?: number; agent?: Agent }
 const OWNER = /^[pr]_[a-z0-9]{6,40}$/; const KEY = /^r_[a-z0-9]{6,40}$/;
 const IDLE_MS = 15 * 60_000;
 
 export class Browsers {
   private tunnels = new Map<string, Tunnel>();
-  private o: { db: Db; transport: Transport; nodes: () => NodeConf[]; log: (m: string) => void; retryMs?: number };
-  constructor(o: Browsers['o']) { this.o = o; }
+  private o: { db: Db; transport: Transport; nodes: () => NodeConf[]; log: (m: string) => void; retryMs?: number; relays?: Relays };
+  private relays: Relays;
+  constructor(o: Browsers['o']) { this.o = o; this.relays = o.relays ?? new Relays({ range: null, host: '127.0.0.1' }); }
 
   private hosts() { return this.o.nodes().filter(n => n.caps.includes('docker')); }
   /** Première session de la chaîne de reprises: une relance ou une réponse garde le même navigateur (et ses onglets). */
@@ -56,12 +63,28 @@ export class Browsers {
     return { ...t, browser_container: j.container };
   }
 
-  /** Adresse de la page de visionnage (port local relayé), pour l'iframe du hub. */
-  async open(runId: string): Promise<{ url: string; container: string; host: string }> {
+  /** Adresse de la page de visionnage (port relayé), pour l'iframe du hub. reqHost: l'en-tête Host de la page du hub. */
+  async open(runId: string, reqHost?: string): Promise<{ url: string; container: string; host: string }> {
     const b = this.row(runId); if (!b) throw new Error('cette session n\'a pas de navigateur de test');
     const host = this.o.nodes().find(n => n.id === b.host); if (!host) throw new Error(`VM Docker ${b.host} absente de la configuration`);
     const t = await this.tunnel(b.key, host);
-    return { url: `http://127.0.0.1:${t.port}/?t=${b.token}`, container: b.container, host: b.host };
+    return { url: `${this.relays.url(t.frontPort ?? t.port, reqHost)}/?t=${b.token}`, container: b.container, host: b.host };
+  }
+  /** Relais HTTP publié: la requête du navigateur vers la page de visionnage, avec l'hôte qu'elle attend (127.0.0.1); sa
+   *  réponse, avec la page du hub autorisée à l'afficher (frame-ancestors). Le flux en direct (SSE) passe sans attente. */
+  private forward(t: Tunnel, req: IncomingMessage, res: ServerResponse) {
+    const headers = { ...req.headers, host: `127.0.0.1:${t.port}` };
+    let done = false;
+    const up = httpRequest({ host: '127.0.0.1', port: t.port, method: req.method, path: req.url, headers, agent: t.agent }, (r) => {
+      const h = { ...r.headers };
+      const csp = h['content-security-policy'];
+      const me = hostOf(req.headers.host);
+      if (typeof csp === 'string') h['content-security-policy'] = csp.replace(/frame-ancestors[^;]*/i, `frame-ancestors http://${me}:* https://${me}:*`);
+      res.writeHead(r.statusCode ?? 502, h); r.on('end', () => { done = true; }); r.pipe(res);
+    });
+    up.on('error', (e) => { if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' }); res.end(`navigateur de test injoignable : ${e.message}`); });
+    res.on('close', () => { if (!done) up.destroy(); });                    // onglet fermé pendant le flux en direct
+    req.pipe(up);
   }
   async stopBrowser(runId: string): Promise<void> {
     const b = this.row(runId); if (!b) throw new Error('cette session n\'a pas de navigateur de test');
@@ -85,6 +108,13 @@ export class Browsers {
       child.stdin!.on('error', () => {}); child.stderr?.resume();
     });
     t.port = await new Promise<number>((ok, ko) => { t.server.once('error', ko); t.server.listen(0, '127.0.0.1', () => ok((t.server.address() as { port: number }).port)); });
+    if (this.relays.exposed) {
+      // quelques connexions gardées ouvertes vers le tunnel: chaque clic de « prendre la main » ne relance pas un relais ssh
+      t.agent = new Agent({ keepAlive: true, maxSockets: 8, timeout: 60_000 });
+      t.front = createHttpServer((req, res) => this.forward(t, req, res));
+      try { t.frontPort = await this.relays.listen(t.front); }
+      catch (e) { t.server.close(); t.agent.destroy(); throw e; }
+    }
     this.tunnels.set(key, t); this.touch(key, t);
     return t;
   }
@@ -98,6 +128,7 @@ export class Browsers {
     const t = this.tunnels.get(key); if (!t) return;
     this.tunnels.delete(key); if (t.idle) clearTimeout(t.idle);
     for (const s of t.socks) s.destroy(); t.server.close();
+    if (t.front) { t.front.closeAllConnections(); t.front.close(); } t.agent?.destroy();
   }
   stopAll() { for (const k of [...this.tunnels.keys()]) this.close(k); }
 }

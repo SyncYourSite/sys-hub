@@ -19,6 +19,9 @@
 #   clogs <c> [n]                  fin du journal d'un conteneur (docker logs, 200 ko au plus)
 #   http <conteneur> <port>        relais HTTP de la relecture (requête JSON sur stdin) vers l'application, dans un conteneur du hub, par son
 #                                  adresse sur le réseau Docker: rien n'est publié sur la VM
+#   publish <conteneur> <port>     VM réglée « publier les applications des relectures sur son adresse »: un petit relais TCP
+#                                  dans un conteneur à côté (même propriétaire, supprimé avec l'application), publié sur un
+#                                  port choisi par Docker. Sortie: {"port": <port sur la VM>, "container": <relais>}
 # Propriétaire d'un conteneur: l'étiquette syshub.owner, sinon le projet compose « hub-<propriétaire>[-…] » (le hub règle
 # COMPOSE_PROJECT_NAME pour chaque agent). Un conteneur sans propriétaire est un orphelin: la VM ne sert qu'aux agents, il
 # est supprimé aussi (étiquette syshub.keep=true pour garder un service à toi).
@@ -195,8 +198,40 @@ http_relay() {
   exec "$HUB/bin/http-relay.sh" "http://$ip:$port"
 }
 
+# Relais TCP du conteneur « publish »: chaque connexion reçue est reliée au port de l'application (T_HOST:T_PORT).
+FWD='const net=require("net");const h=process.env.T_HOST,p=+process.env.T_PORT;net.createServer((c)=>{const u=net.connect(p,h);const end=()=>{c.destroy();u.destroy()};c.on("error",end);u.on("error",end);c.on("close",end);u.on("close",end);c.pipe(u);u.pipe(c)}).listen(+process.env.PORT,process.env.HOST)'
+FWD_IMAGE=node:22-alpine
+publish_port() {
+  local ctr="$arg" port="$arg2" info owner net ip app pv name hp
+  [[ "$ctr" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || die "conteneur invalide"
+  [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || die "port invalide (1 à 65535)"
+  info=$(docker inspect --type container "$ctr" 2>/dev/null) || die "conteneur introuvable : $ctr"
+  owner=$(jq -r '.[0].Config.Labels["syshub.owner"] // ""' <<<"$info")
+  [[ "$owner" =~ $OWNER_RE ]] || die "conteneur sans propriétaire du hub (étiquette syshub.owner) : refusé"
+  [[ "$(jq -r '.[0].State.Status // ""' <<<"$info")" == running ]] || die "conteneur arrêté : $ctr"
+  read -r net ip < <(jq -r '[(.[0].NetworkSettings.Networks // {}) | to_entries[] | select((.value.IPAddress // "") != "")] | first // empty | "\(.key) \(.value.IPAddress)"' <<<"$info")
+  [[ "${net:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ && "${ip:-}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || die "conteneur sans adresse sur un réseau Docker : $ctr"
+  app=$(jq -r '.[0].Config.Labels["syshub.app"] // "app"' <<<"$info" | tr -cd 'A-Za-z0-9_.-' | cut -c1-64)
+  pv=$(jq -r '.[0].Config.Labels["syshub.preview"] // "oui"' <<<"$info" | tr -cd 'A-Za-z0-9_./-' | cut -c1-120)
+  name="syshub-pub-$(printf '%s' "$ctr:$port" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)"
+  if [[ "$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null)" != running ]]; then
+    docker rm -f "$name" >/dev/null 2>&1
+    docker image inspect "$FWD_IMAGE" >/dev/null 2>&1 || docker pull -q "$FWD_IMAGE" >/dev/null 2>"$D/publish.err" \
+      || die "image $FWD_IMAGE impossible à télécharger sur la VM : $(tail -c 300 "$D/publish.err" | tr '\n' ' ')"
+    docker run -d --name "$name" --label "syshub.owner=$owner" --label "syshub.app=$app" --label "syshub.preview=$pv" --label "syshub.publish=$ctr" \
+      --network "$net" -p "0.0.0.0::8080" --read-only --cap-drop ALL --security-opt no-new-privileges --memory 64m --pids-limit 64 --user node \
+      -e HOST=0.0.0.0 -e PORT=8080 -e "T_HOST=$ip" -e "T_PORT=$port" "$FWD_IMAGE" node -e "$FWD" >/dev/null 2>"$D/publish.err" \
+      || die "relais impossible à démarrer sur la VM : $(tail -c 300 "$D/publish.err" | tr '\n' ' ')"
+    log "application $ctr (port $port) publiée par $name pour $owner"
+  fi
+  hp=$(docker port "$name" 8080/tcp 2>/dev/null | sed -n 's/^0\.0\.0\.0:\([0-9][0-9]*\)$/\1/p' | head -1)
+  [[ "$hp" =~ ^[0-9]{1,5}$ ]] || die "port publié illisible pour $name"
+  jq -nc --argjson p "$hp" --arg c "$name" '{port:$p, container:$c}'
+}
+
 case "$cmd" in
   http) http_relay ;;
+  publish) publish_port ;;
   browser-image) build_image ;;
   browser-start) browser_start ;;
   browser-pipe)

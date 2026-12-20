@@ -1,7 +1,10 @@
 // VS Code dans le navigateur. Le serveur (openvscode-server) tourne sur une machine et n'écoute que son 127.0.0.1; le hub
-// ouvre un port local (127.0.0.1 du Mac) et relaie chaque connexion du navigateur par la commande « vscode-pipe » de
-// entry.sh: la clé du hub reste restreinte (aucune redirection de port ssh) et ne peut joindre que ce port-là.
+// ouvre un port de relais (src/relay.ts: 127.0.0.1, ou la plage publiée quand le hub tourne en conteneur) et relaie chaque
+// connexion du navigateur par la commande « vscode-pipe » de entry.sh: la clé du hub reste restreinte (aucune redirection
+// de port ssh) et ne peut joindre que ce port-là. VS Code garde sa propre adresse (son port), jamais celle du hub, et son
+// propre jeton (?tkn=).
 import { createServer, type Server, type Socket } from 'node:net';
+import { Relays } from './relay.ts';
 import type { NodeConf } from './types.ts';
 import type { Transport } from './transport.ts';
 
@@ -17,7 +20,7 @@ export interface VsFocus { run?: string; role?: string; step?: string; pipeline?
 /** repo: le projet choisi pour un workflow commun (tous les projets), sinon celui du workflow. */
 export interface VsRequest { kind: 'launch'; pipeline: string; task: string; skip?: string[]; repo?: string }
 export interface VsOptions {
-  transport: Transport; node: (id: string) => NodeConf | undefined; nodeIds: () => string[]; log: (m: string) => void; basePort?: number;
+  transport: Transport; node: (id: string) => NodeConf | undefined; nodeIds: () => string[]; log: (m: string) => void; basePort?: number; relays?: Relays;
   onRequest?: (node: string, r: VsRequest) => Promise<void> | void; pollMs?: number;
 }
 interface Tunnel { server: Server; port: number; socks: Set<Socket> }
@@ -30,7 +33,8 @@ export class VsCodes {
   private focuses = new Map<string, VsFocus>();
   private skips = new Map<string, string[]>();
   private live = new Set<string>(); private poller: NodeJS.Timeout | null = null; private polling = false;
-  constructor(o: VsOptions) { this.o = o; }
+  private relays: Relays;
+  constructor(o: VsOptions) { this.o = o; this.relays = o.relays ?? new Relays({ range: null, host: '127.0.0.1' }); }
 
   /** Étapes à sauter au prochain lancement d'un workflow depuis le chat Claude (choisies en haut de l'onglet VS Code). */
   setSkip(pipeline: string, skip: string[]): void {
@@ -74,14 +78,15 @@ export class VsCodes {
 
   private need(id: string): NodeConf { const n = this.o.node(id); if (!n) throw new Error('machine inconnue'); return n; }
 
-  async status(id: string): Promise<VsStatus> {
+  /** reqHost: l'en-tête Host de la page du hub (le lien prend la même adresse quand les relais sont publiés). */
+  async status(id: string, reqHost?: string): Promise<VsStatus> {
     const n = this.need(id); const base = { node: id, installing: this.installing.has(id), error: this.errors.get(id) };
     const r = await this.o.transport.exec(n, 'vscode-status').catch((e: Error) => ({ code: -1, stdout: '', stderr: e.message }));
     let j: { installed?: boolean; running?: boolean; version?: string; token?: string; work?: string; repos?: unknown; claude?: boolean } = {};
     try { if (r.code === 0) j = JSON.parse(r.stdout); } catch { /* état illisible */ }
     if (r.code !== 0) return { ...base, installed: false, running: false, error: base.error ?? (r.stderr.trim().split('\n').pop() || 'machine injoignable') };
     let url: string | undefined;
-    if (j.running && j.token && /^[a-f0-9]{16,128}$/.test(j.token)) url = `http://127.0.0.1:${(await this.tunnel(id)).port}/?tkn=${j.token}`;
+    if (j.running && j.token && /^[a-f0-9]{16,128}$/.test(j.token)) url = `${this.relays.url((await this.tunnel(id)).port, reqHost)}/?tkn=${j.token}`;
     else this.close(id);
     this.watch(id, !!url);
     const repos = Array.isArray(j.repos) ? j.repos.filter((x): x is string => typeof x === 'string' && /^[\w.-]+$/.test(x)) : [];
@@ -105,11 +110,11 @@ export class VsCodes {
     });
   }
 
-  async start(id: string): Promise<VsStatus> {
+  async start(id: string, reqHost?: string): Promise<VsStatus> {
     const r = await this.o.transport.exec(this.need(id), 'vscode-start');
     if (r.code !== 0) throw new Error(r.stderr.trim().split('\n').pop() || 'VS Code n\'a pas démarré');
     this.errors.delete(id); this.o.log(`VS Code sur ${id}: lancé`);
-    return this.status(id);
+    return this.status(id, reqHost);
   }
 
   async stop(id: string): Promise<void> {
@@ -118,7 +123,8 @@ export class VsCodes {
     this.o.log(`VS Code sur ${id}: arrêté`);
   }
 
-  /** Port local stable par machine (port du hub + 1, + 2…) pour que VS Code retrouve ses onglets d'une fois sur l'autre. */
+  /** Port stable par machine (port du hub + 1, + 2…, ou sa place dans la plage des relais) pour que VS Code retrouve ses
+   *  onglets d'une fois sur l'autre (ils sont gardés par adresse). */
   private async tunnel(id: string): Promise<Tunnel> {
     const cur = this.tunnels.get(id); if (cur) return cur;
     const socks = new Set<Socket>();
@@ -132,14 +138,7 @@ export class VsCodes {
       child.stdin!.on('error', () => {}); child.stderr?.resume();
     });
     const idx = Math.max(0, this.o.nodeIds().indexOf(id));
-    const want = this.o.basePort ? this.o.basePort + 1 + idx : 0;
-    const port = await new Promise<number>((ok, ko) => {
-      const listen = (p: number) => {
-        server.once('error', (e: NodeJS.ErrnoException) => { if (p !== 0 && e.code === 'EADDRINUSE') listen(0); else ko(e); });
-        server.listen(p, '127.0.0.1', () => ok((server.address() as { port: number }).port));
-      };
-      listen(want);
-    });
+    const port = await this.relays.listen(server, { index: idx, port: this.o.basePort ? this.o.basePort + 1 + idx : undefined });
     const t = { server, port, socks }; this.tunnels.set(id, t);
     return t;
   }
