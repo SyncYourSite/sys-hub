@@ -9,7 +9,11 @@
 //   apps:     [{ name: web, server: docker-vm }]       # chaque application (conteneur) sur son serveur
 //   sessions: { reuse: true }                          # un agent continue (en copie) sa session précédente du projet
 //   links:    [acme/mon-app-front]                     # dépôts liés (front d'un back…): chaque agent les a aussi, sur sa branche
+//   base:     v3                                       # branche de base du dépôt du projet (absente: sa branche par défaut)
+//   links:    [{ repo: acme/api, base: develop }]      # un dépôt lié avec sa propre branche de base
 //
+// Branche de base: les branches de travail en partent, la pull request de livraison la vise. Sans réglage: la branche
+// par défaut du dépôt sur GitHub (origin/HEAD sur les machines). Une tâche peut en choisir une autre, pour elle seule.
 // Effet sur les workflows du projet (moteur): une étape ne part que sur les serveurs de son équipe (si l'un d'eux a la
 // capacité demandée), une étape « équipe » prend le nombre de devs réglé ici, et les outils/MCP de l'équipe s'ajoutent à
 // ceux de l'étape (un MCP n'est ajouté que s'il est réellement installé sur le serveur choisi).
@@ -47,8 +51,17 @@ export interface ProjectConf {
    *  à côté du sien, sur la même branche de tâche (commit, push, fusion d'équipe et pull request sur chacun). name: le
    *  dossier sur les machines (le nom du dépôt), slug: propriétaire/nom sur GitHub. */
   links: ProjectLink[];
+  /** Branche de base du dépôt du projet ('' : sa branche par défaut sur GitHub). */
+  base: string;
 }
-export interface ProjectLink { name: string; slug: string }
+/** base: la branche de base de ce dépôt lié (absente: sa branche par défaut). */
+export interface ProjectLink { name: string; slug: string; base?: string }
+/** Un nom de branche de base valide (comme okBranch de gitview: ni « origin/… », ni « refs/… », ni HEAD, ni « .. »). */
+export const okBase = (b: string) => /^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$/.test(b) && !b.includes('..') && !b.includes('//') && !b.endsWith('/')
+  && !b.endsWith('.lock') && !b.includes('/.') && !b.endsWith('.') && !/^(origin|refs|remotes)\//.test(b) && !b.split('/').includes('HEAD');
+/** La branche de base réglée pour un dépôt du projet (le sien ou un dépôt lié); '' : sa branche par défaut. */
+export const baseOfRepo = (c: Pick<ProjectConf, 'project' | 'base' | 'links'> | null | undefined, repo: string) =>
+  !c ? '' : repo === c.project ? c.base : c.links.find(l => l.name === repo)?.base ?? '';
 /** propriétaire/nom d'un dépôt GitHub (le nom devient un dossier sur les machines: jamais « .. ») */
 export const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 export const MAX_LINKS = 5;
@@ -88,7 +101,7 @@ export function defaultConf(project: string, nodes: NodeConf[], roles?: Set<stri
     test: { servers: testServers, testers: 1, role: pick('qa', 'reviewer'), tools: [], mcp: [] },
     security: { enabled: true, servers: testServers, role: pick('security', 'reviewer', 'qa'), tools: [], mcp: [] },
     hosts: has('docker').map(node => ({ node, mode: 'test-host' as const })), apps: [],
-    sessions: { reuse: true }, links: [],
+    sessions: { reuse: true }, links: [], base: '',
   };
 }
 
@@ -104,8 +117,10 @@ export function readProjectConf(brains: string, project: string, nodes: NodeConf
   let y: any; try { y = parseYaml(readFileSync(f, 'utf8')) ?? {}; } catch { return d; }
   if (!y || typeof y !== 'object' || Array.isArray(y)) return d;          // une liste n'est pas des réglages
   const links = linksOf(y.links, project);
-  // seulement des dépôts liés (ajoutés avec le projet): l'équipe n'est pas réglée, ses valeurs par défaut restent en vigueur
-  if (Object.keys(y).every(k => k === 'links')) return { ...d, links };
+  const base = typeof y.base === 'string' && okBase(y.base.trim()) ? y.base.trim() : '';
+  // seulement des dépôts liés et la branche de base (ajoutés avec le projet): l'équipe n'est pas réglée, ses valeurs par
+  // défaut restent en vigueur
+  if (Object.keys(y).every(k => k === 'links' || k === 'base')) return { ...d, links, base };
   const g = (k: string) => (y[k] && typeof y[k] === 'object' ? y[k] : {});
   const dv = g('dev'), ts = g('test'), sc = g('security');
   return {
@@ -117,7 +132,7 @@ export function readProjectConf(brains: string, project: string, nodes: NodeConf
     apps: Array.isArray(y.apps) ? y.apps.filter((x: any) => x && x.name).map((x: any) => ({ name: String(x.name), server: String(x.server ?? '') })) : [],
     // absent (ancien fichier): oui; « sessions: false » ou un « non » écrit à la main (reuse: no, off, non, "false", 0): non
     sessions: { reuse: !isOff(y.sessions) && !isOff(g('sessions').reuse) },
-    links,
+    links, base,
   };
 }
 /** Les dépôts liés écrits dans team.yml (« propriétaire/nom », ou { repo: … }): les valides, sans doublon, jamais le projet. */
@@ -126,7 +141,8 @@ function linksOf(v: unknown, project: string): ProjectLink[] {
   for (const x of Array.isArray(v) ? v : []) {
     const slug = String((x && typeof x === 'object' ? (x as any).repo ?? (x as any).slug : x) ?? '').trim();
     const l = linkOf(slug); if (!l || l.name.toLowerCase() === project.toLowerCase() || out.some(o => o.name.toLowerCase() === l.name.toLowerCase())) continue;
-    out.push(l); if (out.length >= MAX_LINKS) break;
+    const b = x && typeof x === 'object' && typeof (x as any).base === 'string' ? (x as any).base.trim() : '';
+    out.push(b && okBase(b) ? { ...l, base: b } : l); if (out.length >= MAX_LINKS) break;
   }
   return out;
 }
@@ -141,7 +157,9 @@ export function validateLinks(v: unknown, project: string): { links: ProjectLink
     if (!l) { errors.push(`Dépôt lié « ${slug.slice(0, 80)} » : attendu propriétaire/nom (ex. acme/mon-app-front)`); continue; }
     if (l.name.toLowerCase() === project.toLowerCase()) { errors.push(`Dépôt lié « ${slug} » : c'est le dépôt du projet lui-même`); continue; }
     if (links.some(o => o.name.toLowerCase() === l.name.toLowerCase())) { errors.push(`Dépôt lié « ${slug} » : un autre dépôt lié porte déjà le nom ${l.name} (même dossier sur les machines)`); continue; }
-    links.push(l);
+    const b = String((x && typeof x === 'object' ? (x as any).base : '') ?? '').trim();
+    if (b && !okBase(b)) { errors.push(`Dépôt lié « ${slug} » : branche de base invalide « ${b.slice(0, 60)} »`); continue; }
+    links.push(b ? { ...l, base: b } : l);
   }
   if (links.length > MAX_LINKS) errors.push(`${MAX_LINKS} dépôts liés au plus`);
   return { links, errors };
@@ -154,10 +172,13 @@ export function writeProjectLinks(brains: string, project: string, links: Projec
   mkdirSync(join(f, '..'), { recursive: true });
   const doc = existsSync(f) ? parseDocument(readFileSync(f, 'utf8')) : parseDocument(`# Réglages du projet ${project}. Écrit par le hub.\n# links: dépôts liés (front, back…) que chaque agent reçoit à côté du dépôt du projet\n`);
   if (doc.errors.length || (doc.contents && !(doc.contents as any).items)) throw new Error(`projects/${project}/team.yml illisible : corrige-le d'abord`);
-  if (links.length) doc.set('links', links.map(l => l.slug)); else doc.delete('links');
+  if (links.length) doc.set('links', linksYaml(links)); else doc.delete('links');
   writeFileSync(`${f}.tmp`, String(doc)); renameSync(`${f}.tmp`, f);
   return `projects/${project}/team.yml`;
 }
+
+/** Les dépôts liés dans team.yml: « propriétaire/nom », ou { repo, base } quand une branche de base est réglée. */
+const linksYaml = (links: ProjectLink[]) => links.map(l => (l.base ? { repo: l.slug, base: l.base } : l.slug));
 
 /** Vérifie des réglages venus de l'interface. Renvoie la version propre, ou la liste des erreurs. */
 export function validateProjectConf(input: any, project: string, ctx: { nodes: NodeConf[]; roles: Set<string>; mcp: Set<string>; pipelines: string[] }): { conf?: ProjectConf; errors: string[] } {
@@ -212,8 +233,10 @@ export function validateProjectConf(input: any, project: string, ctx: { nodes: N
     }
   }
   const lk = validateLinks(i.links, project); errors.push(...lk.errors);
+  const baseBr = String(i.base ?? '').trim();
+  if (baseBr && !okBase(baseBr)) errors.push(`Branche de base : nom invalide « ${baseBr.slice(0, 60)} »`);
   if (errors.length) return { errors };
-  return { conf: { project, exists: true, workflow, dev, test, security, hosts, apps, sessions, links: lk.links }, errors };
+  return { conf: { project, exists: true, workflow, dev, test, security, hosts, apps, sessions, links: lk.links, base: baseBr }, errors };
 }
 
 export function writeProjectConf(brains: string, c: ProjectConf): string {
@@ -228,9 +251,10 @@ export function writeProjectConf(brains: string, c: ProjectConf): string {
     security: { enabled: c.security.enabled, ...g(c.security) },
     hosts: c.hosts, apps: c.apps,
     sessions: { reuse: c.sessions?.reuse !== false },
-    ...(c.links?.length ? { links: c.links.map(l => l.slug) } : {}),
+    ...(c.base ? { base: c.base } : {}),
+    ...(c.links?.length ? { links: linksYaml(c.links) } : {}),
   };
-  const text = `# Réglages du projet ${c.project} : son équipe et ses serveurs. Écrit par le hub (page « Réglages du projet »).\n# dev/test/security: serveurs, nombre d'agents, rôle, outils et MCP en plus · hosts: test-host (tests + conteneurs) ou host (conteneurs seulement)\n# sessions.reuse: un agent continue sa session précédente du projet (même machine, même rôle) au lieu de repartir de zéro\n# links: dépôts liés (front, back…) que chaque agent reçoit à côté du dépôt du projet, sur la même branche\n${stringify(body)}`;
+  const text = `# Réglages du projet ${c.project} : son équipe et ses serveurs. Écrit par le hub (page « Réglages du projet »).\n# dev/test/security: serveurs, nombre d'agents, rôle, outils et MCP en plus · hosts: test-host (tests + conteneurs) ou host (conteneurs seulement)\n# sessions.reuse: un agent continue sa session précédente du projet (même machine, même rôle) au lieu de repartir de zéro\n# links: dépôts liés (front, back…) que chaque agent reçoit à côté du dépôt du projet, sur la même branche\n# base: branche de base (les branches de travail en partent, la pull request la vise); absente: la branche par défaut du dépôt\n${stringify(body)}`;
   writeFileSync(`${f}.tmp`, text); renameSync(`${f}.tmp`, f);
   return `projects/${c.project}/team.yml`;
 }

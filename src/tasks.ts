@@ -15,7 +15,7 @@ import type { Db } from './db.ts';
 import { TASK_MAX, toWho, whoOf, type PipelineEngine } from './pipeline.ts';
 import type { RunManager } from './runs.ts';
 import type { RunRow, TaskSpec } from './types.ts';
-import { teamOfStep, PROJECT_RE, type ProjectConf } from './projectconf.ts';
+import { teamOfStep, PROJECT_RE, okBase, type ProjectConf } from './projectconf.ts';
 import { okBranch } from './gitview.ts';
 import { REQUEST_IMAGES, RUN_IMAGES, TASK_ATTACHMENTS, type ImageRef, type UploadRow, type Uploads } from './uploads.ts';
 
@@ -41,6 +41,8 @@ interface Row {
   position: number | null; created_at: number; updated_at: number; done_at: number | null;
   /** hub: écrite par un humain dans le hub; auto: carte d'un workflow lancé ailleurs; team: sous-tâche d'une équipe. */
   origin: string | null; deleted_at: number | null;
+  /** Branche de base choisie pour cette tâche seule (null: celle du projet): ses branches en partent, sa pull request la vise. */
+  base: string | null;
 }
 /** Champs réservés au hub (sous-tâches d'équipe, cartes automatiques): jamais repris d'une requête. */
 interface Internal { parentId?: string; teamRef?: string; branch?: string; assignee?: string; origin?: 'hub' | 'auto' | 'team' }
@@ -52,7 +54,8 @@ export interface TaskOpts {
   confOf: (project: string) => ProjectConf | null;
   /** Lance un workflow (id Brains « projet/fichier.yml ») sur une demande; renvoie l'id du lancement. images: identifiants
    *  d'uploads (pièces jointes et images des commentaires), donnés aux premiers agents. */
-  start: (pipeline: string, task: string, repo: string, branch?: string, images?: string[]) => Promise<string>;
+  /** base: la branche de base choisie pour la tâche (vide: celle du projet). */
+  start: (pipeline: string, task: string, repo: string, branch?: string, images?: string[], base?: string) => Promise<string>;
   /** Images envoyées par l'humain: pièces jointes des tâches, images des commentaires. */
   uploads?: Uploads;
   /** Identifiant Brains d'un workflow d'après son nom (cartes des workflows lancés ailleurs). */
@@ -153,7 +156,7 @@ export class TaskBoard extends EventEmitter {
     const attachments = att.map(a => ({ id: a.id, url: `/api/uploads/${a.id}`, name: a.name ?? 'image', type: a.mime, size: a.size, addedAt: a.added_at }));
     return {
       id: r.id, key: `${keyPrefix(r.project)}-${r.num}`, project: r.project, title: r.title, description: r.description ?? '', status: r.status,
-      priority: r.priority ?? 'none', parentId: r.parent_id, teamRef: r.team_ref, pipeline: r.pipeline, pipelineRunId: r.pipeline_run_id, branch: r.branch,
+      priority: r.priority ?? 'none', parentId: r.parent_id, teamRef: r.team_ref, pipeline: r.pipeline, pipelineRunId: r.pipeline_run_id, branch: r.branch, base: r.base ?? null,
       assignee: r.assignee, blocked: r.blocked, ext: r.ext_id ? { source: r.ext_source, id: r.ext_id, url: r.ext_url } : null,
       position: r.position ?? 0, createdAt: r.created_at, updatedAt: r.updated_at, doneAt: r.done_at, origin: r.origin ?? 'hub',
       children: kids.length ? { total: kids.length, done: kids.filter(k => k.status === 'done').length } : null,
@@ -209,7 +212,7 @@ export class TaskBoard extends EventEmitter {
   }
 
   /** by: « toi » pour une modification depuis l'interface, « hub » quand le hub la fait (pull request ouverte…). */
-  update(id: string, p: { title?: unknown; description?: unknown; status?: unknown; priority?: unknown; position?: unknown; branch?: unknown }, by: By = 'toi') {
+  update(id: string, p: { title?: unknown; description?: unknown; status?: unknown; priority?: unknown; position?: unknown; branch?: unknown; base?: unknown }, by: By = 'toi') {
     const r = this.need(id); const cols: Partial<Row> = {};
     if (p.title !== undefined) { const t = String(p.title).replace(/\s+/g, ' ').trim().slice(0, 200); if (!t) throw new Error('titre requis'); cols.title = t; }
     if (p.description !== undefined) cols.description = String(p.description).slice(0, 20_000);
@@ -217,6 +220,13 @@ export class TaskBoard extends EventEmitter {
     if (p.priority !== undefined) { if (!PRIORITIES.includes(String(p.priority))) throw new Error('priorité inconnue'); cols.priority = String(p.priority); }
     if (p.position !== undefined) { const n = Number(p.position); if (!Number.isFinite(n)) throw new Error('position invalide'); cols.position = n; }
     if (p.branch !== undefined) { const b = String(p.branch ?? '').trim(); if (b && !okBranch(b)) throw new Error('branche invalide'); cols.branch = b || null; }
+    // branche de base de cette tâche seule (vide: celle du projet); jamais sa propre branche de travail
+    if (p.base !== undefined) {
+      const b = String(p.base ?? '').trim(); if (b && !okBase(b)) throw new Error('branche de base invalide');
+      if (b && b === (cols.branch !== undefined ? cols.branch : r.branch)) throw new Error('la branche de base ne peut pas être la branche de la tâche');
+      if (b !== (r.base ?? '')) this.event(id, 'base', b ? `Branche de base : ${b}` : 'Branche de base : celle du projet', by);
+      cols.base = b || null;
+    }
     this.touch(id, cols, by);
     return this.get(id);
   }
@@ -324,7 +334,7 @@ export class TaskBoard extends EventEmitter {
     // le serveur (git refuserait de l'ouvrir une 2e fois), comme ses branches d'équipe <branche>-<tâche>.
     const mine = r.branch && !r.branch.startsWith('hub/') && okBranch(r.branch) ? r.branch : undefined;
     const own = mine && !this.db.get('SELECT 1 AS x FROM pipeline_runs WHERE repo=? AND branch=? LIMIT 1', r.project, mine) ? mine : undefined;
-    try { prId = await this.o.start(pipeline, text, r.project, own, images.length ? images : undefined); }
+    try { prId = await this.o.start(pipeline, text, r.project, own, images.length ? images : undefined, r.base ?? undefined); }
     finally { this.launching--; this.launchingIds.delete(id); }
     // chaque lancement reste à sa carte: un ancien (relancée depuis) ne crée jamais de carte « auto » ni ne change son statut
     for (const p of [r.pipeline_run_id, prId]) if (p) this.db.run('INSERT OR IGNORE INTO task_runs(pipeline_run_id, task_id, created_at) VALUES(?,?,?)', p, id, Date.now());

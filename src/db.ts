@@ -111,6 +111,9 @@ const MIGRATIONS: [table: string, column: string, ddl: string][] = [
   // images arrivées à une étape qui ne les regarde pas (script, relecture): elles attendent sa fin ou ta décision, puis
   // partent vers l'étape suivante, jusqu'au premier agent. JSON { étape: [identifiants d'uploads] }
   ['pipeline_runs', 'carry', 'TEXT'],
+  // branche de base choisie pour ce lancement (une tâche peut en choisir une autre que celle du projet); vide: celle du projet
+  ['pipeline_runs', 'base', 'TEXT'],
+  ['tasks', 'base', 'TEXT'],
 ];
 
 export class Db {

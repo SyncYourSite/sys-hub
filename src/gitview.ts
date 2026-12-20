@@ -18,7 +18,11 @@ export interface GitBranch { name: string; local: boolean; remote: boolean; sha:
 /** pushed: le commit est sur origin. nodes: pas encore poussé, les serveurs qui l'ont. */
 export interface GitCommit { sha: string; parents: string[]; author: string; at: number; subject: string; pushed: boolean; nodes?: string[] }
 /** node: le serveur de référence; nodes: les serveurs lus (leurs arbres fusionnés). */
-export interface GitGraph { node: string; nodes: string[]; base: string; warn: string | null; branches: GitBranch[]; commits: GitCommit[]; at: number }
+export interface GitGraph { node: string; nodes: string[]; base: string; warn: string | null; branches: GitBranch[]; commits: GitCommit[]; at: number;
+  /** La branche par défaut du dépôt sur origin (« origin/dev »), quand git.sh la dit. */
+  default?: string }
+/** Les branches d'origin d'un dépôt et sa branche par défaut (choix de la branche de base). */
+export interface BranchList { repo: string; node: string; default: string | null; branches: string[]; warn: string | null }
 
 const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$/;
 /** Un nom de branche que Git accepte (et sans option ni remontée de dossier), qui ne masque aucune référence: pas de
@@ -36,7 +40,7 @@ interface LocalTip extends Tip { ahead: number; behind: number }
 /** Ce qu'un serveur a répondu. unpushed: « #unpushed » de git.sh tel quel (null avec un ancien git.sh); origin: « #origin »,
  *  les commits de l'arbre où pointe une branche d'origin, toutes (null avec un ancien git.sh); un: les commits de l'arbre
  *  pas encore poussés (unpushedOf), d'où vient aussi l'avance d'une branche absente d'origin (aheadIn). */
-interface RawGraph { base: string; warn: string | null; fetched: number | null; names: string[]; locals: Map<string, LocalTip>; remotes: Map<string, Tip>; commits: Omit<GitCommit, 'pushed'>[];
+interface RawGraph { base: string; def?: string; warn: string | null; fetched: number | null; names: string[]; locals: Map<string, LocalTip>; remotes: Map<string, Tip>; commits: Omit<GitCommit, 'pushed'>[];
   unpushed: Set<string> | null; origin: Set<string> | null; un: Set<string> }
 // au plus ce nombre de commits dans l'arbre, comme git.sh (git log -n 160): plusieurs serveurs fusionnés n'en font pas plus
 const COMMITS_MAX = 160;
@@ -46,12 +50,13 @@ const UNPUSHED_MAX = 500;
 const GRAPH_WAIT_MS = 40_000;
 
 function parseRaw(out: string): RawGraph {
-  let section = ''; let base = 'origin/main'; let warn: string | null = null; let fetched: number | null = null;
+  let section = ''; let base = 'origin/main'; let def: string | undefined; let warn: string | null = null; let fetched: number | null = null;
   const names: string[] = []; const locals = new Map<string, LocalTip>(); const remotes = new Map<string, Tip>();
   const commits: RawGraph['commits'] = []; let unpushed: Set<string> | null = null; let origin: Set<string> | null = null;
   for (const line of out.split('\n')) {
     if (!line) continue;
     if (line.startsWith('#base ')) { base = line.slice(6).trim(); continue; }
+    if (line.startsWith('#default ')) { def = line.slice(9).trim(); continue; }
     if (line.startsWith('#warn ')) { warn = line.slice(6).trim(); continue; }
     if (line.startsWith('#fetched ')) { const t = Number(line.slice(9)); if (Number.isFinite(t) && t > 0) fetched = t * 1000; continue; }
     if (line === '#branches' || line === '#commits' || line === '#unpushed' || line === '#origin') {
@@ -73,7 +78,7 @@ function parseRaw(out: string): RawGraph {
       commits.push({ sha: f[0]!, parents: f[1] ? f[1].split(' ').filter(Boolean) : [], author: f[2]!, at: Number(f[3]) * 1000, subject: f.slice(4).join('\t') });
     }
   }
-  const r: RawGraph = { base, warn, fetched, names, locals, remotes, commits, unpushed, origin, un: new Set() };
+  const r: RawGraph = { base, ...(def ? { def } : {}), warn, fetched, names, locals, remotes, commits, unpushed, origin, un: new Set() };
   r.un = unpushedOf(r);
   // ↑n / ↓n de git.sh (git rev-list): comptés en trop quand les dates des commits ne suivent pas l'histoire (git s'arrête
   // avant d'atteindre un vieux commit daté plus tard, comme pour #unpushed). Recomptés dans l'arbre quand il contient
@@ -192,7 +197,8 @@ function combine(parts: { node: string; raw: RawGraph }[], extra: string[] = [])
     return on ? { ...c, pushed: false, nodes: on } : { ...c, pushed: true };
   });
   const warns = [...parts.filter(p => p.raw.warn).map(p => (multi ? `${p.node} : ${p.raw.warn}` : p.raw.warn!)), ...extra];
-  return { node: first.node, nodes: parts.map(p => p.node), base: first.raw.base, warn: warns.length ? warns.join('\n') : null, branches, commits };
+  const def = parts.find(p => p.raw.def)?.raw.def;
+  return { node: first.node, nodes: parts.map(p => p.node), base: first.raw.base, ...(def ? { default: def } : {}), warn: warns.length ? warns.join('\n') : null, branches, commits };
 }
 
 /** Sortie de « git.sh graph » d'un serveur → branches (locales et origin fusionnées par nom) et commits (poussés ou non). */
@@ -215,7 +221,12 @@ export function parseDiff(out: string) {
 }
 
 /** waitMs: délai d'un serveur parmi plusieurs pour son arbre (GRAPH_WAIT_MS; plus court dans les tests) */
-interface Opts { transport: Transport; nodes: () => NodeConf[]; db: Db; log: (m: string) => void; devServers: (project: string) => string[]; waitMs?: number }
+/** baseOf: la branche de base réglée pour un dépôt du projet (le sien ou un dépôt lié); '' : sa branche par défaut (la
+ *  machine la prend: origin/HEAD). */
+interface Opts { transport: Transport; nodes: () => NodeConf[]; db: Db; log: (m: string) => void; devServers: (project: string) => string[]; waitMs?: number;
+  baseOf?: (project: string, repo: string) => string }
+/** git.sh: la branche de base demandée n'est pas sur origin pour ce dépôt */
+const NO_BASE = /branche de base .* absente d'origin/;
 
 // « branche X absente de ce serveur » (push), « dépôt X absent de ce serveur »: essayer le serveur suivant qui peut l'avoir
 const ABSENT = /absente? de ce serveur|sans commit à elle sur ce serveur/;
@@ -272,8 +283,11 @@ export class GitView {
     return r.stdout;
   }
   /** L'arbre d'un serveur. wait: au-delà, « ne répond pas » (plusieurs serveurs: les autres ne l'attendent pas). */
+  /** « dépôt branche [base] »: la branche de base réglée s'ajoute en dernier (un ancien git.sh l'ignore). */
+  private base(project: string, repo = project): string { const b = this.o.baseOf?.(project, repo) ?? ''; return b && okBranch(b) ? b : ''; }
   private async read(n: NodeConf, project: string, wait = 0): Promise<RawGraph> {
-    const p = this.exec(n, `git-graph ${project}`).then(parseRaw);
+    const b = this.base(project);
+    const p = this.exec(n, `git-graph ${project}${b ? ` ${b}` : ''}`).then(parseRaw);
     if (!wait) return p;
     let t: NodeJS.Timeout | undefined;
     const late = new Promise<never>((_, rej) => { t = setTimeout(() => rej(new Error(`pas de réponse en ${wait / 1000} s`)), wait); t.unref?.(); });
@@ -320,19 +334,37 @@ export class GitView {
     for (const n of this.sources(project).read) add(n.id);
     return { list, asked, ahead: new Set(ahead) };
   }
+  /** Les branches d'origin d'un dépôt (le projet ou un de ses dépôts liés) et sa branche par défaut, lues sur un serveur
+   *  qui l'a (après un fetch): le choix de la branche de base. */
+  async branches(repo: string): Promise<BranchList> {
+    const n = this.nodeFor(repo);
+    const out = await this.exec(n, `git-branches ${repo}`);
+    let def: string | null = null; let warn: string | null = null; const list: string[] = [];
+    for (const l of out.split('\n')) {
+      if (l.startsWith('#default ')) { const b = l.slice(9).trim(); if (okBranch(b)) def = b; continue; }
+      if (l.startsWith('#warn ')) { warn = l.slice(6).trim(); continue; }
+      const b = l.trim(); if (b && okBranch(b) && !list.includes(b)) list.push(b);
+    }
+    return { repo, node: n.id, default: def, branches: list.slice(0, 1000), warn };
+  }
   /** Changements d'une branche. nodeId: le serveur de la copie demandée (sa copie locale peut être en avance sur origin);
    *  s'il ne l'a pas ou ne répond pas, un serveur qui l'a en local, puis la référence (qui lit aussi origin). */
-  async diff(project: string, branch: string, nodeId?: string | null) {
+  private args(base: string) { return base && okBranch(base) ? ` ${base}` : ''; }
+  /** base: comparée à cette branche (celle de la tâche); sinon la branche de base du projet. */
+  async diff(project: string, branch: string, nodeId?: string | null, base?: string | null) {
     if (!okBranch(branch)) throw new Error('branche invalide');
     const ref = this.nodeFor(project); const errs = new Map<string, Error>();
     for (const n of this.candidates(project, branch, nodeId).list) {
-      try { return { node: n.id, branch, ...parseDiff(await this.exec(n, `git-diff ${project} ${branch}`)) }; } catch (e) { errs.set(n.id, e as Error); }
+      try { return { node: n.id, branch, ...parseDiff(await this.exec(n, `git-diff ${project} ${branch}${this.args(base ?? this.base(project))}`)) }; } catch (e) { errs.set(n.id, e as Error); }
     }
     throw errs.get(ref.id) ?? [...errs.values()][0] ?? new Error('aucun serveur d\'agents');
   }
-  async createBranch(project: string, branch: string) {
+  /** base: créée depuis cette branche (celle de la tâche); sinon depuis la branche de base du projet. */
+  async createBranch(project: string, branch: string, base?: string | null) {
     if (!okBranch(branch) || /^(main|master|HEAD)$/.test(branch)) throw new Error('nom de branche invalide');
-    const n = this.nodeFor(project); await this.exec(n, `git-branch ${project} ${branch}`);
+    const from = base || this.base(project);
+    if (from && branch === from) throw new Error('c\'est la branche de base : choisis un autre nom');
+    const n = this.nodeFor(project); await this.exec(n, `git-branch ${project} ${branch}${this.args(from)}`);
     this.invalidate(project); this.o.log(`branche ${branch} créée sur ${n.id} (${project})`);
     return { node: n.id, branch };
   }
@@ -342,7 +374,7 @@ export class GitView {
    *  - rien à pousser d'ici (git.sh: « changed »: false, déjà sur origin): le serveur demandé le dit (upToDate), sans
    *    pousser la copie d'un autre; sans serveur demandé, la copie suivante que l'arbre dit en avance (arbre périmé);
    *  - ancien git.sh (sans « changed »): le premier push réussi fait foi. */
-  async push(project: string, branch: string, nodeId?: string | null): Promise<{ node: string; branch: string; pushed: true; upToDate?: true }> {
+  async push(project: string, branch: string, nodeId?: string | null, owner = project): Promise<{ node: string; branch: string; pushed: true; upToDate?: true }> {
     if (/^(main|master)$/.test(branch)) throw new Error('pas de push direct sur main : ouvre une pull request');
     if (!okBranch(branch)) throw new Error('nom de branche refusé par le hub (lettres, chiffres et « . _ / - », ni origin/…, ni HEAD) : pousse-la depuis le serveur');
     const { list, asked, ahead } = this.candidates(project, branch, nodeId);
@@ -350,7 +382,7 @@ export class GitView {
     for (const n of list) {
       if (same && !ahead.has(n.id)) continue;
       let out: string;
-      try { out = await this.exec(n, `git-push ${project} ${branch}`); } catch (e) {
+      try { out = await this.exec(n, `git-push ${project} ${branch}${this.args(this.base(owner, project))}`); } catch (e) {
         const err = e as Error;
         if (ABSENT.test(err.message)) { first ??= err; tried.push(n.id); continue; }
         // une copie déjà sur origin, puis celle d'un autre serveur qui ne passe pas: les deux sont dites
@@ -365,11 +397,13 @@ export class GitView {
     if (same) { this.invalidate(project); this.o.log(`branche ${branch} déjà à jour sur origin depuis ${same} (${project})`); return { node: same, branch, pushed: true, upToDate: true }; }
     throw tried.length > 1 ? new Error(`branche ${branch} absente des serveurs ${tried.join(', ')} : rien à pousser`) : (first ?? new Error('aucun serveur d\'agents'));
   }
-  async pr(project: string, branch: string, title: string, body: string) {
+  /** La pull request vise la branche de base: base (celle de la tâche), sinon celle réglée pour ce dépôt (owner: le projet
+   *  dont c'est un dépôt lié), sinon la branche par défaut du dépôt. */
+  async pr(project: string, branch: string, title: string, body: string, base?: string | null, owner = project) {
     if (!okBranch(branch)) throw new Error('branche invalide');
     const t = cut(String(title ?? '').replace(/\s+/g, ' ').trim(), 240); if (!t) throw new Error('titre requis');
     const n = this.nodeFor(project);
-    const out = await this.exec(n, `git-pr ${project} ${branch}`, JSON.stringify({ title: t, body: cut(String(body ?? ''), 16_000) }));
+    const out = await this.exec(n, `git-pr ${project} ${branch}${this.args(base || this.base(owner, project))}`, JSON.stringify({ title: t, body: cut(String(body ?? ''), 16_000) }));
     const url = /https?:\/\/\S+\/pull\/\d+/.exec(out)?.[0] ?? null;
     this.o.log(`pull request ${url ?? ''} ouverte pour ${branch} (${project})`.replace('  ', ' '));
     return { node: n.id, branch, url };
@@ -381,7 +415,7 @@ export class GitView {
     const res: RepoOutcome[] = [];
     let main: Awaited<ReturnType<GitView['push']>> | null = null; let mainErr: Error | null = null;
     for (const repo of [project, ...links]) {
-      try { const r = await this.push(repo, branch, nodeId); if (repo === project) main = r; res.push({ repo, pushed: true, node: r.node, ...(r.upToDate ? { upToDate: true } : {}) }); }
+      try { const r = await this.push(repo, branch, nodeId, project); if (repo === project) main = r; res.push({ repo, pushed: true, node: r.node, ...(r.upToDate ? { upToDate: true } : {}) }); }
       catch (e) { const m = (e as Error).message; if (repo === project) mainErr = e as Error; res.push(NOTHING.test(m) ? { repo, skipped: true, reason: m } : { repo, error: m }); }
     }
     if (!links.length) { if (mainErr) throw mainErr; return main!; }
@@ -390,11 +424,13 @@ export class GitView {
   }
   /** Pull request de la branche dans le dépôt du projet et dans chaque dépôt lié qui a la branche. Une pull request déjà
    *  ouverte est donnée avec son adresse; un dépôt sans changement sur cette branche est passé. */
-  async prAll(project: string, links: string[], branch: string, title: string, body: string) {
-    if (!links.length) return this.pr(project, branch, title, body);
+  async prAll(project: string, links: string[], branch: string, title: string, body: string, base?: string | null) {
+    if (!links.length) return this.pr(project, branch, title, body, base);
     const res: RepoOutcome[] = []; let first: Error | null = null;
     for (const repo of [project, ...links]) {
-      try { const r = await this.pr(repo, branch, title, body); res.push({ repo, url: r.url, node: r.node }); }
+      // la base de la tâche vaut pour chaque dépôt qui a cette branche; un dépôt lié qui ne l'a pas: sa propre base
+      const pr = (b?: string | null) => this.pr(repo, branch, title, body, b, project);
+      try { const r = await pr(base).catch(e => (repo !== project && base && NO_BASE.test((e as Error).message) ? pr(null) : Promise.reject(e))); res.push({ repo, url: r.url, node: r.node }); }
       catch (e) {
         const m = (e as Error).message; first ??= e as Error;
         const url = /https?:\/\/\S+\/pull\/\d+/.exec(m)?.[0];

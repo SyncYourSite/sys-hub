@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # Git d'un projet, vu depuis le clone principal de ce serveur ($WORK/<dépôt>), pour l'arbre Git du hub:
-#   graph  <dépôt>            branches (locales et origin) et derniers commits, après un fetch; ce qui est sur origin ou pas
-#   diff   <dépôt> <branche>  fichiers changés et patch de la branche par rapport à main
-#   branch <dépôt> <branche>  crée la branche depuis origin/main et la pousse (nouvelle fonctionnalité liée à une tâche)
-#   push   <dépôt> <branche>  pousse la branche (jamais main/master: ça passe par une pull request ou « ship »); dit si
-#                             quelque chose est parti d'ici (« changed »), jamais de push forcé
-#   pr     <dépôt> <branche>  ouvre une pull request avec gh (titre et texte lus en JSON sur stdin)
-# Les arguments sont vérifiés par entry.sh puis encore ici. Aucune commande libre: seulement ces cinq-là.
+#   graph    <dépôt>            branches (locales et origin) et derniers commits, après un fetch; ce qui est sur origin ou pas
+#   branches <dépôt>            les branches d'origin (après un fetch) et la branche par défaut du dépôt (#default)
+#   diff     <dépôt> <branche>  fichiers changés et patch de la branche par rapport à la branche de base
+#   branch   <dépôt> <branche>  crée la branche depuis la branche de base et la pousse (nouvelle fonctionnalité d'une tâche)
+#   push     <dépôt> <branche>  pousse la branche (jamais la base, main ni master: ça passe par une pull request ou
+#                               « ship »); dit si quelque chose est parti d'ici (« changed »), jamais de push forcé
+#   pr       <dépôt> <branche>  ouvre une pull request vers la branche de base avec gh (titre et texte en JSON sur stdin)
+# Dernier argument, facultatif: la branche de base (réglages du projet ou de la tâche). Sans lui: la branche par défaut du
+# dépôt (origin/HEAD, posé par git clone), sinon main, sinon master.
+# Les arguments sont vérifiés par entry.sh puis encore ici. Aucune commande libre: seulement celles-là.
 set -Eeuo pipefail
 WORK="${WORK_HOME:-$HOME/work}"
-cmd="${1:-}"; repo="${2:-}"; br="${3:-}"
+cmd="${1:-}"; repo="${2:-}"; br="${3:-}"; want="${4:-}"
 bad() { echo "arguments invalides" >&2; exit 64; }
 [[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || bad
 d="$WORK/$repo"
@@ -17,10 +20,24 @@ d="$WORK/$repo"
 # pas de « origin/… », « refs/… », « remotes/… » ni de HEAD: une branche locale origin/main masquerait la vraie
 okbr() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$ && "$1" != *..* && "$1" != *//* && "$1" != */ && "$1" != *.lock && "$1" != *@\{* \
   && ! "$1" =~ ^(origin|refs|remotes)/ && "/$1/" != */HEAD/* ]]; }
+[[ -z "$want" ]] || okbr "$want" || bad
 G() { git -C "$d" "$@"; }
 to() { if command -v timeout >/dev/null 2>&1; then timeout "$@"; else shift; "$@"; fi; }   # macOS sans coreutils: pas de timeout
-# la base (main, sinon master) sur origin, en nom complet: rien ne peut la masquer; HEAD si aucune des deux
-base_ref() { local b; for b in main master; do G rev-parse -q --verify "refs/remotes/origin/$b" >/dev/null && { echo "refs/remotes/origin/$b"; return; }; done; echo HEAD; }
+# la branche par défaut du dépôt sur origin, en nom complet (rien ne peut la masquer): origin/HEAD, posé par git clone (relu
+# sur origin s'il manque), sinon main, sinon master; HEAD si aucune
+default_ref() {
+  local r b
+  r=$(G symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null || true)
+  if [[ -z "$r" ]]; then to 15 git -C "$d" remote set-head origin --auto >/dev/null 2>&1 || true; r=$(G symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null || true); fi
+  if [[ "$r" == refs/remotes/origin/* && "$r" != refs/remotes/origin/HEAD ]] && G rev-parse -q --verify "$r" >/dev/null; then echo "$r"; return; fi
+  for b in main master; do G rev-parse -q --verify "refs/remotes/origin/$b" >/dev/null && { echo "refs/remotes/origin/$b"; return; }; done
+  echo HEAD
+}
+# la branche de base: celle demandée ($want, si origin l'a), sinon la branche par défaut
+base_ref() { if [[ -n "$want" ]] && G rev-parse -q --verify "refs/remotes/origin/$want" >/dev/null; then echo "refs/remotes/origin/$want"; else default_ref; fi; }
+# une branche de base demandée doit exister: jamais une pull request ou une branche partie d'ailleurs en silence
+need_base() { [[ -z "$want" ]] || G rev-parse -q --verify "refs/remotes/origin/$want" >/dev/null \
+  || { echo "branche de base $want absente d'origin pour $repo : choisis-en une autre (Réglages du projet ou la tâche)" >&2; exit 3; }; }
 # la copie la plus avancée de la branche: origin quand la locale est en retard (travail poussé depuis un autre serveur)
 ref_of() {
   local l="refs/heads/$1" r="refs/remotes/origin/$1" hl hr
@@ -55,7 +72,9 @@ case "$cmd" in
     # Pas l'heure de FETCH_HEAD: un fetch qui échoue le vide et le date quand même.
     if to 25 git -C "$d" fetch -q --prune origin 2>/dev/null; then echo "#fetched $(date +%s)"
     else echo "#warn fetch impossible: branches distantes peut-être pas à jour"; fi
+    [[ -z "$want" ]] || G rev-parse -q --verify "refs/remotes/origin/$want" >/dev/null || echo "#warn branche de base $want absente d'origin : la branche par défaut est montrée à la place"
     b=$(base_ref); echo "#base ${b#refs/remotes/}"
+    df=$(default_ref); [[ "$df" == HEAD ]] || echo "#default ${df#refs/remotes/}"
     echo "#branches"
     # séparateur \x1f, pas une tabulation: read garde les champs vides (pas de suivi) et les tabulations du sujet
     f='%(refname)%1f%(objectname)%1f%(committerdate:unix)%1f%(upstream:track)%1f%(contents:subject)'
@@ -99,6 +118,13 @@ case "$cmd" in
     echo "#unpushed"
     G rev-list --max-count=500 --branches --not --remotes=origin -- 2>/dev/null || true
     ;;
+  branches)
+    [[ -z "$br" ]] || bad
+    to 25 git -C "$d" fetch -q --prune origin 2>/dev/null || echo "#warn fetch impossible: branches distantes peut-être pas à jour"
+    df=$(default_ref); [[ "$df" == HEAD ]] || echo "#default ${df#refs/remotes/origin/}"
+    G for-each-ref --sort=-committerdate --count=1000 --format='%(refname)' refs/remotes/origin 2>/dev/null \
+      | while IFS= read -r r; do r=${r#refs/remotes/origin/}; [[ "$r" == HEAD ]] || echo "$r"; done
+    ;;
   diff)
     okbr "$br" || bad
     # la dernière version poussée de la branche, et la base à jour: avec un vieux origin/main, une branche où main a été
@@ -127,7 +153,9 @@ case "$cmd" in
     G rev-parse -q --verify "refs/heads/$br" >/dev/null && { echo "la branche $br existe déjà" >&2; exit 3; }
     taken() { echo "la branche $br existe déjà sur le dépôt distant : choisis un autre nom" >&2; exit 3; }
     G rev-parse -q --verify "refs/remotes/origin/$br" >/dev/null && taken
-    G branch --no-track "$br" "$(base_ref)"
+    need_base; b=$(base_ref); [[ "$b" != HEAD ]] || { echo "branche par défaut de $repo introuvable sur origin" >&2; exit 3; }
+    [[ "refs/remotes/origin/$br" != "$b" ]] || { echo "c'est la branche de base : choisis un autre nom" >&2; exit 64; }
+    G branch --no-track "$br" "$b"
     # push refusé: la branche qu'on vient de créer est retirée, sinon chaque nouvel essai répondrait « existe déjà ».
     # Le nom déjà pris sur le dépôt distant (poussé d'ailleurs) se dit tel quel: réessayer n'y changerait rien.
     G push -q -u origin "refs/heads/$br:refs/heads/$br" 2>&1 | tail -n 3 \
@@ -138,7 +166,7 @@ case "$cmd" in
     ;;
   push)
     okbr "$br" || bad
-    [[ "$br" =~ ^(main|master)$ ]] && { echo "pas de push direct sur $br : passe par une pull request" >&2; exit 64; }
+    [[ "$br" =~ ^(main|master)$ || "refs/remotes/origin/$br" == "$(base_ref)" ]] && { echo "pas de push direct sur $br : passe par une pull request" >&2; exit 64; }
     G rev-parse -q --verify "refs/heads/$br" >/dev/null || { echo "branche $br absente de ce serveur (rien à pousser d'ici)" >&2; exit 3; }
     # jamais poussée et aucun commit à elle (le dépôt lié d'un projet que la tâche n'a pas touché, une session qui n'a rien
     # commité): pas de branche vide sur origin. Le hub essaie la copie d'un autre serveur.
@@ -176,7 +204,9 @@ case "$cmd" in
     # coupés en caractères (jq), aux limites du hub: jamais un titre valide raccourci, jamais un caractère coupé en deux
     title=$(jq -r '.title // empty | tostring | .[:240]' <<<"$in" || true); body=$(jq -r '.body // empty | tostring | .[:16000]' <<<"$in" || true)
     [[ -n "$title" ]] || { echo "titre requis" >&2; exit 64; }
-    base=$(base_ref); base=${base#refs/remotes/origin/}; [[ "$base" == HEAD ]] && base=main
+    need_base; base=$(base_ref); [[ "$base" != HEAD ]] || { echo "branche par défaut de $repo introuvable sur origin" >&2; exit 3; }
+    base=${base#refs/remotes/origin/}
+    [[ "$br" != "$base" ]] || { echo "$br est la branche de base : rien à proposer" >&2; exit 64; }
     cd "$d" && gh pr create --head "$br" --base "$base" --title "$title" --body "${body:-Ouverte depuis SyS Hub.}" 2>&1 | tail -n 3
     ;;
   *) bad ;;

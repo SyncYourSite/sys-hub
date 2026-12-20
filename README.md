@@ -108,6 +108,9 @@ forced command carries the orders, and a single journal records everything.
   (when you add it, or in its settings). Every agent gets them next to the project's repository, on the same task branch;
   commit, push, team merges and pull requests cover each repository that has changes, and the Git panel switches between
   them. A linked repository the task did not touch gets no empty branch.
+- **Your base branch, not `main`**: each repository starts from its default branch on GitHub (`dev`, `main`…). In the
+  project settings you can pick another one from its branches (`v3`, say), for the project's repository and for each
+  linked repository, and a task can pick its own. Work branches start from it and pull requests target it.
 - **Your Mac as an iOS worker**: a 5-step guide adds your Mac with the `build` and `ios` capabilities, so agents can build
   with Xcode and drive the iOS Simulator.
 
@@ -116,7 +119,7 @@ forced command carries the orders, and a single journal records everything.
 ### Workflows you can read
 
 - A workflow is a small YAML file: **steps** (`input`, `agent`, `script`, `gate`, `command`) linked by **arrows**
-  that carry the mission given to the next agent (`{{task}}`, `{{from.build.summary}}`, `{{human.comment}}`…).
+  that carry the mission given to the next agent (`{{task}}`, `{{from.build.summary}}`, `{{human.comment}}`, `{{base}}`…).
 - Arrows can branch on the result (`pass`, `fail`, `ok`, `fix`). Loops must declare a `max`: an agent can't loop forever.
 - A visual editor (form, YAML or graph). A Claude session can also **propose** a workflow from a goal you describe.
   You review it, and nothing is written until you approve.

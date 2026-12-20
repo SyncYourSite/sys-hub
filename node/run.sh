@@ -79,7 +79,7 @@ start() {
   cat >"$RUN/task.json"
   kind=$(jq -r '.kind // "agent"' "$RUN/task.json")
   repo=$(jq -r .repo "$RUN/task.json"); branch=$(jq -r .branch "$RUN/task.json")
-  base=$(jq -r '.base // "main"' "$RUN/task.json"); role=$(jq -r '.role // "none"' "$RUN/task.json")
+  base=$(jq -r '.base // empty' "$RUN/task.json"); role=$(jq -r '.role // "none"' "$RUN/task.json")
   script=$(jq -r '.script // "none"' "$RUN/task.json")
   wt_of=$(jq -r '.wt_of // empty' "$RUN/task.json"); detach=$(jq -r '.detach // false' "$RUN/task.json")
   model=$(jq -r '.model // empty' "$RUN/task.json")
@@ -87,7 +87,14 @@ start() {
   [[ -z "$model" || "$model" =~ $mre ]] || start_fail "modele invalide"
   [[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$role" =~ ^[a-z0-9_-]+$ && "$script" =~ ^[a-z0-9_-]+$ ]] || start_fail "parametres invalides"
   # ni « origin/… », « refs/… », « remotes/… » ni HEAD: une branche locale origin/main masquerait la vraie sur ce serveur
-  [[ "$branch" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && "$branch" != *..* && ! "$branch" =~ ^(origin|refs|remotes)/ && "/$branch/" != */HEAD/* ]] || start_fail "branche invalide"
+  okbr() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$ && "$1" != *..* && ! "$1" =~ ^(origin|refs|remotes)/ && "/$1/" != */HEAD/* ]]; }
+  okbr "$branch" || start_fail "branche invalide"
+  [[ -z "$base" ]] || okbr "$base" || start_fail "branche de base invalide"
+  # branches de base par dépôt (réglages du projet, base de la tâche, branche par défaut vue par le hub): validées ici
+  [[ "$(jq -r '(.bases // {}) | type' "$RUN/task.json")" == object ]] || start_fail "bases invalides"
+  while IFS=$'\t' read -r k v; do
+    [[ "$k" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$k" != *..* ]] && okbr "$v" || start_fail "branche de base invalide"
+  done < <(jq -r '(.bases // {}) | to_entries[] | "\(.key)\t\(.value)"' "$RUN/task.json")
   rolefile=""
   if [[ "$kind" == script ]]; then
     [[ -x "$HUB/scripts/$script.sh" ]] || start_fail "script inconnu"
@@ -106,8 +113,31 @@ start() {
       [[ "$a" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ && "$a" != *..* ]] || start_fail "argument invalide"
     done <"$RUN/args"
   fi
-  # dépôts liés du projet (front d'un back…), vérifiés AVANT tout worktree: un refus ne laisse ni dossier ni branche
-  links=()
+  # d'où part une nouvelle branche dans le dépôt $2 (dossier $1), en référence complète (rien ne la masque):
+  #  1. la branche de départ demandée ($base: celle du workflow pour les devs d'une équipe, la base choisie pour la tâche),
+  #     si origin l'a dans ce dépôt;
+  #  2. sinon la branche de base de ce dépôt donnée par le hub (.bases: réglages du projet, base de la tâche, branche par
+  #     défaut): elle doit exister, jamais une autre en silence;
+  #  3. sinon la branche par défaut du dépôt: origin/HEAD (posé par git clone, relu sur origin s'il manque), main, master.
+  # En échec: la raison, sans « refs/ » devant (le démarrage est refusé avec elle). Jamais un code d'erreur: dans « $(…) »,
+  # le piège ERR (hérité, set -E) effacerait le run avant que la raison soit lue.
+  from_ref() {
+    local g="$1" n="$2" b r
+    if [[ -n "$base" ]] && git -C "$g" show-ref --verify --quiet "refs/remotes/origin/$base"; then echo "refs/remotes/origin/$base"; return 0; fi
+    b=$(jq -r --arg n "$n" '(.bases // {})[$n] // empty' "$RUN/task.json")
+    if [[ -n "$b" ]]; then
+      git -C "$g" show-ref --verify --quiet "refs/remotes/origin/$b" && { echo "refs/remotes/origin/$b"; return 0; }
+      echo "branche de base $b absente de $n sur origin : choisis-en une autre (Reglages du projet, ou la tache)"; return 0
+    fi
+    r=$(git -C "$g" symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null || true)
+    if [[ -z "$r" ]]; then git -C "$g" remote set-head origin --auto >/dev/null 2>&1 || true; r=$(git -C "$g" symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null || true); fi
+    if [[ "$r" == refs/remotes/origin/* && "$r" != refs/remotes/origin/HEAD ]] && git -C "$g" show-ref --verify --quiet "$r"; then echo "$r"; return 0; fi
+    for b in main master; do git -C "$g" show-ref --verify --quiet "refs/remotes/origin/$b" && { echo "refs/remotes/origin/$b"; return 0; }; done
+    echo "branche par defaut de $n introuvable sur origin : choisis la branche de base (Reglages du projet)"
+  }
+  # dépôts liés du projet (front d'un back…), vérifiés AVANT tout worktree: un refus ne laisse ni dossier ni branche. Leur
+  # branche de base aussi (une branche absente de l'un d'eux part de la sienne): choisie ici, avant de rien créer.
+  links=(); lfrom=()
   if [[ -z "$wt_of" ]]; then
     nl=$(jq -r '(.links // []) | length' "$RUN/task.json")
     [[ "$nl" =~ ^[0-9]+$ ]] && (( nl <= 5 )) || start_fail "trop de depots lies (5 au plus)"
@@ -117,6 +147,17 @@ start() {
       [[ -d "$WORK/$L/.git" ]] || start_fail "depot lie $L absent sur cette machine : clone-le depuis le hub (Reglages du projet, Depots lies)"
       links+=("$L")
     done < <(jq -r '(.links // [])[] | tostring' "$RUN/task.json")
+    for L in ${links[@]+"${links[@]}"}; do
+      f=none
+      if [[ ! -e "$WORK/.wt/.links/$id/$L/.git" ]]; then  # un start rejoué retrouve le sien
+        git -C "$WORK/$L" fetch origin --prune
+        if ! git -C "$WORK/$L" show-ref --verify --quiet "refs/remotes/origin/$branch" \
+           && { [[ "$detach" == true ]] || ! git -C "$WORK/$L" show-ref --verify --quiet "refs/heads/$branch"; }; then
+          f=$(from_ref "$WORK/$L" "$L"); [[ "$f" == refs/* ]] || start_fail "${f:0:300}"
+        fi
+      fi
+      lfrom+=("$f")
+    done
   fi
   if [[ -n "$wt_of" ]]; then                              # reprise (réponse, boucle): même worktree
     [[ "$wt_of" =~ ^[A-Za-z0-9_-]{8,64}$ && -f "$HUB/runs/$wt_of/wt" ]] || start_fail "wt_of invalide"
@@ -133,11 +174,8 @@ start() {
         git -C "$WT" branch -q --set-upstream-to="refs/remotes/origin/$branch" 2>/dev/null || true; fi
     else
       [[ "$detach" == true ]] && start_fail "branche absente (detach)"   # ne jamais tester la base à la place du code
-      # base absente d'origin (branche de tâche jamais poussée): repli sur main, sinon master
-      from="refs/remotes/origin/$base"
-      if ! git -C "$WORK/$repo" show-ref --verify --quiet "$from"; then
-        for b in main master; do git -C "$WORK/$repo" show-ref --verify --quiet "refs/remotes/origin/$b" && { from="refs/remotes/origin/$b"; break; }; done
-      fi
+      # branche de tâche jamais poussée: elle part de la branche de base de ce dépôt
+      from=$(from_ref "$WORK/$repo" "$repo"); [[ "$from" == refs/* ]] || start_fail "${from:0:300}"
       git -C "$WORK/$repo" worktree add --no-track -b "$branch" "$WT" "$from"
       git -C "$WT" branch -q --set-upstream-to="$from" 2>/dev/null || true
     fi
@@ -149,11 +187,11 @@ start() {
   if [[ -n "$wt_of" ]]; then
     if [[ -f "$HUB/runs/$wt_of/links" ]]; then cp "$HUB/runs/$wt_of/links" "$RUN/links"; fi
   else
+    i=0
     for L in ${links[@]+"${links[@]}"}; do
-      LW="$WORK/.wt/.links/$id/$L"
+      LW="$WORK/.wt/.links/$id/$L"; from="${lfrom[$i]:-none}"; i=$((i + 1))
       if [[ ! -e "$LW/.git" ]]; then                       # un start rejoué retrouve le sien
         mkdir -p "$WORK/.wt/.links/$id"
-        git -C "$WORK/$L" fetch origin --prune
         if git -C "$WORK/$L" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
           if [[ "$detach" == true ]]; then git -C "$WORK/$L" worktree add --detach "$LW" "refs/remotes/origin/$branch"
           else git -C "$WORK/$L" worktree add --no-track -B "$branch" "$LW" "refs/remotes/origin/$branch"
@@ -162,10 +200,8 @@ start() {
           # branche déjà là mais jamais poussée (aucun commit dans ce dépôt): reprise telle quelle, jamais remise à zéro
           git -C "$WORK/$L" worktree add "$LW" "$branch"
         else
-          from="refs/remotes/origin/$base"
-          if ! git -C "$WORK/$L" show-ref --verify --quiet "$from"; then
-            for b in main master; do git -C "$WORK/$L" show-ref --verify --quiet "refs/remotes/origin/$b" && { from="refs/remotes/origin/$b"; break; }; done
-          fi
+          # la branche de base de CE dépôt (la sienne, pas forcément celle du projet), choisie avant tout worktree
+          [[ "$from" != none ]] || start_fail "branche de base de $L inconnue"
           # testeur (copie détachée) et branche absente de ce dépôt: la tâche n'y a rien changé, sa base telle quelle
           if [[ "$detach" == true ]]; then git -C "$WORK/$L" worktree add --detach "$LW" "$from"
           else git -C "$WORK/$L" worktree add --no-track -b "$branch" "$LW" "$from"

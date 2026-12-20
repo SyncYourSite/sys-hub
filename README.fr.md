@@ -112,6 +112,9 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
   l'ajout, ou dans ses réglages). Chaque agent les reçoit à côté du dépôt du projet, sur la même branche de tâche ; le
   commit, le push, la fusion d'équipe et la pull request couvrent chaque dépôt qui a des changements, et le panneau Git
   passe de l'un à l'autre. Un dépôt lié que la tâche n'a pas touché ne reçoit pas de branche vide.
+- **Ta branche de base, pas `main`** : chaque dépôt part de sa branche par défaut sur GitHub (`dev`, `main`…). Dans les
+  réglages du projet, tu peux en choisir une autre parmi ses branches (`v3`, par exemple), pour le dépôt du projet et pour
+  chaque dépôt lié, et une tâche peut choisir la sienne. Les branches de travail en partent et les pull requests la visent.
 - **Ton Mac comme serveur iOS** : un guide en 5 étapes ajoute ton Mac avec les capacités `build` et `ios`, pour que les
   agents compilent avec Xcode et pilotent le Simulateur iOS.
 
@@ -120,7 +123,7 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 ### Des workflows lisibles
 
 - Un workflow est un petit fichier YAML : des **étapes** (`input`, `agent`, `script`, `gate`, `command`) reliées par des
-  **flèches** qui portent la mission donnée à l'agent suivant (`{{task}}`, `{{from.build.summary}}`, `{{human.comment}}`…).
+  **flèches** qui portent la mission donnée à l'agent suivant (`{{task}}`, `{{from.build.summary}}`, `{{human.comment}}`, `{{base}}`…).
 - Les flèches peuvent dépendre du résultat (`pass`, `fail`, `ok`, `fix`). Toute boucle doit déclarer un `max` : un agent ne tourne jamais en rond indéfiniment.
 - Un éditeur visuel (formulaire, YAML ou graphe). Une session Claude peut aussi **proposer** un workflow à partir de
   l'objectif que tu décris. Tu le relis, et rien n'est enregistré sans ton accord.

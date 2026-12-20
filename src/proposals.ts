@@ -174,7 +174,7 @@ export class ProposalService extends EventEmitter {
     const tools = ['Read', 'Glob', 'Grep', 'Write', ...(o.research ? ['WebSearch', 'WebFetch'] : [])];
     const runId = this.d.runs.launch({
       nodeId: p.node_id ?? undefined, cap: p.node_id ? undefined : this.capFor(), purpose: 'proposal', onDenied: 'ignore',
-      task: { kind: 'agent', role: 'architect', repo: p.repo, branch: `proposal/${id}-${randomBytes(2).toString('hex')}`, base: 'main', prompt, allowedTools: tools },
+      task: { kind: 'agent', role: 'architect', repo: p.repo, branch: `proposal/${id}-${randomBytes(2).toString('hex')}`, prompt, allowedTools: tools },
     });
     this.save(id, { state: 'drafting', run_id: runId, errors: [], warnings: [] });
   }

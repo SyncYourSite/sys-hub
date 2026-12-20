@@ -6,7 +6,7 @@
 import { S, $, h, fill, api, toast, act, nodeState, focusKey } from './core.js';
 import { icon } from './flow.js';
 import { githubBox } from './github.js';
-import { openModal } from './gitview.js';
+import { openModal, loadBranches, baseSelect } from './gitview.js';
 import { openDeleteProject } from './projects.js';
 
 const clone = (x) => JSON.parse(JSON.stringify(x));
@@ -182,6 +182,27 @@ function linksCard(p) {
     c.links.some((l) => !saved.has(l.slug)) ? h('div', { class: 'hint', text: 'Enregistre, puis « Cloner » met le dépôt sur les machines du projet.' }) : null);
 }
 
+// ---------- branche de base ----------
+function baseCard(p) {
+  const c = draftOf(p); c.links ||= []; const mark = () => saveBar(p);
+  const st = (S.pbranches && S.pbranches[p]) || null;
+  if (!st || (!st.loading && Date.now() - st.at > 60_000)) loadBranches(p).then(() => { const pg = $('#main .page.settings'); if (pg && pg.dataset.p === p) renderSettingsPage(true); });
+  const info = (repo) => (st && st.list || []).find((x) => x.repo === repo) || null;
+  const row = (repo, cur, set) => {
+    const i = info(repo);
+    return h('div', { class: 'lk-row', 'data-base': repo }, icon('branch', 'xs'), h('b', { class: 'mono', text: repo }), h('span', { class: 'grow' }),
+      i && i.error ? h('span', { class: 'muted sm', text: `branches illisibles : ${i.error}` }) : !i && st && st.loading ? h('span', { class: 'muted sm', text: 'lecture des branches…' }) : null,
+      baseSelect(i, cur, (v) => { set(v); mark(); }, `Branche de base de ${repo}`, i && i.default ? `Branche par défaut (${i.default})` : 'Branche par défaut du dépôt', i && i.default));
+  };
+  return h('section', { class: 'card sc wide', 'data-bases': '' },
+    h('div', { class: 'sc-h' }, h('span', { class: 'sc-ic' }, icon('branch', 'xs')), h('div', {}, h('h3', { text: 'Branche de base' }),
+      h('div', { class: 'hint', text: 'Les branches de travail des agents en partent, et la pull request de livraison la vise. Une tâche peut en choisir une autre, pour elle seule.' })),
+      h('span', { class: 'grow' }), h('button', { class: 'ghost sm', 'data-key': 'base-reload', title: 'Relire les branches sur GitHub', onclick: () => loadBranches(p, true).then(() => renderSettingsPage(true)) }, icon('refresh', 'xs'))),
+    h('div', { class: 'lk-list' },
+      row(p, c.base || '', (v) => { c.base = v; }),
+      c.links.map((l) => row(l.name, l.base || '', (v) => { if (v) l.base = v; else delete l.base; }))));
+}
+
 // ---------- hébergement ----------
 function hostCard(p) {
   const c = draftOf(p); const op = opts(p); const mark = () => saveBar(p);
@@ -348,7 +369,7 @@ export function renderSettingsPage(force = false) {
       h('section', { class: 'card sc wide wf' }, h('div', { class: 'sc-h' }, h('span', { class: 'sc-ic' }, icon('merge', 'xs')), h('div', {}, h('h3', { text: 'Workflow par défaut' }), h('div', { class: 'hint', text: 'Celui que prend une tâche quand tu la lances.' })), h('span', { class: 'grow' }),
         select([['', '— choisir à chaque fois —'], ...op.pipelines.map((x) => [x, `${x.split('/').pop().replace(/\.ya?ml$/, '')}${x.startsWith('_global/') ? ' (commun)' : ''}`])], c.workflow, (v) => { c.workflow = v; saveBar(p); }, 'Workflow par défaut'),
         h('button', { class: 'sm', onclick: () => S.hooks.goTab('workflows') }, icon('merge', 'xs'), 'Créer ou adapter'))),
-      sessionsCard(p), linksCard(p),
+      sessionsCard(p), baseCard(p), linksCard(p),
       teamCard(p, 'dev', { title: 'Équipe DEV', hint: 'Un manager et des devs qui travaillent en parallèle, synchronisés par le workflow.', icon: 'code', cls: 'dev' }),
       teamCard(p, 'test', { title: 'Équipe TEST', hint: 'Les testeurs vérifient chaque branche avant ta relecture.', icon: 'test', cls: 'test' }),
       teamCard(p, 'security', { title: 'Sécurité', hint: 'Relit les changements du point de vue de la sécurité.', icon: 'shield', cls: 'sec' }),

@@ -198,7 +198,7 @@ function edgeInspector(e) {
     field('Vers', sel('wfi-to', e.to, stepOpts.filter(([id]) => tOf(P.steps.find((s) => s.id === id)) !== 'input'), (v) => { e.to = v; changed(true); })),
     field('Quand', sel('wfi-when', cur, whens.map((x) => [x, WHEN_FR[x]]), (v) => { setOrDel(e, 'when', v === 'always' ? undefined : v); changed(true); }), ft === 'agent' && !from.verdict && cur !== 'always' ? 'Cette étape ne rend pas de verdict : réussi/échec suivra seulement la fin normale ou en erreur de la session.' : ''),
     field('Mission envoyée', h('textarea', { id: 'wfi-label', rows: 5, value: e.label || '', placeholder: 'Ce que l\'étape suivante doit faire…', oninput: (ev) => { setOrDel(e, 'label', ev.target.value); changed(); } }),
-      'Variables : {{task}} (ta tâche), {{from.<étape>.summary}} (son résumé ou verdict), {{human.comment}} (ton commentaire de relecture).'),
+      'Variables : {{task}} (ta tâche), {{from.<étape>.summary}} (son résumé ou verdict), {{human.comment}} (ton commentaire de relecture), {{base}} (la branche de base, ex. git diff origin/{{base}}...HEAD).'),
     h('div', { class: 'wf-f' }, h('span', { class: 'wf-l', text: 'Joindre à la mission' }),
       check('wfi-ho-task', 'Ta tâche', ho.task, (v) => setHo('task', v)), check('wfi-ho-sum', 'Le résumé de l\'étape précédente', ho.summary, (v) => setHo('summary', v))),
     field('Boucle : nombre maximum de passages', h('input', { id: 'wfi-max', type: 'number', min: 1, max: 50, value: e.max ?? '', placeholder: 'aucune limite', oninput: (ev) => { const n = parseInt(ev.target.value, 10); if (Number.isInteger(n) && n > 0) { e.max = n; e.then = 'stuck'; } else { delete e.max; delete e.then; } changed(); } }),

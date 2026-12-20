@@ -24,7 +24,7 @@ import { Obsidian } from './obsidian.ts';
 import { existsSync } from 'node:fs';
 import { listPipelines, pipelinesFor, pipelineIdFor } from './brains.ts';
 import { publishBrains } from './brainsgit.ts';
-import { readProjectConf, serversFor, extrasFor, teamOfStep, PROJECT_RE, isCommonPipe, type ProjectConf } from './projectconf.ts';
+import { readProjectConf, serversFor, extrasFor, teamOfStep, PROJECT_RE, isCommonPipe, okBase, baseOfRepo, type ProjectConf } from './projectconf.ts';
 import { TaskBoard } from './tasks.ts';
 import { GitView } from './gitview.ts';
 import { ProjectMemory } from './context.ts';
@@ -92,13 +92,29 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     const conf = readProjectConf(cfg.brains, project, nodes, listRoles(cfg.brains)); confCache.set(project, { at: Date.now(), conf }); return conf;
   };
   const confIf = (project: string | null | undefined) => project && PROJECT_RE.test(project) ? confOf(project) : null;
+  // branche par défaut de chaque dépôt, dite par les machines (health: « bases »). node: celle-là d'abord (son clone).
+  const reportedBase = (repo: string, node?: string): string | null => {
+    const rows = db.all<{ id: string; last_health: string | null }>('SELECT id, last_health FROM nodes');
+    for (const r of [...rows.filter(x => x.id === node), ...rows.filter(x => x.id !== node)]) {
+      try { const b = JSON.parse(r.last_health ?? '{}')?.bases?.[repo]; if (typeof b === 'string' && okBase(b)) return b; } catch { /* santé illisible */ }
+    }
+    return null;
+  };
+  // la branche de base d'un dépôt du projet: celle des réglages (le sien ou un dépôt lié), sinon sa branche par défaut
+  const baseFor = (project: string, repo: string, node?: string): string | null => baseOfRepo(confIf(project), repo) || reportedBase(repo, node);
   // Un run d'agent reçoit les serveurs MCP « default » déjà appliqués sur sa machine, sauf si l'étape a dit autre chose (mcp: none | liste),
   // plus les outils et MCP que les réglages du projet donnent à son équipe (ex: Xcode pour les devs iOS) — seulement là où ils sont installés.
   const taskHook = (node: NodeConf, t0: TaskSpec, run?: { purpose: string | null }): TaskSpec => {
     // dépôts liés du projet (front, back…): la machine les met à côté du worktree, sur la même branche (tout type de run:
     // la fusion d'une équipe et la relecture les voient aussi). Une reprise (wt_of) garde ceux de son worktree.
     const links = confIf(t0.repo)?.links.map(l => l.name).filter(n => n !== t0.repo) ?? [];
-    const t = links.length && !t0.links ? { ...t0, links } : t0;
+    const t1 = links.length && !t0.links ? { ...t0, links } : t0;
+    // la branche de base de chaque dépôt (le sien et ses dépôts liés): réglages du projet, sinon la branche par défaut que
+    // cette machine a dite; celle d'une tâche (t0.bases) passe devant. Inconnue: la machine prend origin/HEAD.
+    const bases: Record<string, string> = {};
+    for (const r of [t1.repo, ...(t1.links ?? [])]) { const b = PROJECT_RE.test(t1.repo) ? baseFor(t1.repo, r, node.id) : null; if (b) bases[r] = b; }
+    Object.assign(bases, t0.bases ?? {});
+    const t = Object.keys(bases).length ? { ...t1, bases } : t1;
     if (t.kind && t.kind !== 'agent') return t;
     // les outils et MCP d'équipe (Réglages du projet): jamais pour une proposition de workflow (elle lit le web);
     // une étape qui a choisi ses MCP (mcp: none ou une liste) garde son choix
@@ -123,6 +139,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     context: repo => memory && PROJECT_RE.test(repo) ? memory.forPrompt(repo) : '',
     // relecture: l'application de la branche sur le serveur « Test et hébergement » du projet (réglages du projet)
     previewTarget: repo => { const c = confIf(repo); return c ? reviewTarget(c, nodes) : 'no-host'; },
+    baseOf: (project, repo) => PROJECT_RE.test(project) ? baseFor(project, repo) : null,
   } });
   // l'observateur se branche sur le relais de l'aperçu: chaque page de l'application testée passe par lui (tasks: créé plus bas)
   const observer = new Observer({ db, data: cfg.data, runs, nodes: () => nodes, confOf, tasks: () => tasks,
@@ -216,7 +233,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     pubQ = job; return job;
   };
   const tasks = new TaskBoard({ db, engine, runs, confOf, uploads,
-    start: async (pipeline, task, repo, branch, images) => engine.start(readPipeline(cfg.brains, pipeline), task, { repo, ...(branch ? { branch } : {}), ...(images?.length ? { images } : {}) }),
+    start: async (pipeline, task, repo, branch, images, base) => engine.start(readPipeline(cfg.brains, pipeline), task, { repo, ...(branch ? { branch } : {}), ...(images?.length ? { images } : {}), ...(base ? { base } : {}) }),
     pipelineId: (project, name) => pipelineIdFor(cfg.brains, project, name),
     log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'tasks', text }); }, files: join(cfg.data, 'task-files') });
   tasks.attach();
@@ -230,7 +247,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     const repo = db.get<{ repo: string }>('SELECT repo FROM pipeline_runs WHERE id=?', e.prId)?.repo;
     if (repo && PROJECT_RE.test(repo)) void memory!.save(repo, e.state === 'done' ? 'workflow terminé' : 'workflow annulé').catch(err => log(`contexte ${repo}: ${(err as Error).message}`));
   });
-  const git = new GitView({ transport, nodes: () => nodes, db, devServers: p => confOf(p).dev.servers,
+  const git = new GitView({ transport, nodes: () => nodes, db, devServers: p => confOf(p).dev.servers, baseOf: (p, r) => baseOfRepo(confIf(p), r),
     log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'git', text }); } });
   const docker = new DockerHosts({ db, transport, nodes: () => nodes, data: cfg.data,
     log: (text, level) => { logs.add({ source: 'hub', node: null, level: level ?? 'info', kind: 'docker', text }); }, onChange: () => bus.emit('push', { type: 'docker', data: null }),

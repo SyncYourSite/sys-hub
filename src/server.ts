@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
 import { parse as parseYaml } from 'yaml';
 import { validateMcp, MCP_CATALOG } from './mcp.ts';
-import { validateProjectConf, writeProjectConf, writeProjectLinks, validateLinks, PROJECT_RE, PIPE_RE, brainsAlias, aliasError, COMMON, isCommonPipe } from './projectconf.ts';
+import { validateProjectConf, writeProjectConf, writeProjectLinks, validateLinks, PROJECT_RE, PIPE_RE, brainsAlias, aliasError, COMMON, isCommonPipe, baseOfRepo } from './projectconf.ts';
 import { keyPrefix } from './tasks.ts';
 import { readdirSync } from 'node:fs';
 import { STEPS, dockerOnly, adminCredOf } from './setup.ts';
@@ -457,8 +457,10 @@ export function createServerFor(hub: Hub): Server {
         if (c === 'settings' && m === 'PUT') {
           // projects/Demo serait le dossier de demo (disque qui ignore la casse): la vraie raison avant toute validation
           const other = brainsAlias(cfg.brains, p); if (other) throw bad(aliasError(p, other));
-          // sans « links » (page qui ne les montre pas): les dépôts liés déjà enregistrés restent
-          const input = body.links === undefined ? { ...body, links: hub.confOf(p).links.map(l => l.slug) } : body;
+          // sans « links » ni « base » (page qui ne les montre pas): les dépôts liés (et leur branche de base) et la branche
+          // de base déjà enregistrés restent
+          const cur = hub.confOf(p);
+          const input = { ...body, ...(body.links === undefined ? { links: cur.links.map(l => ({ slug: l.slug, base: l.base })) } : {}), ...(body.base === undefined ? { base: cur.base } : {}) };
           const v = validateProjectConf(input, p, { nodes: hub.nodes(), roles: hub.ctx().roles ?? new Set(), mcp: new Set(Object.keys(hub.mcp.cur.servers)), pipelines: hub.pipelinesOf(p) });
           if (!v.conf) return send(res, 422, { errors: v.errors });
           const file = writeProjectConf(cfg.brains, v.conf); hub.forgetConf(p);
@@ -476,6 +478,16 @@ export function createServerFor(hub: Hub): Server {
           hub.logs.add({ source: 'hub', node: null, level: 'info', kind: 'brains', text: `dépôts liés du projet ${p} : ${v.links.map(l => l.slug).join(', ') || 'aucun'}${pub.error ? ` (${pub.error})` : pub.pushed ? ' (publiés)' : ''}` });
           bus.emit('push', { type: 'project', data: p });
           return send(res, 200, { ok: true, links: hub.confOf(p).links, publish: pub });
+        }
+        // branche de base: les branches d'origin du dépôt du projet et de chacun de ses dépôts liés, leur branche par défaut et
+        // celle réglée (lues sur un serveur qui a le dépôt; un dépôt illisible dit pourquoi, les autres sont donnés)
+        if (c === 'branches' && m === 'GET' && !d) {
+          const conf = hub.confOf(p);
+          return send(res, 200, await Promise.all([p, ...conf.links.map(l => l.name)].map(async repo => {
+            const base = baseOfRepo(conf, repo);
+            try { return { ...(await hub.git.branches(repo)), base }; }
+            catch (e) { return { repo, node: null, default: null, branches: [], warn: null, base, error: (e as Error).message }; }
+          })));
         }
         if (c === 'memory' && m === 'GET') return send(res, 200, hub.memory.file(p));
         if (c === 'memory' && m === 'POST') { const r = await hub.memory.save(p, String(body.why ?? 'changement de projet').slice(0, 60)); bus.emit('push', { type: 'project', data: p }); return send(res, 200, r); }
@@ -509,7 +521,7 @@ export function createServerFor(hub: Hub): Server {
             const t = hub.tasks.get(b);
             const slug = t.title.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
             const name = String(body.name ?? '').trim() || `feat/${t.key.toLowerCase()}${slug ? `-${slug}` : ''}`;
-            const r = await hub.git.createBranch(t.project, name); hub.tasks.update(b, { branch: name });
+            const r = await hub.git.createBranch(t.project, name, t.base); hub.tasks.update(b, { branch: name });
             return send(res, 200, r);
           }
           if (m === 'POST' && (c === 'push' || c === 'pr' || c === 'commit')) {
@@ -520,7 +532,8 @@ export function createServerFor(hub: Hub): Server {
             if (c === 'push') return send(res, 200, await hub.git.pushAll(t.project, links, t.branch, workspaceOf(t.project, t.pipelineRunId, t.branch)?.run.node_id));
             if (c === 'pr') {
               // texte publié sur GitHub: celui que tu as écrit, sinon le minimum (jamais la description complète de la tâche)
-              const r = await hub.git.prAll(t.project, links, t.branch, redact(String(body.title ?? '') || `${t.key} ${t.title}`), redact(String(body.body ?? '') || `Tâche ${t.key} : ${t.title}\n\nOuverte depuis SyS Hub.`));
+              // vers la branche de base de la tâche (choisie pour elle), sinon celle du projet
+              const r = await hub.git.prAll(t.project, links, t.branch, redact(String(body.title ?? '') || `${t.key} ${t.title}`), redact(String(body.body ?? '') || `Tâche ${t.key} : ${t.title}\n\nOuverte depuis SyS Hub.`), t.base);
               if (t.status !== 'done') hub.tasks.update(b, { status: 'review' }, 'hub');
               return send(res, 200, r);
             }
@@ -705,7 +718,8 @@ export function createServerFor(hub: Hub): Server {
         let yaml: string; try { yaml = readPipeline(cfg.brains, id); } catch (e) { throw bad((e as Error).message); }
         try {
           const external = Array.isArray(body.plane) && body.plane.length ? await hub.plane.pick(body.plane) : undefined;
-          const prId = await engine.start(yaml, String(body.task ?? ''), { repo: body.repo, skip: body.skip, external });
+          // base: la branche de base de ce lancement seulement (vide: celle du projet)
+          const prId = await engine.start(yaml, String(body.task ?? ''), { repo: body.repo, skip: body.skip, external, ...(typeof body.base === 'string' && body.base ? { base: body.base } : {}) });
           if (external) hub.plane.onLaunch(prId);
           return send(res, 201, { id: prId });
         } catch (e) { throw bad((e as Error).message); }

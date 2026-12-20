@@ -16,7 +16,11 @@ export interface NodeConf {
 
 export interface TaskSpec {
   kind?: 'agent' | 'script';
-  repo: string; branch: string; base?: string;
+  /** base: d'où part une branche absente d'origin (branche du workflow pour les devs d'une équipe, base choisie pour la
+   *  tâche), pris dans chaque dépôt qui l'a; sinon la branche de base du dépôt. bases: la branche de base de chaque dépôt
+   *  (réglages du projet, base de la tâche pour son dépôt, sinon la branche par défaut que la machine a dite), par nom de
+   *  dépôt; un dépôt absent: sa branche par défaut sur la machine (origin/HEAD). */
+  repo: string; branch: string; base?: string; bases?: Record<string, string>;
   role?: string; script?: string;
   prompt?: string;
   allowedTools?: string[]; mcp?: string[];

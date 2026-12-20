@@ -13,13 +13,16 @@ export interface Transport {
 
 const ID = '[A-Za-z0-9_-]{8,64}';
 const NAME = '[A-Za-z0-9][A-Za-z0-9._-]*';
+// un nom de branche: ni « .. », ni « origin/… », « refs/… », « remotes/… », ni HEAD en composant (git.sh et entry.sh les
+// refusent aussi)
+const BR = '(?!\\S*\\.\\.)(?!(?:origin|refs|remotes)/)(?!(?:\\S*/)?HEAD(?:/|\\s|$))[A-Za-z0-9][A-Za-z0-9._/-]{0,120}';
 // Défense en profondeur: le hub n'envoie que ces commandes (entry.sh les revalide côté nœud).
 const WHITELIST = [
   new RegExp(`^(start|status|cancel|push|cleanup|preview-http|commit) ${ID}$`),
-  // Git d'un projet (arbre, diff, nouvelle branche, push, pull request): nom de dépôt puis nom de branche sans « .. »
-  new RegExp(`^git-graph ${NAME}$`),
-  // ni « origin/… », « refs/… », « remotes/… », ni HEAD en composant: git.sh et entry.sh les refusent aussi
-  new RegExp(`^git-(diff|branch|push|pr) ${NAME} (?!.*\\.\\.)(?!(?:origin|refs|remotes)/)(?!(?:.*/)?HEAD(?:/|$))[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$`),
+  // Git d'un projet (arbre, branches d'origin, diff, nouvelle branche, push, pull request): nom de dépôt, nom de branche,
+  // puis la branche de base (facultative)
+  new RegExp(`^git-graph ${NAME}( ${BR})?$`), new RegExp(`^git-branches ${NAME}$`),
+  new RegExp(`^git-(diff|branch|push|pr) ${NAME} ${BR}( ${BR})?$`),
   new RegExp(`^(tail|stderr) ${ID} [0-9]+$`),
   new RegExp(`^artifact ${ID} [a-z0-9][a-z0-9._-]*$`),
   // image jointe par l'humain (base64 sur stdin), déposée pour le prochain start du run: nom choisi par le hub

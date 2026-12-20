@@ -239,11 +239,14 @@ describe('liste blanche du hub (assertCommand)', () => {
       assert.doesNotThrow(() => assertCommand(c), c);
   });
   it('refuse traversée, « .. », arguments en trop ou en moins, caractères de shell', () => {
-    for (const c of ['git-diff demo ../x', 'git-pr demo a..b', 'git-graph demo extra', 'git-branch demo a;b', 'git-diff demo', 'git-diff demo -x', 'git-push demo a b',
+    // dernier argument facultatif: la branche de base (« git-graph demo v3 », « git-pr demo feat/x v3 »), jamais deux
+    for (const c of ['git-diff demo ../x', 'git-pr demo a..b', 'git-graph demo a b', 'git-branch demo a;b', 'git-diff demo', 'git-diff demo -x', 'git-push demo a b c',
+      'git-diff demo a ../b', 'git-pr demo a origin/main', 'git-pr demo a HEAD', 'git-branch demo a b;c', 'git-branches demo x', 'git-branches ../x',
       'git-diff ../demo main', 'git-log demo', 'git-pr demo feat/$(id)', 'git-branch demo a|b', 'commit r_ab', 'commit r_abcdef123456 extra',
       'git-branch demo origin/main', 'git-diff demo refs/heads/x', 'git-push demo remotes/origin/x', 'git-pr demo feat/HEAD', 'git-diff demo HEAD'])
       assert.throws(() => assertCommand(c), /commande refusée par le hub/, c);
-    for (const c of ['git-diff demo feat/HEADER', 'git-branch demo origine/x', 'git-push demo feat/origin/x']) assert.doesNotThrow(() => assertCommand(c), c);
+    for (const c of ['git-diff demo feat/HEADER', 'git-branch demo origine/x', 'git-push demo feat/origin/x', 'git-graph demo v3', 'git-pr demo feat/x v3', 'git-diff demo feat/x release/2.0', 'git-branches demo'])
+      assert.doesNotThrow(() => assertCommand(c), c);
   });
 });
 
@@ -696,7 +699,8 @@ describe('scripts de nœud: entry.sh et git.sh', () => {
   };
 
   it('entry.sh refuse les arguments Git mal formés (code 64)', () => {
-    for (const c of ['git-graph demo extra', 'git-graph', 'git-graph ../x', 'git-graph -rf', 'git-diff demo', 'git-diff demo ../x', 'git-diff demo a..b', 'git-diff demo -x',
+    for (const c of ['git-graph demo a b', 'git-graph demo ../x', 'git-branches demo x', 'git-diff demo a ../b', 'git-pr demo a HEAD', 'git-push demo a origin/x',
+      'git-graph', 'git-graph ../x', 'git-graph -rf', 'git-diff demo', 'git-diff demo ../x', 'git-diff demo a..b', 'git-diff demo -x',
       'git-diff ../demo main', 'git-branch demo a;b', 'git-branch demo $(id)', 'git-push demo a|b', 'git-pr demo feat/`id`', 'git-pr demo .cache',
       'git-branch demo origin/main', 'git-diff demo refs/heads/main', 'git-push demo remotes/origin/x', 'git-pr demo feat/HEAD', 'git-diff demo HEAD']) {
       const r = ssh(c); assert.equal(r.code, 64, `"${c}" → ${r.code} ${r.err}`); assert.match(r.err, /arguments invalides/, c);

@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { okBranch } from './gitview.ts';
+import { okBase } from './projectconf.ts';
 import { randomBytes } from 'node:crypto';
 import { parse as parseYaml, parseDocument, isMap, isSeq } from 'yaml';
 import type { Db } from './db.ts';
@@ -154,7 +155,7 @@ export function validatePipeline(raw: unknown, ctx: ValidationCtx = {}): Validat
     if (byId.get(ed.to)?.type === 'input') err(`${id}: une entrée ne peut pas être une destination`);
     for (const m of String(ed.label ?? '').matchAll(TPL)) {
       const v = m[1]!;
-      if (v === 'task' || v === 'human.comment') continue;
+      if (v === 'task' || v === 'human.comment' || v === 'base') continue;
       const mm = v.match(/^from\.([a-z0-9_-]+)\.(summary|file\.([a-z0-9][a-z0-9._-]*))$/);
       if (!mm) err(`${id}: variable {{${v}}} inconnue`);
       else if (!byId.has(mm[1]!)) err(`${id}: {{${v}}} référence une étape inconnue`);
@@ -227,6 +228,8 @@ interface PRow {
   created_at: number; finished_at: number | null;
   /** Images qui attendent à une étape sans agent (script, relecture), par étape: JSON { étape: [identifiants d'uploads] }. */
   carry: string | null;
+  /** Branche de base choisie pour ce lancement (une tâche peut en choisir une autre); null: celle du projet. */
+  base: string | null;
 }
 /** Entrée d'une étape qui n'a pas pu partir (aucun agent, aucun serveur): gardée avec l'arrêt, « Relancer » repart d'elle.
  *  images: celles de l'humain (décision de relecture, lancement) qui devaient partir avec elle. */
@@ -320,6 +323,9 @@ export interface EngineHooks {
   /** Où lancer l'application d'une relecture (porte sans bloc « preview »): la VM Docker « Test et hébergement » du projet,
    *  la machine qui a le code et l'accès à cette VM, le nom de l'application. Sinon ce qui manque dans les réglages du projet. */
   previewTarget?: (repo: string) => PreviewTarget | 'no-host' | 'no-node';
+  /** La branche de base d'un dépôt du projet ({{base}}): celle des réglages, sinon sa branche par défaut vue par les
+   *  machines; null si personne ne la connaît encore. */
+  baseOf?: (project: string, repo: string) => string | null;
 }
 export interface PreviewTarget { host: string; node: string; app: string }
 const PREVIEW_WHY = {
@@ -382,7 +388,8 @@ export class PipelineEngine extends EventEmitter {
   // ---- démarrage ----
   /** opts.branch: travailler dans une branche qui existe déjà (créée pour la tâche depuis le hub), au lieu de hub/<id>. */
   /** opts.images: identifiants d'uploads (pièces jointes et images des commentaires d'une tâche), donnés aux premiers agents. */
-  async start(yamlText: string, task: string, opts: { repo?: string; skip?: string[]; external?: ExtItem[]; branch?: string; images?: string[] } = {}): Promise<string> {
+  /** base: la branche de base de ce lancement seulement (une tâche peut en choisir une autre que celle du projet). */
+  async start(yamlText: string, task: string, opts: { repo?: string; skip?: string[]; external?: ExtItem[]; branch?: string; images?: string[]; base?: string } = {}): Promise<string> {
     const images = this.imageIds(opts.images, RUN_IMAGES);
     // le projet choisi au lancement donne le dépôt (workflow commun): une étape sans « repo » le prend
     const v = parsePipelineText(yamlText, { ...this.ctx(), ...(opts.repo ? { repoAtLaunch: true } : {}) });
@@ -393,12 +400,15 @@ export class PipelineEngine extends EventEmitter {
     if (!task.trim()) throw new Error('tâche vide');
     if (opts.repo !== undefined && opts.repo !== '' && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(String(opts.repo))) throw new Error('projet: nom invalide');
     if (opts.branch !== undefined && (!okBranch(String(opts.branch)) || /^(main|master|HEAD)$/.test(String(opts.branch)))) throw new Error('branche invalide');
+    const base = opts.base === undefined || opts.base === '' ? null : String(opts.base);
+    if (base !== null && !okBase(base)) throw new Error('branche de base invalide');
+    if (base !== null && base === opts.branch) throw new Error('la branche de travail ne peut pas être la branche de base');
     const p = v.pipeline; if (opts.repo) p.repo = String(opts.repo);
     const skip = this.checkSkip(p, opts.skip);
     const id = `p_${randomBytes(6).toString('hex')}`;
     const repo = p.repo ?? '';
-    this.db.run(`INSERT INTO pipeline_runs(id,pipeline,spec,task,repo,branch,state,created_at,skip) VALUES(?,?,?,?,?,?,?,?,?)`,
-      id, p.name, JSON.stringify(p), task.trim().slice(0, TASK_MAX), repo, opts.branch ?? `hub/${id.slice(2, 10)}`, 'running', Date.now(), JSON.stringify(skip));
+    this.db.run(`INSERT INTO pipeline_runs(id,pipeline,spec,task,repo,branch,state,created_at,skip,base) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+      id, p.name, JSON.stringify(p), task.trim().slice(0, TASK_MAX), repo, opts.branch ?? `hub/${id.slice(2, 10)}`, 'running', Date.now(), JSON.stringify(skip), base);
     for (const e of ext) this.db.run('INSERT OR IGNORE INTO pipeline_ext(pipeline_run_id,source,ext_id,ext_key,ext_url,title) VALUES(?,?,?,?,?,?)', id, e.source, e.id, e.key, e.url, e.title);
     await this.enqueue(async () => {
       for (const s of p.steps.filter(x => x.type === 'input')) await this.fire(id, s.id, 'always', null, undefined, images);
@@ -573,6 +583,7 @@ export class PipelineEngine extends EventEmitter {
       parts.push((async () => {
         if (v === 'task') return pr.task;
         if (v === 'human.comment') return human ?? this.humanComment(prId);
+        if (v === 'base') return this.baseName(pr);
         const mm = v.match(/^from\.([a-z0-9_-]+)\.(?:summary|file\.([a-z0-9][a-z0-9._-]*))$/)!;
         if (!mm[2] && this.spec(pr).steps.find(x => x.id === mm[1])?.type === 'team') return this.teamReport(prId, mm[1]!);
         const run = this.lastRunOf(prId, mm[1]!);
@@ -584,6 +595,20 @@ export class PipelineEngine extends EventEmitter {
     const vals = await Promise.all(parts);
     idx.forEach(([s, e], i) => { out += tpl.slice(last, s) + vals[i]; last = e; });
     return out + tpl.slice(last);
+  }
+  /** {{base}}: la branche de base du dépôt du projet pour ce lancement (celle de la tâche, des réglages, sinon sa branche
+   *  par défaut). Inconnue (machines pas encore lues): HEAD, qui désigne la branche par défaut (origin/HEAD). */
+  baseName(pr: Pick<PRow, 'repo' | 'base'>): string {
+    if (pr.base) return pr.base;
+    let b: string | null = null; try { b = pr.repo ? this.hooks.baseOf?.(pr.repo, pr.repo) ?? null : null; } catch { /* réglages illisibles */ }
+    return b || 'HEAD';
+  }
+  /** La base d'un run: d'où part sa branche (base: la branche de la tâche si elle en a choisi une, sinon rien: la machine
+   *  prend celle du dépôt), et la base de la tâche imposée au dépôt du projet (bases). start: une autre branche de départ
+   *  (celle du workflow, pour les devs d'une équipe). */
+  private baseSpec(pr: PRow, start?: string): Pick<TaskSpec, 'base' | 'bases'> {
+    const from = start ?? pr.base ?? undefined;
+    return { ...(from ? { base: from } : {}), ...(pr.base && pr.repo ? { bases: { [pr.repo]: pr.base } } : {}) };
   }
   private humanComment(prId: string) {
     return this.db.get<{ comment: string }>(`SELECT comment FROM gates WHERE pipeline_run_id=? AND decision='fix' ORDER BY decided_at DESC LIMIT 1`, prId)?.comment ?? '';
@@ -672,8 +697,8 @@ export class PipelineEngine extends EventEmitter {
     const model = step.model === 'auto' ? await this.autoModel(prId, step) : step.model;
     const attachments = step.type === 'agent' ? this.attachmentsFor(images) : undefined;
     const task: TaskSpec = step.type === 'script'
-      ? { kind: 'script', script: step.script, repo, branch: pr.branch, base: 'main', wt_of: wtOf, detach: !!step.detach, prompt: '' }
-      : { kind: 'agent', role: step.role, repo, branch: pr.branch, base: 'main', prompt, allowedTools: step.tools ?? [], resume, wt_of: wtOf, detach: !!step.detach, ...(model ? { model } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}), ...(step.browser ? { browser: true } : {}), ...(attachments ? { attachments } : {}) };
+      ? { kind: 'script', script: step.script, repo, branch: pr.branch, ...this.baseSpec(pr), wt_of: wtOf, detach: !!step.detach, prompt: '' }
+      : { kind: 'agent', role: step.role, repo, branch: pr.branch, ...this.baseSpec(pr), prompt, allowedTools: step.tools ?? [], resume, wt_of: wtOf, detach: !!step.detach, ...(model ? { model } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}), ...(step.browser ? { browser: true } : {}), ...(attachments ? { attachments } : {}) };
     // le run est noté à son étape (et son worktree au workflow) AVANT que son « run:state » parte: le suivi des tâches voit
     // tout de suite l'étape qui repart (une correction remet la carte « En cours » sans attendre le démarrage de l'agent)
     const runId = this.runs.launch({ task, nodeId, pipelineRunId: prId, stepId: step.id, onDenied: step.on_denied ?? 'pause' }, id => {
@@ -745,11 +770,12 @@ export class PipelineEngine extends EventEmitter {
     const t = this.taskOfRun(r); if (t?.state === 'todo') await this.dispatchTeam(pr.id, step, t.round);
   }
   /** Les devs partent de la branche du workflow si elle est déjà sur origin: la branche de la tâche (le workflow a été lancé
-   *  dessus, elle peut porter du travail), ou une branche qu'une étape a poussée (le manager a pu y préparer le terrain); sinon de main. */
-  private teamBase(prId: string, p: Pipeline, repo: string): string {
+   *  dessus, elle peut porter du travail), ou une branche qu'une étape a poussée (le manager a pu y préparer le terrain); sinon
+   *  de la branche de base (undefined: celle du dépôt, choisie sur la machine). */
+  private teamBase(prId: string, p: Pipeline, repo: string): string | undefined {
     const pr = this.row(prId)!;
     const own = !pr.branch.startsWith('hub/') && repo === pr.repo;      // branche de la tâche: elle n'existe que dans son projet
-    return own || p.steps.some(s => s.push && this.lastRunOf(prId, s.id)?.state === 'done') ? pr.branch : 'main';
+    return own || p.steps.some(s => s.push && this.lastRunOf(prId, s.id)?.state === 'done') ? pr.branch : undefined;
   }
 
   /** Ce que le manager doit savoir quand la suite est une équipe: combien de devs, et le format du fichier des tâches. */
@@ -850,7 +876,7 @@ export class PipelineEngine extends EventEmitter {
       const model = step.model === 'auto' ? await this.autoModel(prId, step) : step.model;
       let ids: string[] = []; try { ids = JSON.parse(meta.images ?? '[]'); } catch { /* images illisibles: la manche part sans */ }
       const attachments = this.attachmentsFor(Array.isArray(ids) ? ids.map(String) : []);
-      const task: TaskSpec = { kind: 'agent', role: step.role, repo, branch: t.branch, base, prompt: this.teamPrompt(pr, step, t, tasks, meta.mission ?? '', slot) + this.contextBlock(repo),
+      const task: TaskSpec = { kind: 'agent', role: step.role, repo, branch: t.branch, ...this.baseSpec(pr, base), prompt: this.teamPrompt(pr, step, t, tasks, meta.mission ?? '', slot) + this.contextBlock(repo),
         allowedTools: step.tools ?? [], detach: false, ...(model ? { model } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}), ...(step.browser ? { browser: true } : {}), ...(attachments ? { attachments } : {}) };
       let nodeId: string;
       try { ({ nodeId } = this.chooseNode(prId, { ...step, detach: true }, repo)); }     // une branche par dev: jamais le worktree d'un autre
@@ -874,7 +900,7 @@ export class PipelineEngine extends EventEmitter {
     let nodeId: string; let wtOf: string | undefined;
     try { ({ nodeId, wtOf } = this.chooseNode(prId, { ...step, detach: false }, repo)); }
     catch (e) { if (!(e as { noNode?: boolean }).noNode) throw e; this.stuck(prId, `${step.id} : ${(e as Error).message}`, step.id); return; }
-    const task: TaskSpec = { kind: 'script', script: 'merge', repo, branch: pr.branch, base: 'main', wt_of: wtOf, detach: false, prompt: '', args: tasks.map(t => t.branch) };
+    const task: TaskSpec = { kind: 'script', script: 'merge', repo, branch: pr.branch, ...this.baseSpec(pr), wt_of: wtOf, detach: false, prompt: '', args: tasks.map(t => t.branch) };
     const runId = this.runs.launch({ task, nodeId, pipelineRunId: prId, stepId: step.id, purpose: 'merge', onDenied: 'ignore' });
     this.db.run(`UPDATE team_rounds SET state='merging', merge_run=? WHERE pipeline_run_id=? AND step_id=? AND round=?`, runId, prId, step.id, round);
     if (!wtOf) { const w = JSON.parse(this.row(prId)!.worktrees); w[`${repo}@${nodeId}`] = runId; this.save(prId, { worktrees: w }); }
@@ -1026,7 +1052,7 @@ export class PipelineEngine extends EventEmitter {
    *  défaut, sur la machine du projet qui a l'accès à la VM Docker: elle y construit et lance le conteneur (au nom de ce run). */
   private launchPreview(prId: string, step: Step, gateId: string): boolean {
     const pr = this.row(prId)!; const plan = this.planOf(pr, step); const pv = step.preview;
-    const base = { kind: 'script' as const, branch: pr.branch, base: 'main', detach: true, prompt: '' };
+    const base = { kind: 'script' as const, branch: pr.branch, ...this.baseSpec(pr), detach: true, prompt: '' };
     let runId: string;
     if (plan.mode === 'explicit' && pv && typeof pv === 'object') {
       runId = this.runs.launch({ task: { ...base, script: pv.script ?? 'preview', repo: plan.project }, cap: pv.node_cap, pipelineRunId: prId, stepId: step.id, purpose: 'preview', onDenied: 'ignore' });

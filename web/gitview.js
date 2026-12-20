@@ -53,7 +53,7 @@ const okName = (n) => /^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$/.test(n) && !/\.\.|\/
  *  que le hub refuse depuis son serveur, une copie divergée d'origin ou en retard serait refusée (le hub ne force jamais). */
 function noPush(b) {
   const srv = b.node || 'son serveur';
-  if (b.base || /^(main|master)$/.test(b.name)) return { text: 'par une pull request', title: 'Le hub ne pousse jamais main : ouvre une pull request.' };
+  if (b.base || /^(main|master)$/.test(b.name)) return { text: 'par une pull request', title: `Le hub ne pousse jamais ${b.base ? 'la branche de base' : b.name} : ouvre une pull request.` };
   if (!okName(b.name)) return { text: 'nom refusé par le hub', title: `Le hub ne pousse que les noms simples (lettres, chiffres et « . _ / - ») : pousse ${b.name} depuis ${srv}.` };
   if (b.ahead > 0 && b.behind > 0) return { text: 'divergée d\'origin', title: diverged(b) };
   // en retard seulement: rien à pousser d'ici, origin refuserait de reculer
@@ -74,6 +74,27 @@ const pushedText = (name, x) => (x && x.upToDate ? `Rien à pousser : ${name} es
 export const openModal = (card) => showModal(card);
 
 const inflight = new Map(); const again = new Map();
+/** Les branches d'origin du dépôt du projet et de ses dépôts liés (lues sur un serveur qui a le dépôt), 1 min au plus. */
+export async function loadBranches(p, force = false) {
+  const c = (S.pbranches ||= {}); const hit = c[p];
+  if (!force && hit && (hit.loading || Date.now() - hit.at < 60_000)) return hit.loading || hit.list;
+  const loading = api(`/api/projects/${encodeURIComponent(p)}/branches`).then(
+    (list) => { c[p] = { at: Date.now(), list }; return list; },
+    (e) => { c[p] = { at: Date.now(), list: [], error: e.message }; return []; });
+  c[p] = { ...(hit || { at: 0, list: [] }), loading };
+  return loading;
+}
+/** Le choix d'une branche de base: first (valeur '': la branche par défaut du dépôt, ou celle du projet pour une tâche),
+ *  puis les branches d'origin du dépôt, sauf same (celle que '' désigne déjà). */
+export function baseSelect(info, cur, onChange, label, first, same) {
+  const def = same;
+  const list = (info && info.branches) || [];
+  const s = h('select', { 'aria-label': label, 'data-key': `base:${label}` },
+    h('option', { value: '', text: first, selected: !cur }),
+    list.filter((b) => b !== def || cur === b).map((b) => h('option', { value: b, text: b, selected: b === cur })));
+  if (cur && !list.includes(cur)) s.append(h('option', { value: cur, text: info && !info.error && list.length ? `${cur} (absente d'origin)` : cur, selected: true }));
+  s.addEventListener('change', () => onChange(s.value)); return s;
+}
 /** Lit l'arbre Git d'un projet (gardé 20 s). Une seule lecture à la fois par projet: les appels pendant une lecture
  *  attendent la même promesse (sinon le panneau, qui se redessine quand la lecture finit, bouclerait sans fin).
  *  Une relecture forcée demandée pendant une lecture (après un push) repart quand celle-ci finit, une seule fois:
@@ -385,7 +406,7 @@ export function renderGitPanel(el, project, opts = {}) {
   [root, ...linked].map((n) => h('option', { value: n, text: n, selected: n === project }))) : null;
   const bar = h('div', { class: 'gv-bar' }, opts.compact ? null : h('b', { class: 'gv-title', text: 'Git' }), repoSel, filter, h('span', { class: 'grow' }), upd,
     // panneau étroit: « + » seul (cockpit.css), son nom reste lu
-    h('button', { class: 'sm', 'data-key': 'git-branch', 'aria-label': 'Nouvelle branche', title: 'Nouvelle branche depuis main, poussée sur origin', onclick: () => newBranchDialog(project, again) }, icon('plus', 'xs'), h('span', { class: 'gv-bt', text: 'Branche' })));
+    h('button', { class: 'sm', 'data-key': 'git-branch', 'aria-label': 'Nouvelle branche', title: 'Nouvelle branche depuis la branche de base, poussée sur origin', onclick: () => newBranchDialog(project, again) }, icon('plus', 'xs'), h('span', { class: 'gv-bt', text: 'Branche' })));
   const readAt = d.at || st.at;
   const legend = h('div', { class: 'gv-legend' },
     h('span', { class: 'gv-lg' }, mark(''), 'sur origin'), h('span', { class: 'gv-lg' }, mark('unpushed'), 'pas encore poussé'), h('span', { class: 'gv-lg' }, icon('cloud', 'xs'), 'origin'),
@@ -522,8 +543,11 @@ export function newBranchDialog(project, after, task) {
   const tasks = (S.tasks && S.tasks.project === project ? S.tasks.items : []).filter((t) => !t.parentId && !t.branch && t.status !== 'done');
   const sel = task ? null : h('select', {}, h('option', { value: '', text: '— aucune tâche —' }), tasks.map((t) => h('option', { value: t.id, text: `${t.key} · ${t.title}` })));
   if (sel) sel.addEventListener('change', () => { const t = tasks.find((x) => x.id === sel.value); if (t) name.value = `feat/${t.key.toLowerCase()}-${t.title.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40)}`; });
+  // depuis la branche de base: celle de la tâche, sinon celle du projet (l'arbre la dit: « origin/v3 »)
+  const g = (S.git || {})[project]; const gb = g && g.data && g.data.base ? String(g.data.base).replace(/^origin\//, '') : '';
+  const from = (task && task.base) || gb || 'la branche de base';
   const close = openModal(h('div', { class: 'modal-card' }, h('h3', {}, icon('branch'), ' Nouvelle branche'),
-    h('div', { class: 'field' }, labelFor('Nom (créée depuis main, puis poussée)', name), name),
+    h('div', { class: 'field' }, labelFor(`Nom (créée depuis ${from}, puis poussée)`, name), name),
     sel ? h('div', { class: 'field' }, labelFor('Pour la tâche', sel), sel) : h('div', { class: 'hint', text: `Pour la tâche ${task.key} · ${task.title}` }),
     h('div', { class: 'row end' }, h('button', { text: 'Annuler', onclick: () => close() }), h('button', { class: 'primary', text: 'Créer la branche', onclick: async () => {
       const tid = task ? task.id : sel.value;

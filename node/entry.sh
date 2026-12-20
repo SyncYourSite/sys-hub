@@ -5,7 +5,7 @@ HUB="${HUB_HOME:-$HOME/hub}"
 # À la FIN: un PATH fourni explicitement garde la priorité. En tête, ~/.local/bin/claude (le vrai) passait devant le faux
 # claude des tests et de la démo sur toute machine où Claude Code est installé: vraies sessions, vrai usage.
 export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
-read -r cmd a1 a2 _ <<<"${SSH_ORIGINAL_COMMAND:-}"
+read -r cmd a1 a2 a3 _ <<<"${SSH_ORIGINAL_COMMAND:-}"
 bad() { echo "arguments invalides" >&2; exit 64; }
 # Journal d'audit local: tout ce que le moteur a demandé à ce nœud (sauf le suivi de routine). Visible via la commande `logs`.
 audit() {
@@ -14,20 +14,25 @@ audit() {
   printf '%s %s\n' "$(date -u +%FT%TZ)" "${c:0:200}" >>"$f" 2>/dev/null || return 0
   if [[ $(wc -c <"$f" 2>/dev/null || echo 0) -gt 1048576 ]]; then tail -n 2000 "$f" >"$f.tmp" && mv "$f.tmp" "$f"; fi
 }
-case "${cmd:-}" in status|tail|stderr|logs|health|preview-http|docker-http|vscode-pipe|vscode-status|vscode-requests|github-status|docker-active|docker-stacks|docker-status|docker-watch|docker-ps|docker-clogs|docker-client-status|docker-browser-pipe|git-graph|git-diff|repo-check) ;; *) audit ;; esac
+case "${cmd:-}" in status|tail|stderr|logs|health|preview-http|docker-http|vscode-pipe|vscode-status|vscode-requests|github-status|docker-active|docker-stacks|docker-status|docker-watch|docker-ps|docker-clogs|docker-client-status|docker-browser-pipe|git-graph|git-branches|git-diff|repo-check) ;; *) audit ;; esac
 id_ok() { [[ "${1:-}" =~ ^[A-Za-z0-9_-]{8,64}$ ]]; }
 case "${cmd:-}" in
   start|status|cancel|push|cleanup|commit)
     # commit: message sur stdin, dans l'espace de travail de la session (refusé par le hub si l'agent travaille encore)
     id_ok "$a1" || bad
     exec "$HUB/bin/run.sh" "$cmd" "$a1" ;;
-  git-graph|git-diff|git-branch|git-push|git-pr)
-    # Git du projet depuis le clone principal: arbre, diff d'une branche, nouvelle branche, push, pull request (gh)
+  git-graph|git-branches|git-diff|git-branch|git-push|git-pr)
+    # Git du projet depuis le clone principal: arbre, branches d'origin, diff d'une branche, nouvelle branche, push, pull
+    # request (gh). Dernier argument facultatif: la branche de base (« git-graph <dépôt> [base] », « git-diff <dépôt>
+    # <branche> [base] »…); « git-branches <dépôt> » n'en a pas.
     [[ "${a1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || bad
     # branche: ni « origin/… », « refs/… », « remotes/… » ni HEAD (une branche locale origin/main masquerait la vraie)
-    if [[ "$cmd" == git-graph ]]; then [[ -z "${a2:-}" ]] || bad
-    else [[ "${a2:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$ && "${a2}" != *..* && ! "$a2" =~ ^(origin|refs|remotes)/ && "/$a2/" != */HEAD/* ]] || bad; fi
-    exec "$HUB/bin/git.sh" "${cmd#git-}" "$a1" "${a2:-}" ;;
+    okb() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$ && "$1" != *..* && ! "$1" =~ ^(origin|refs|remotes)/ && "/$1/" != */HEAD/* ]]; }
+    if [[ "$cmd" == git-branches ]]; then [[ -z "${a2:-}" ]] || bad; br=""; base=""
+    elif [[ "$cmd" == git-graph ]]; then [[ -z "${a3:-}" ]] || bad; br=""; base="${a2:-}"
+    else okb "${a2:-}" || bad; br="$a2"; base="${a3:-}"; fi
+    [[ -z "$base" ]] || okb "$base" || bad
+    exec "$HUB/bin/git.sh" "${cmd#git-}" "$a1" "$br" "$base" ;;
   preview-http)
     id_ok "$a1" && [[ -z "${a2:-}" ]] || bad
     exec "$HUB/bin/run.sh" preview-http "$a1" ;;

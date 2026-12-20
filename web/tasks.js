@@ -9,7 +9,7 @@
 import { S, $, h, fill, api, toast, act, confirmDialog, showModal, typing, token, imagePicker, uploadImage, thumbs, openLightbox } from './core.js';
 import { icon, order, explainStuck, pipesOf, isCommon } from './flow.js';
 import { teamModel, activityOf, GROUPS, confOf, knownRuns } from './team.js';
-import { openDiff, newBranchDialog, prDialog, commitDialog, loadGit, reposText } from './gitview.js';
+import { openDiff, newBranchDialog, prDialog, commitDialog, loadGit, reposText, loadBranches, baseSelect } from './gitview.js';
 import { shotButton, shotImg } from './observer.js';
 
 export const COLS = [
@@ -1304,9 +1304,23 @@ function panel(d, t0) {
     })));
   }
 
+  // ---- branche de base de la tâche: celle du projet, ou une autre pour elle seule (ses branches en partent, sa pull
+  // request la vise; un lancement en cours garde la sienne) ----
+  function baseRow(t) {
+    if (t.parentId) return null;                           // une sous-tâche suit sa tâche
+    const p = t.project; const stb = (S.pbranches && S.pbranches[p]) || null;
+    if (!stb) loadBranches(p).then(() => refresh(true));
+    const info = stb && (stb.list || []).find((x) => x.repo === p) || null;
+    const proj = (confOf(p) && confOf(p).base) || (info && info.default) || '';
+    const set = (v) => act(async () => { await api(`/api/tasks/${t.id}`, 'PATCH', { base: v }); t.base = v || null; refresh(true); },
+      v ? `${t.key} partira de ${v}.` : `${t.key} reprend la branche de base du projet.`);
+    return h('div', { class: 'td-row td-base' }, h('span', { class: 'muted sm', text: 'Base' }),
+      baseSelect(info, t.base || '', set, `Branche de base de ${t.key}`, proj ? `Celle du projet (${proj})` : 'Celle du projet', proj),
+      t.base ? h('span', { class: 'hint', text: 'pour cette tâche seulement' }) : null);
+  }
   // ---- branche: où en est-elle, et LA bonne action d'abord ----
   function branchSec(t) {
-    if (!t.branch) return sec('git', 'Branche', 'branch', {}, h('div', { class: 'td-row' }, h('span', { class: 'hint grow', text: 'Pas encore de branche. Le workflow en crée une ; tu peux aussi la créer toi-même.' }),
+    if (!t.branch) return sec('git', 'Branche', 'branch', {}, baseRow(t), h('div', { class: 'td-row' }, h('span', { class: 'hint grow', text: 'Pas encore de branche. Le workflow en crée une ; tu peux aussi la créer toi-même.' }),
       h('button', { type: 'button', class: 'sm', 'data-key': 'tp-branch', onclick: () => newBranchDialog(t.project, () => refresh(true), t) }, icon('plus', 'xs'), 'Créer la branche')));
     const b = gitBranch(t); const bref = { ...(b || {}), name: t.branch, task: { key: t.key, title: t.title } };
     const working = workersOf(t).length > 0;
@@ -1332,7 +1346,7 @@ function panel(d, t0) {
     const state = !b ? h('span', { class: 'hint', text: 'État sur origin inconnu (serveurs pas encore lus).' })
       : b.ahead > 0 ? h('span', { class: 'td-push wait' }, `↑ ${plural(b.ahead, 'commit pas poussé', 'commits pas poussés')}`)
         : b.remote ? h('span', { class: 'td-push ok' }, icon('cloud', 'xs'), 'à jour sur origin') : h('span', { class: 'td-push' }, 'pas encore sur origin');
-    return sec('git', 'Branche', 'branch', {},
+    return sec('git', 'Branche', 'branch', {}, baseRow(t),
       h('div', { class: 'td-row' }, h('span', { class: 'td-br', title: t.branch }, icon('branch', 'xs'), h('span', { text: t.branch })), state),
       h('div', { class: 'td-git', role: 'group', 'aria-label': 'Actions Git' }, mk(A[first], 'primary sm'), mk(A[second], 'sm'),
         menuBtn({ class: 'ghost sm', 'data-key': 'tp-git-more', 'aria-label': 'Autres actions Git', title: 'Autres actions Git' }, [icon('dots', 'xs')],

@@ -27,14 +27,18 @@ mem=$(awk '/MemTotal/{printf "%.1f", $2/1048576}' /proc/meminfo 2>/dev/null); [[
 wts=$(ls -1 "$WORK/.wt" 2>/dev/null | wc -l | tr -d ' ')
 wt_list=$(ls -1 "$WORK/.wt" 2>/dev/null | grep -E '^[A-Za-z0-9_-]{8,64}$' | head -500 | jq -R . | jq -sc . 2>/dev/null); wt_list=${wt_list:-[]}
 
-repos='{}'
+repos='{}'; bases='{}'
 for d in "$WORK"/*/; do
   # un clone, comme pour repo.sh: son .git est un vrai dossier. Un espace de travail d'un autre dépôt (« git worktree add
   # ../x » fait à la main: un fichier .git) ou un .git en lien n'est pas un projet: il ne s'affiche pas dans le hub
   [[ -d "$d/.git" && ! -L "${d%/}/.git" ]] || continue
   n=$(basename "$d")
-  if to 10 git -C "$d" ls-remote --heads origin >/dev/null 2>&1; then s=ok; else s=ko; fi
+  # une seule lecture d'origin: l'accès au dépôt, et sa branche par défaut (« ref: refs/heads/dev<TAB>HEAD »)
+  if o=$(to 10 git -C "$d" ls-remote --symref origin HEAD 2>/dev/null); then s=ok; else s=ko; o=''; fi
   repos=$(jq -c --arg n "$n" --arg s "$s" '.[$n]=$s' <<<"$repos")
+  b=''; while IFS= read -r l; do [[ "$l" == "ref: refs/heads/"*$'\t'HEAD ]] && { b=${l#ref: refs/heads/}; b=${b%$'\t'HEAD}; break; }; done <<<"$o"
+  if [[ -z "$b" ]]; then b=$(git -C "$d" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || true); b=${b#origin/}; fi
+  [[ "$b" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$ && "$b" != *..* && "$b" != HEAD ]] && bases=$(jq -c --arg n "$n" --arg b "$b" '.[$n]=$b' <<<"$bases")
 done
 
 # connexion du compte Claude: lecture locale (claude auth status), sans appel facturé. Le faux claude n'en a pas.
@@ -52,8 +56,8 @@ fi
 
 jq -nc --arg claude "$ver" --arg jq "${jqv:-absent}" --arg git "${gitv:-absent}" \
   --arg disk "${disk:-0}" --arg load "${load:-0}" --arg brains "$brains" --arg login "$login" \
-  --arg mcp "$mcp_hash" --arg nodev "$node_v" --argjson repos "$repos" \
+  --arg mcp "$mcp_hash" --arg nodev "$node_v" --argjson repos "$repos" --argjson bases "$bases" \
   --arg npmv "$npm_v" --arg os "$os" --arg arch "$arch" --arg virt "$virt" --arg hostv "$hostv" --argjson wtl "$wt_list" --argjson auth "$auth" --arg cpus "${cpus:-0}" --arg mem "$mem" --arg wts "${wts:-0}" \
   '{claude_version:$claude, jq:$jq, git:$git, disk_free_gb:($disk|tonumber), load:($load|tonumber? // 0),
-    brains_commit:$brains, claude_login:$login, mcp_hash:$mcp, node:$nodev, repos:$repos,
+    brains_commit:$brains, claude_login:$login, mcp_hash:$mcp, node:$nodev, repos:$repos, bases:$bases,
     npm:$npmv, os:$os, arch:$arch, virt:$virt, host:$hostv, cpus:($cpus|tonumber? // 0), mem_gb:($mem|tonumber? // 0), workspaces:($wts|tonumber? // 0), wt_ids:$wtl, claude_auth:$auth}'
