@@ -312,12 +312,11 @@ export function checkReviewRecipe(text: string): string | null {
   return null;
 }
 
-/** Enregistre la recette (vide: la retire). Le fichier, pour la publication des Brains. */
+/** Enregistre la recette (vide: la retire). Son chemin dans les Brains (projects/<projet>/…), pour leur publication. */
 export function writeReviewRecipe(brains: string, project: string, text: string): string {
   const other = brainsAlias(brains, project); if (other) throw new Error(aliasError(project, other));
   const f = reviewRecipeFile(brains, project);
-  if (!text.trim()) { rmSync(f, { force: true }); return f; }
-  mkdirSync(join(f, '..'), { recursive: true });
-  writeFileSync(f, text.replace(/\r\n/g, '\n').replace(/\n*$/, '\n'));
-  return f;
+  if (!text.trim()) rmSync(f, { force: true });
+  else { mkdirSync(join(f, '..'), { recursive: true }); writeFileSync(f, text.replace(/\r\n/g, '\n').replace(/\n*$/, '\n')); }
+  return `projects/${project}/review.compose.yaml`;
 }

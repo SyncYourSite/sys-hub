@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { buildSandbox, type Sandbox, type SandboxOpts } from '../src/sandbox.ts';
 import { createHub, type Hub } from '../src/hub.ts';
 import type { RunRow, RunState } from '../src/types.ts';
@@ -11,7 +12,32 @@ export function makeHub(o: SandboxOpts & { start?: boolean; token?: string } = {
   const hub = createHub({ ...sb.cfg, token: o.token });
   hub.reload();
   if (o.start !== false) hub.start();
-  return { sb, hub, close: async () => { await hub.stop(); rmSync(sb.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } };
+  return { sb, hub, close: async () => { await hub.stop(); await stopLeftovers(sb); rmSync(sb.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } };
+}
+
+/** Ce qui tourne encore dans ce bac à sable une fois le hub arrêté: les runs détachés (l'application d'une relecture survit
+ *  au hub, comme sur une vraie machine) et les conteneurs du faux docker. Arrêtés, et attendus, avant de supprimer le
+ *  dossier: sinon ils y écrivent encore pendant la suppression (ENOTEMPTY, vu sur la CI). Jamais le groupe de ce test. */
+export async function stopLeftovers(sb: Sandbox): Promise<void> {
+  const out = (cmd: string, args: string[]) => { try { return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return ''; } };
+  const own = Number(out('ps', ['-o', 'pgid=', '-p', String(process.pid)]).trim());
+  const pids = new Set<number>(); const groups = new Set<number>();
+  // scripts lancés dans ce bac à sable: leur ligne de commande porte son chemin; leur groupe (set -m de run.sh) avec eux
+  for (const l of out('pgrep', ['-f', sb.root]).split('\n')) {
+    const p = Number(l.trim()); if (!(p > 1) || p === process.pid) continue;
+    pids.add(p); const g = Number(out('ps', ['-o', 'pgid=', '-p', String(p)]).trim()); if (g > 1 && g !== own) groups.add(g);
+  }
+  // conteneurs du faux docker de ce bac à sable (processus « __keep », chacun dans son groupe)
+  try {
+    for (const c of JSON.parse(readFileSync(join(sb.stubState, 'docker.json'), 'utf8')).containers ?? []) {
+      const p = Number(c._pid); if (p > 1 && out('ps', ['-o', 'command=', '-p', String(p)]).includes('__keep')) { pids.add(p); groups.add(p); }
+    }
+  } catch { /* pas de faux docker dans ce test */ }
+  if (!pids.size) return;
+  for (const g of groups) { try { process.kill(-g, 'SIGTERM'); } catch { /* déjà fini */ } }
+  for (const p of pids) { try { process.kill(p, 'SIGTERM'); } catch { /* déjà fini */ } }
+  const alive = (p: number) => { try { process.kill(p, 0); return true; } catch { return false; } };
+  for (const t0 = Date.now(); [...pids].some(alive) && Date.now() - t0 < 5000;) await sleep(50);
 }
 
 export const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));

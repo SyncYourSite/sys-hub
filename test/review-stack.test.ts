@@ -6,6 +6,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { makeHub, waitFor, type TestHub } from './helpers.ts';
@@ -83,8 +84,15 @@ services:
     } finally { await t.close(); rmSync(api, { recursive: true, force: true }); }
   });
 
-  it('Réglages du projet: la recette est vérifiée, enregistrée dans les Brains, relue, et retirée quand elle est vide', async () => {
+  it('Réglages du projet: la recette est vérifiée, publiée dans les Brains (commit + push), relue, et retirée quand elle est vide', async () => {
     const t = makeHub({ nodes: NODES });
+    // Brains sous Git avec un dépôt distant, comme sur un vrai hub: la publication doit aller jusqu'au push
+    const remote = join(t.sb.root, 'brains-origin.git');
+    const g = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd, stdio: 'pipe', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' } }).toString().trim();
+    g(t.sb.root, 'init', '-q', '--bare', '-b', 'main', remote);
+    g(t.sb.brains, 'init', '-q', '-b', 'main'); g(t.sb.brains, 'add', '-A'); g(t.sb.brains, 'commit', '-q', '-m', 'init');
+    g(t.sb.brains, 'remote', 'add', 'origin', remote); g(t.sb.brains, 'push', '-q', '-u', 'origin', 'main');
+    const onRemote = () => { try { return g(remote, 'show', 'main:projects/demo/review.compose.yaml'); } catch { return null; } };
     const server = createServerFor(t.hub); await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/projects/demo/review-recipe`;
     const put = async (text: string) => { const r = await fetch(base, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }) }); return { s: r.status, b: await r.json() as any }; };
@@ -96,11 +104,18 @@ services:
         ['x-hub-open: db\nservices:\n  db: { image: mysql }\n  front: { image: nginx, ports: ["80"] }', /x-hub-open/]] as [string, RegExp][]) {
         const r = await put(bad); assert.equal(r.s, 422, bad); assert.match(r.b.errors[0], why); assert.ok(!existsSync(f), 'rien d\'enregistré');
       }
+      assert.equal(onRemote(), null);
       const good = 'x-hub-open: front\r\nservices:\r\n  front: { image: nginx, ports: ["80"] }';
-      assert.equal((await put(good)).s, 200);
+      const saved = await put(good); assert.equal(saved.s, 200);
+      assert.equal(saved.b.changed, true); assert.equal(saved.b.publish.pushed, true, `publiée : ${saved.b.publish.error ?? ''}`);
       assert.equal(readFileSync(f, 'utf8'), good.replace(/\r\n/g, '\n') + '\n', 'fins de ligne Unix, une fin de ligne finale');
+      assert.equal(onRemote(), readFileSync(f, 'utf8').trim(), 'sur le dépôt des Brains, où les machines la prennent');
+      assert.match(g(remote, 'log', '-1', '--format=%s', 'main'), /recette de relecture du projet demo/);
       assert.equal((await (await fetch(base)).json() as any).text, readFileSync(f, 'utf8'));
-      assert.equal((await put('  \n')).s, 200); assert.ok(!existsSync(f), 'vide: retirée');
+      const again = await put(good); assert.equal(again.s, 200); assert.equal(again.b.changed, false, 'même texte: rien à publier'); assert.equal(again.b.publish.error, undefined);
+      const gone = await put('  \n'); assert.equal(gone.s, 200); assert.ok(!existsSync(f), 'vide: retirée');
+      assert.equal(gone.b.publish.pushed, true); assert.equal(onRemote(), null, 'retirée du dépôt des Brains aussi');
+      const none = await put(''); assert.equal(none.s, 200); assert.equal(none.b.changed, false, 'déjà absente: rien à publier'); assert.equal(none.b.publish.error, undefined);
     } finally { server.closeAllConnections(); await new Promise(r => server.close(r)); await t.close(); }
   });
 

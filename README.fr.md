@@ -213,6 +213,8 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 - Chaque conteneur appartient à son workflow (`COMPOSE_PROJECT_NAME=hub-<workflow>`, ou une étiquette `syshub.owner`). Chaque minute, le hub envoie la liste des workflows encore en cours.
   Un conteneur dont plus aucun agent ne se sert est arrêté puis supprimé après un délai de grâce, avec ses réseaux et ses volumes. Si le hub ne donne plus de nouvelles, seuls les conteneurs très anciens sont supprimés.
 - La page *Infrastructure* montre en direct les conteneurs de la VM, par workflow : ils apparaissent et disparaissent quand les agents les lancent ou les arrêtent, avec le processeur et la mémoire chaque seconde, et les derniers changements. Elle montre aussi le journal du nettoyage, et permet de donner ou de retirer l'accès de chaque machine (le hub installe le client docker s'il manque).
+  Le client docker s'installe avec sudo : coche plutôt « Donner l'accès à la VM Docker » dans l'installation de la machine,
+  et le mot de passe admin que tu y donnes sert une seule fois, pour l'installation et pour l'accès.
 
 ### Un navigateur de test, à regarder en direct
 

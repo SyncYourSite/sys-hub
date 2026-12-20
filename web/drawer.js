@@ -527,13 +527,18 @@ async function setupPanel(el, d) {
   if (!d.node) return newNodeForm(el, info);
   const snap = S.setup[d.node] || await loadSetup(d.node);
   const draftKey = (k) => `su:${d.node}:${k}`;
+  // accès à la VM Docker: proposé à une machine qui n'en est pas une, quand le hub en a une
+  const all = S.state?.nodes || []; const me = all.find((n) => n.id === d.node);
+  const dockAsk = !!me && !(me.caps || []).includes('docker') && all.some((n) => (n.caps || []).includes('docker'));
   const input = (k, ph, value = '') => { const i = h('input', { id: `su-${k}`, placeholder: ph }); i.value = S.drafts[draftKey(k)] ?? value; i.addEventListener('input', () => { S.drafts[draftKey(k)] = i.value; }); return i; };
   const brainsRepo = input('brains', 'git@github.com:toi/brains.git', info.brainsRepo || ''); const owners = input('owners', 'acme, alice', (info.owners || []).join(', '));
   const repos = h('textarea', { id: 'su-repos', rows: 2, placeholder: 'acme/site-client (un par ligne)' }); repos.value = S.drafts[draftKey('repos')] ?? ''; repos.addEventListener('input', () => { S.drafts[draftKey('repos')] = repos.value; });
   const chk = (k, label, hint) => { const c = h('input', { type: 'checkbox', id: `su-${k}`, checked: S.drafts[draftKey(k)] === '1', onchange: (e) => { S.drafts[draftKey(k)] = e.target.checked ? '1' : '0'; } }); return h('label', { class: 'check' }, c, h('span', {}, label, ' ', h('span', { class: 'muted', text: hint }))); };
   const list = (t) => t.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
   const options = (extra = {}) => { const o = { wait: false, ...extra }; if (brainsRepo.value.trim()) o.brainsRepo = brainsRepo.value.trim(); const ow = list(owners.value); if (ow.length) o.owners = ow; const rp = list(repos.value); if (rp.length) o.repos = rp;
-    o.installPackages = S.drafts[draftKey('pkgs')] === '1'; o.installClaude = S.drafts[draftKey('claude')] === '1'; return o; };
+    o.installPackages = S.drafts[draftKey('pkgs')] === '1'; o.installClaude = S.drafts[draftKey('claude')] === '1';
+    if (dockAsk) o.installDocker = S.drafts[draftKey('docker')] === '1';
+    return o; };
   // ---- accès administrateur: ssh-agent du hub, ou mot de passe / clé privée donnés ici (gardés en mémoire par le hub) ----
   const nodeConf = (S.state.nodes || []).find((n) => n.id === d.node) || {};
   const reach = snap.steps.find((s) => s.id === 'reach'); const needsAdmin = !!(reach && reach.state === 'failed' && reach.data && reach.data.needs === 'admin');
@@ -550,8 +555,8 @@ async function setupPanel(el, d) {
     const adm = adminBody();
     if (af.method !== 'agent' && !adm && !snap.admin) { toast(af.method === 'password' ? 'Mot de passe administrateur manquant.' : 'Clé privée manquante.'); $('#su-adm-' + (af.method === 'password' ? 'password' : 'key'))?.focus(); return; }
     if (adm) o.admin = adm;
-    if (o.installPackages || o.installClaude) {
-      const ok = await confirmDialog({ title: 'Installer des logiciels sur la machine ?', text: `${o.installPackages ? 'git, jq et curl seront installés avec sudo (apt-get). ' : ''}${o.installClaude ? 'Claude Code sera téléchargé depuis claude.ai/install.sh et installé pour l\'utilisateur de la machine. ' : ''}Le hub ne fait que lancer ces commandes; tu peux les lire dans le journal.`, ok: 'Installer' });
+    if (o.installPackages || o.installClaude || o.installDocker) {
+      const ok = await confirmDialog({ title: 'Installer des logiciels sur la machine ?', text: `${o.installPackages ? 'git, jq et curl seront installés avec sudo (apt-get). ' : ''}${o.installClaude ? 'Claude Code sera téléchargé depuis claude.ai/install.sh et installé pour l\'utilisateur de la machine. ' : ''}${o.installDocker ? 'Le client docker et compose seront installés avec sudo (apt-get) s\'ils manquent, sans démon local, et la machine recevra l\'accès à la VM Docker (clé réduite à docker). ' : ''}Le hub ne fait que lancer ces commandes; tu peux les lire dans le journal.`, ok: 'Installer' });
       if (!ok) return;
     }
     const r = await act(() => api(`/api/setup/${d.node}/run`, 'POST', o), null);
@@ -625,7 +630,8 @@ async function setupPanel(el, d) {
       h('div', { class: 'field' }, h('label', { text: 'URL Git des Brains (cloné par la machine elle-même)' }), brainsRepo),
       h('div', { class: 'field' }, h('label', { text: 'Propriétaires GitHub autorisés à cloner' }), owners),
       h('div', { class: 'field' }, h('label', { text: 'Dépôts du projet à cloner' }), repos),
-      chk('pkgs', 'Installer git, jq, curl si absents (Debian/Ubuntu, sudo).', 'Sinon je te donne la commande.'), chk('claude', 'Installer Claude Code si absent.', 'Sinon je te donne la commande.')),
+      chk('pkgs', 'Installer git, jq, curl si absents (Debian/Ubuntu, sudo).', 'Sinon je te donne la commande.'), chk('claude', 'Installer Claude Code si absent.', 'Sinon je te donne la commande.'),
+      dockAsk ? chk('docker', 'Donner l\'accès à la VM Docker (client docker installé avec sudo s\'il manque).', 'Pour les tests et les applications des relectures : ton mot de passe sert une seule fois.') : null),
     snap.done ? h('div', { class: 'row' }, h('button', { class: 'primary', text: 'Créer un workflow pour cette machine', onclick: () => openDrawer({ type: 'newwf' }) }), h('button', { text: 'Cloner un dépôt', onclick: () => openDrawer({ type: 'clone', node: d.node }) })) :
       h('div', { class: 'row' }, h('button', { class: 'primary', id: 'setup-run', disabled: snap.running, text: snap.running ? 'Installation en cours…' : hasManual ? 'Reprendre' : 'Installer', onclick: () => run() })));
 }

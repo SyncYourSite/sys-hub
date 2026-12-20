@@ -34,6 +34,9 @@ export interface SetupOptions {
   confirmFingerprint?: string;
   /** Installer `claude` (installeur officiel) et/ou git/jq/curl (apt-get) sur la machine, avec accord explicite. */
   installClaude?: boolean; installPackages?: boolean;
+  /** Donner à la machine l'accès à la VM Docker pendant l'installation (le client docker s'installe avec sudo s'il manque):
+   *  le mot de passe admin donné pour l'installation sert une seule fois, pour tout. */
+  installDocker?: boolean;
   /** URL Git des Brains (clone par les accès Git de la machine). */
   brainsRepo?: string; owners?: string[];
   /** Dépôts du projet à cloner sur la machine (propriétaire/nom), avec les accès Git de la machine. */
@@ -286,6 +289,9 @@ export class SetupEngine extends EventEmitter {
   /** Un projet supprimé dans le hub, ajouté de nouveau par l'étape « Dépôts du projet » (src/projectdel.ts s'y branche): une
    *  suppression de sa copie déjà en route est attendue avant de cloner, puis le projet n'est plus caché. Sans lui: le clonage. */
   readd: (name: string, clone: () => Promise<Cloned>) => Promise<Cloned> = (_name, clone) => clone();
+  /** Accès de la machine à la VM Docker (src/docker.ts grant: client docker installé par l'admin s'il manque, clé réduite à
+   *  docker sur la VM), pour l'option installDocker. Branché par le hub une fois la VM Docker connue. */
+  grantDocker: ((id: string) => Promise<unknown>) | null = null;
   constructor(d: SetupDeps) { super(); this.d = d; }
 
   private get knownHosts() { return join(this.d.data, 'known_hosts'); }
@@ -660,7 +666,14 @@ echo home="$(as_agent 'echo $HOME')"
         if (missing.length) return { state: 'manual', detail: `Manquent sur la machine: ${missing.join(', ')}`, output: r.stdout, data: { needs: 'packages', tools: t, instructions: `Installe ${missing.join(' ')} sur la machine (ex. sudo apt-get install -y ${missing.join(' ')}), ou autorise l'installation automatique (Debian/Ubuntu).` } };
         if (t.claude === 'absent') return { state: 'manual', detail: 'claude n\'est pas installé sur la machine', output: r.stdout, data: { needs: 'claude', tools: t, instructions: `Sur la machine, en tant que ${agent}:\n  curl -fsSL https://claude.ai/install.sh | bash\nou autorise l'installation depuis le hub.` } };
         const warn = t.node === 'absent' ? ' · node absent: le serveur MCP « brains » restera bloqué sur cette machine' : '';
-        return { state: 'ok', detail: `git ${t.git?.replace(/^git version /, '')} · jq ${t.jq} · claude ${t.claude}${warn}`, data: t };
+        // accès à la VM Docker demandé: maintenant, tant que l'accès admin de l'installation est là (client docker par sudo)
+        let dock = '';
+        if (o.installDocker) {
+          if (!this.grantDocker) return { state: 'manual', detail: 'accès à la VM Docker indisponible ici : donne-le dans Infrastructure', data: { needs: 'docker', tools: t } };
+          try { await this.grantDocker(id); dock = ' · accès à la VM Docker donné'; }
+          catch (e) { return { state: 'manual', detail: `accès à la VM Docker : ${(e as Error).message.slice(0, 300)}`, data: { needs: 'docker', tools: t } }; }
+        }
+        return { state: 'ok', detail: `git ${t.git?.replace(/^git version /, '')} · jq ${t.jq} · claude ${t.claude}${warn}${dock}`, data: t };
       }
       case 'login': {
         if (dockerOnly(node)) return { state: 'skipped', detail: 'VM Docker : pas de session Claude ici' };

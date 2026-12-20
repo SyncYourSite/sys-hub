@@ -489,10 +489,14 @@ export function createServerFor(hub: Hub): Server {
           const text = typeof body.text === 'string' ? body.text : '';
           const err = checkReviewRecipe(text); if (err) return send(res, 422, { errors: [err] });
           const file = writeReviewRecipe(cfg.brains, p, text);
-          const pub = await hub.publish([file], text.trim() ? `recette de relecture du projet ${p}` : `recette de relecture du projet ${p} retirée`);
-          hub.logs.add({ source: 'hub', node: null, level: 'info', kind: 'brains', text: `recette de relecture du projet ${p} ${text.trim() ? 'enregistrée' : 'retirée'}${pub.error ? ` (${pub.error})` : pub.pushed ? ' et publiée' : ''}` });
+          // publiée seulement si elle a changé (même texte, ou retirée sans jamais avoir existé: rien à publier); les
+          // machines la lisent au lancement de chaque relecture: synchronisées tout de suite, comme depuis la page Brains
+          const changed = !existsSync(join(cfg.brains, '.git')) || (await brainsChanges(cfg.brains).catch(() => [{ path: file }])).some(c => c.path === file);
+          const pub = changed ? await hub.publish([file], text.trim() ? `recette de relecture du projet ${p}` : `recette de relecture du projet ${p} retirée`) : { commit: null, pushed: false };
+          const synced = pub.pushed ? await syncNodes() : {};
+          hub.logs.add({ source: 'hub', node: null, level: pub.error ? 'warn' : 'info', kind: 'brains', text: `recette de relecture du projet ${p} ${text.trim() ? 'enregistrée' : 'retirée'}${pub.error ? ` (${pub.error})` : pub.pushed ? ' et publiée' : changed ? '' : ' (inchangée)'}` });
           bus.emit('push', { type: 'project', data: p });
-          return send(res, 200, { ok: true, publish: pub });
+          return send(res, 200, { ok: true, changed, publish: pub, synced });
         }
         // branche de base: les branches d'origin du dépôt du projet et de chacun de ses dépôts liés, leur branche par défaut et
         // celle réglée (lues sur un serveur qui a le dépôt; un dépôt illisible dit pourquoi, les autres sont donnés)
@@ -625,7 +629,7 @@ export function createServerFor(hub: Hub): Server {
         if (!hub.nodes().some(n => n.id === b)) throw new HttpError(404, 'machine inconnue');
         if (m === 'GET' && !c) return send(res, 200, hub.setup.snapshot(b));
         if (m === 'POST' && c === 'run') {
-          const o = { confirmFingerprint: body.confirmFingerprint, installClaude: body.installClaude === true, installPackages: body.installPackages === true, brainsRepo: body.brainsRepo, owners: Array.isArray(body.owners) ? body.owners.map(String) : undefined, repos: Array.isArray(body.repos) ? body.repos.map(String) : undefined };
+          const o = { confirmFingerprint: body.confirmFingerprint, installClaude: body.installClaude === true, installPackages: body.installPackages === true, installDocker: body.installDocker === true, brainsRepo: body.brainsRepo, owners: Array.isArray(body.owners) ? body.owners.map(String) : undefined, repos: Array.isArray(body.repos) ? body.repos.map(String) : undefined };
           // accès admin donné dans la page (hub sans ssh-agent): vérifié, puis gardé en mémoire seulement
           let cred: ReturnType<typeof adminCredOf> | null = null;
           if (body.admin !== undefined && body.admin !== null) { try { cred = adminCredOf(body.admin); } catch (e) { throw bad((e as Error).message); } }

@@ -206,6 +206,8 @@ forced command carries the orders, and a single journal records everything.
 - Every container belongs to its workflow (`COMPOSE_PROJECT_NAME=hub-<workflow>`, or a `syshub.owner` label). Every minute the hub sends the list of workflows still running.
   A container that no agent uses anymore is stopped and removed after a grace period, with its networks and volumes. If the hub goes silent, only very old containers are removed.
 - *Infrastructure* shows the VM's containers live, grouped by workflow: they appear and disappear as agents start and stop them, with CPU and memory every second and the latest changes. It also shows the cleanup log, and lets you give or remove each machine's access (the hub installs the docker client if it is missing).
+  Installing the docker client needs sudo: tick « Donner l'accès à la VM Docker » in the machine's installation instead,
+  and the admin password you give there is used once, for the installation and the access.
 
 ### A test browser you can watch live
 

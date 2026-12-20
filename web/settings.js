@@ -299,8 +299,13 @@ function recipeCard(p) {
     ta.addEventListener('input', () => { S.drafts[`recipe:${p}`] = ta.value; });
     fill(box, h('label', { text: `Fichier compose (${r.path})` }), ta, h('div', { class: 'hint', text: RECIPE_VARS }),
       h('div', { class: 'row' }, h('button', { class: 'primary sm', 'data-key': 'rv-save', onclick: () => act(async () => {
-        await api(`/api/projects/${encodeURIComponent(p)}/review-recipe`, 'PUT', { text: ta.value }); delete S.drafts[`recipe:${p}`];
-      }, ta.value.trim() ? 'Recette enregistrée dans les Brains.' : 'Recette retirée : la relecture lance l\'application du dépôt seule.') }, 'Enregistrer la recette')));
+        const gone = !ta.value.trim();
+        const r = await api(`/api/projects/${encodeURIComponent(p)}/review-recipe`, 'PUT', { text: ta.value }); delete S.drafts[`recipe:${p}`];
+        // publiée (les machines la reçoivent), inchangée, ou gardée sur le hub seulement: dit tel quel
+        toast(r.publish?.error ? `${gone ? 'Recette retirée' : 'Recette enregistrée'} sur le hub, mais pas publiée : ${r.publish.error}`
+          : !r.changed ? 'Recette déjà à jour.'
+          : gone ? 'Recette retirée : la relecture lance l\'application du dépôt seule.' : 'Recette publiée dans les Brains : les machines la reçoivent.');
+      }) }, 'Enregistrer la recette')));
   }).catch((e) => fill(box, h('div', { class: 'banner', text: e.message })));
   return h('section', { class: 'card sc wide', 'data-recipe': '' },
     h('div', { class: 'sc-h' }, h('span', { class: 'sc-ic' }, icon('test', 'xs')), h('div', {}, h('h3', { text: 'Application complète pour la relecture' }),

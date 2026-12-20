@@ -243,6 +243,27 @@ describe('Installation automatique des machines', () => {
         assert.equal(f.hub.setup.snapshot('mini')!.steps.find(x => x.id === 'tools')!.state, 'ok');
       } finally { await f.close(); }
     });
+    it('accès à la VM Docker pendant l\'installation: seulement sur demande, avec l\'accès admin de l\'installation; un échec arrête sur une action claire', async () => {
+      const f = sshHub({ admin: goodAdmin(), hostKeys: scanOf(KEY('SHA256:' + 'A'.repeat(43))) });
+      try {
+        // branché sur la vraie VM Docker du hub: ici il n'y en a pas, et l'étape le dit au lieu de passer en silence
+        assert.equal(typeof f.hub.setup.grantDocker, 'function');
+        f.hub.setup.addNode(NEW);
+        let s = await f.hub.setup.run('mini', confirmed({ installDocker: true }));
+        const tools = () => s.steps.find(x => x.id === 'tools')!;
+        assert.equal(tools().state, 'manual'); assert.match(tools().detail, /accès à la VM Docker : aucune VM Docker/);
+        assert.equal(s.steps.find(x => x.id === 'login')!.state, 'pending', 'l\'installation s\'arrête là');
+        // VM Docker joignable: l'accès est donné pendant l'étape, quand l'accès admin de l'installation est encore là
+        const granted: string[] = [];
+        f.hub.setup.grantDocker = async (id) => { granted.push(id); };
+        s = await f.hub.setup.run('mini', confirmed({ installDocker: true }));
+        assert.deepEqual(granted, ['mini']); assert.equal(tools().state, 'ok'); assert.match(tools().detail, /accès à la VM Docker donné/);
+        // sans la case: jamais demandé
+        f.hub.setup.reset('mini', 'tools'); granted.length = 0;
+        s = await f.hub.setup.run('mini', confirmed());
+        assert.deepEqual(granted, []); assert.equal(tools().state, 'ok'); assert.doesNotMatch(tools().detail, /VM Docker/);
+      } finally { await f.close(); }
+    });
     it('dépôts: un propriétaire non autorisé ou un clone impossible deviennent des actions claires, jamais un échec muet', async () => {
       const calls: string[] = []; let mode: 'owner' | 'git' | 'ok' = 'owner';
       const f = sshHub({ admin: goodAdmin(), hostKeys: scanOf(KEY('SHA256:' + 'A'.repeat(43))) });

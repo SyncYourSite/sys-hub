@@ -285,6 +285,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   const docker = new DockerHosts({ db, transport, nodes: () => nodes, data: cfg.data,
     log: (text, level) => { logs.add({ source: 'hub', node: null, level: level ?? 'info', kind: 'docker', text }); }, onChange: () => bus.emit('push', { type: 'docker', data: null }),
     installClient: id => setup.dockerClient(id), onLive: (host, data) => bus.emit('push', { type: 'docker-live', data: { host, ...data } }) });
+  setup.grantDocker = id => docker.grant(id);     // option « accès à la VM Docker » de l'installation d'une machine
   const browsers = new Browsers({ db, transport, relays, nodes: () => nodes, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'docker', text }); } });
   runs.prepare = (r, n, t) => browsers.prepare(r, n, t);
   const ghHub = new GitHubAccount({ data: cfg.data, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'github', text }); bus.emit('push', { type: 'github', data: 'hub' }); } });
