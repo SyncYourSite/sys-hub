@@ -233,7 +233,7 @@ edges:
     assert.notEqual(g2.id, gate.id);
     const old = await (await fetch(`${c.base}/api/gates/${gate.id}`)).json() as any;
     assert.deepEqual(old.images, [{ id: img.id, url: img.url, name: img.name }]);
-    assert.deepEqual(t.hub.engine.snapshot(prId)!.iterations, { '__fix:review': 1 });
+    assert.deepEqual(t.hub.engine.snapshot(prId)!.iterations, {}, 'une correction de relecture n\'est pas comptée : elle n\'a pas de limite');
   });
 
   it('relecture que personne ne peut corriger: la raison (fixWhy) part avec la relecture, la vue du workflow et « À traiter »', async () => {
