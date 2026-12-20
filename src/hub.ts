@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { Db } from './db.ts';
 import { RunManager } from './runs.ts';
-import { PipelineEngine, type ValidationCtx } from './pipeline.ts';
+import { PipelineEngine, parsePipelineText, type ValidationCtx } from './pipeline.ts';
 import { PreviewService, reviewTarget } from './preview.ts';
 import { LocalTransport, SshTransport, type Transport } from './transport.ts';
 import { ClaudeLogins } from './claudelogin.ts';
@@ -153,6 +153,8 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     // relecture: l'application de la branche sur le serveur « Test et hébergement » du projet (réglages du projet)
     previewTarget: repo => { const c = confIf(repo); return c ? reviewTarget(c, nodes) : 'no-host'; },
     baseOf: (project, repo) => PROJECT_RE.test(project) ? baseFor(project, repo) : null,
+    // l'application laissée en marche par le test (previews créé plus bas, appelé seulement après)
+    reusePreview: (gateId): Promise<boolean> | null => previews.reuse(gateId),
   } });
   // l'observateur se branche sur le relais de l'aperçu: chaque page de l'application testée passe par lui (tasks: créé plus bas)
   const observer = new Observer({ db, data: cfg.data, runs, nodes: () => nodes, confOf, tasks: () => tasks,
@@ -164,7 +166,8 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     dockerHttp: (host, ctr, port, req) => docker.http(host, ctr, port, req), plan: id => engine.previewPlan(id),
     // VM réglée « publier les applications des relectures sur son adresse » (infra/nodes.yml: publish_previews)
     dockerPublish: (host, ctr, port) => docker.publish(host, ctr, port),
-    publishAddr: (host) => { const n = nodes.find(x => x.id === host); return n?.publish_previews ? publicAddr(n) : null; } });
+    publishAddr: (host) => { const n = nodes.find(x => x.id === host); return n?.publish_previews ? publicAddr(n) : null; },
+    vmAddrs: () => nodes.filter(n => n.caps.includes('docker')).flatMap(n => { const a = publicAddr(n); return a ? [{ id: n.id, addr: a }] : []; }) });
   const bus = new EventEmitter();
   logs.on('log', e => bus.emit('push', { type: 'log', data: e }));
   runs.on('run:stderr', (d: { runId: string; nodeId: string | null; lines: string[] }) => {
@@ -251,7 +254,13 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     pubQ = job; return job;
   };
   const tasks = new TaskBoard({ db, engine, runs, confOf, uploads,
-    start: async (pipeline, task, repo, branch, images, base) => engine.start(readPipeline(cfg.brains, pipeline), task, { repo, ...(branch ? { branch } : {}), ...(images?.length ? { images } : {}), ...(base ? { base } : {}) }),
+    start: async (pipeline, task, repo, branch, images, base, skip) => {
+      const yaml = readPipeline(cfg.brains, pipeline);
+      // les étapes à sauter de la tâche: seulement celles de ce workflow (choisies pour un autre, elles ne bloquent pas le lancement)
+      const ids = new Set((parsePipelineText(yaml).pipeline?.steps ?? []).filter(s => s.type !== 'input').map(s => s.id));
+      const sk = (skip ?? []).filter(x => ids.has(x));
+      return engine.start(yaml, task, { repo, ...(branch ? { branch } : {}), ...(images?.length ? { images } : {}), ...(base ? { base } : {}), ...(sk.length ? { skip: sk } : {}) });
+    },
     pipelineId: (project, name) => pipelineIdFor(cfg.brains, project, name),
     log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'tasks', text }); }, files: join(cfg.data, 'task-files') });
   tasks.attach();

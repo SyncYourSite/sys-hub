@@ -43,8 +43,21 @@ interface Row {
   origin: string | null; deleted_at: number | null;
   /** Branche de base choisie pour cette tâche seule (null: celle du projet): ses branches en partent, sa pull request la vise. */
   base: string | null;
+  /** Étapes du workflow à sauter pour cette tâche (JSON, ex. ["test","security"]): données au lancement, et au lancement en
+   *  cours quand on les change. null: toutes. */
+  skip: string | null;
 }
 /** Champs réservés au hub (sous-tâches d'équipe, cartes automatiques): jamais repris d'une requête. */
+/** Étapes à sauter d'une tâche: identifiants d'étapes (comme dans le workflow), 30 au plus. */
+const STEP_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+function parseSkip(v: unknown): string[] {
+  if (v === null || v === '') return [];
+  if (!Array.isArray(v) || v.length > 30) throw new Error('skip: liste d\'étapes attendue');
+  const out = [...new Set(v.map(x => String(x).trim()))];
+  for (const x of out) if (!STEP_ID.test(x)) throw new Error(`skip: étape invalide « ${x.slice(0, 40)} »`);
+  return out;
+}
+const skipOf = (s: string | null | undefined): string[] => { try { const v = JSON.parse(s ?? '[]'); return Array.isArray(v) ? v.map(String) : []; } catch { return []; } };
 interface Internal { parentId?: string; teamRef?: string; branch?: string; assignee?: string; origin?: 'hub' | 'auto' | 'team' }
 interface TeamTaskRow { pipeline_run_id: string; step_id: string; round: number; key: string; title: string; details: string | null; state: string; agent: number | null; run_id: string | null; branch: string; note: string | null }
 type AttRow = UploadRow & { task_id: string; added_at: number };
@@ -55,7 +68,8 @@ export interface TaskOpts {
   /** Lance un workflow (id Brains « projet/fichier.yml ») sur une demande; renvoie l'id du lancement. images: identifiants
    *  d'uploads (pièces jointes et images des commentaires), donnés aux premiers agents. */
   /** base: la branche de base choisie pour la tâche (vide: celle du projet). */
-  start: (pipeline: string, task: string, repo: string, branch?: string, images?: string[], base?: string) => Promise<string>;
+  /** skip: les étapes à sauter (celles que ce workflow n'a pas sont ignorées). */
+  start: (pipeline: string, task: string, repo: string, branch?: string, images?: string[], base?: string, skip?: string[]) => Promise<string>;
   /** Images envoyées par l'humain: pièces jointes des tâches, images des commentaires. */
   uploads?: Uploads;
   /** Identifiant Brains d'un workflow d'après son nom (cartes des workflows lancés ailleurs). */
@@ -157,6 +171,7 @@ export class TaskBoard extends EventEmitter {
     return {
       id: r.id, key: `${keyPrefix(r.project)}-${r.num}`, project: r.project, title: r.title, description: r.description ?? '', status: r.status,
       priority: r.priority ?? 'none', parentId: r.parent_id, teamRef: r.team_ref, pipeline: r.pipeline, pipelineRunId: r.pipeline_run_id, branch: r.branch, base: r.base ?? null,
+      skip: skipOf(r.skip),
       assignee: r.assignee, blocked: r.blocked, ext: r.ext_id ? { source: r.ext_source, id: r.ext_id, url: r.ext_url } : null,
       position: r.position ?? 0, createdAt: r.created_at, updatedAt: r.updated_at, doneAt: r.done_at, origin: r.origin ?? 'hub',
       children: kids.length ? { total: kids.length, done: kids.filter(k => k.status === 'done').length } : null,
@@ -212,7 +227,7 @@ export class TaskBoard extends EventEmitter {
   }
 
   /** by: « toi » pour une modification depuis l'interface, « hub » quand le hub la fait (pull request ouverte…). */
-  update(id: string, p: { title?: unknown; description?: unknown; status?: unknown; priority?: unknown; position?: unknown; branch?: unknown; base?: unknown }, by: By = 'toi') {
+  update(id: string, p: { title?: unknown; description?: unknown; status?: unknown; priority?: unknown; position?: unknown; branch?: unknown; base?: unknown; skip?: unknown }, by: By = 'toi') {
     const r = this.need(id); const cols: Partial<Row> = {};
     if (p.title !== undefined) { const t = String(p.title).replace(/\s+/g, ' ').trim().slice(0, 200); if (!t) throw new Error('titre requis'); cols.title = t; }
     if (p.description !== undefined) cols.description = String(p.description).slice(0, 20_000);
@@ -227,7 +242,21 @@ export class TaskBoard extends EventEmitter {
       if (b !== (r.base ?? '')) this.event(id, 'base', b ? `Branche de base : ${b}` : 'Branche de base : celle du projet', by);
       cols.base = b || null;
     }
+    // étapes à sauter (ex. test et sécurité, pour relire soi-même l'application): gardées pour les prochains lancements, et
+    // données tout de suite au lancement en cours (celles qui n'ont pas encore commencé)
+    let live: string[] | null = null;
+    if (p.skip !== undefined) {
+      const list = parseSkip(p.skip);
+      const was = skipOf(r.skip);
+      if (list.join(',') !== was.join(',')) this.event(id, 'skip', list.length ? `Étapes sautées : ${list.join(', ')}` : 'Toutes les étapes du workflow seront lancées', by);
+      cols.skip = list.length ? JSON.stringify(list) : null; live = list;
+    }
     this.touch(id, cols, by);
+    if (live && r.pipeline_run_id) {
+      const pr = this.db.get<{ state: string }>('SELECT state FROM pipeline_runs WHERE id=?', r.pipeline_run_id);
+      const known = new Set((this.o.engine.snapshot(r.pipeline_run_id)?.steps ?? []).filter(s => s.type !== 'input').map(s => s.id));
+      if (pr && !['done', 'cancelled'].includes(pr.state)) this.o.engine.setSkip(r.pipeline_run_id, live.filter(x => known.has(x)));
+    }
     return this.get(id);
   }
 
@@ -334,7 +363,7 @@ export class TaskBoard extends EventEmitter {
     // le serveur (git refuserait de l'ouvrir une 2e fois), comme ses branches d'équipe <branche>-<tâche>.
     const mine = r.branch && !r.branch.startsWith('hub/') && okBranch(r.branch) ? r.branch : undefined;
     const own = mine && !this.db.get('SELECT 1 AS x FROM pipeline_runs WHERE repo=? AND branch=? LIMIT 1', r.project, mine) ? mine : undefined;
-    try { prId = await this.o.start(pipeline, text, r.project, own, images.length ? images : undefined, r.base ?? undefined); }
+    try { prId = await this.o.start(pipeline, text, r.project, own, images.length ? images : undefined, r.base ?? undefined, skipOf(r.skip)); }
     finally { this.launching--; this.launchingIds.delete(id); }
     // chaque lancement reste à sa carte: un ancien (relancée depuis) ne crée jamais de carte « auto » ni ne change son statut
     for (const p of [r.pipeline_run_id, prId]) if (p) this.db.run('INSERT OR IGNORE INTO task_runs(pipeline_run_id, task_id, created_at) VALUES(?,?,?)', p, id, Date.now());

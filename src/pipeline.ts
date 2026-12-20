@@ -326,6 +326,9 @@ export interface EngineHooks {
   /** La branche de base d'un dépôt du projet ({{base}}): celle des réglages, sinon sa branche par défaut vue par les
    *  machines; null si personne ne la connaît encore. */
   baseOf?: (project: string, repo: string) => string | null;
+  /** La relecture s'ouvre: l'application laissée en marche par le test, si un agent en a donné une. null: aucune, le moteur
+   *  lance tout de suite celle de la branche; sinon la vérification (true: réutilisée; false: celle de la branche est lancée). */
+  reusePreview?: (gateId: string) => Promise<boolean> | null;
 }
 export interface PreviewTarget { host: string; node: string; app: string }
 const PREVIEW_WHY = {
@@ -670,8 +673,17 @@ export class PipelineEngine extends EventEmitter {
       if (!open) {
         this.db.run('INSERT INTO gates(id,pipeline_run_id,step_id,state,created_at) VALUES(?,?,?,?,?)', id, prId, step.id, 'pending', Date.now());
         this.addVisit(prId, step.id, id);
-        // l'application de la branche, pour toute relecture (sauf preview: false): lancée en même temps que la porte s'ouvre
-        try { this.launchPreview(prId, step, id); } catch (e) { this.log(`aperçu ${step.id}: ${(e as Error).message}`); }
+        // l'application de la branche, pour toute relecture (sauf preview: false): celle que le test a laissée en marche si
+        // elle convient (rien à reconstruire), sinon lancée en même temps que la porte s'ouvre
+        const launch = () => { try { this.launchPreview(prId, step, id); } catch (e) { this.log(`aperçu ${step.id}: ${(e as Error).message}`); } };
+        const check = step.preview === false ? null : this.hooks.reusePreview?.(id) ?? null;
+        if (!check) launch();
+        else void check.catch(() => false).then(ok => {
+          try {
+            const g = this.db.get<{ state: string; preview_run: string | null }>('SELECT state, preview_run FROM gates WHERE id=?', id);
+            if (!ok && g?.state === 'pending' && !g.preview_run) launch();
+          } catch { /* hub arrêté pendant la vérification */ }
+        });
         this.emit('gate:opened', { prId, gateId: id });
       }
       return;

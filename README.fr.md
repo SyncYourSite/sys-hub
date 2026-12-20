@@ -115,6 +115,13 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 - **Ta branche de base, pas `main`** : chaque dépôt part de sa branche par défaut sur GitHub (`dev`, `main`…). Dans les
   réglages du projet, tu peux en choisir une autre parmi ses branches (`v3`, par exemple), pour le dépôt du projet et pour
   chaque dépôt lié, et une tâche peut choisir la sienne. Les branches de travail en partent et les pull requests la visent.
+- **Sauter des étapes pour une tâche** : la ligne « Étapes » du panneau d'une tâche liste celles de son workflow. Décoche
+  Test et Sécurité, par exemple, pour tester toi-même l'application à la relecture. Le choix reste sur la tâche pour ses
+  prochains lancements ; pendant un lancement, il vaut pour les étapes qui n'ont pas encore commencé.
+- **La relecture réutilise l'application du test** : quand le testeur laisse l'application en marche sur la VM Docker
+  (front, API, base…) et donne son adresse dans `.hub/review.json` (`"app": "http://<VM>:<port>"`), la relecture ouvre
+  celle-là, sans rien reconstruire, si le code n'a pas changé depuis le test et si elle répond. Sinon le hub lance
+  l'application de la branche comme avant.
 - **Ton Mac comme serveur iOS** : un guide en 5 étapes ajoute ton Mac avec les capacités `build` et `ios`, pour que les
   agents compilent avec Xcode et pilotent le Simulateur iOS.
 

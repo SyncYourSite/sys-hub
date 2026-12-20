@@ -114,6 +114,7 @@ const MIGRATIONS: [table: string, column: string, ddl: string][] = [
   // branche de base choisie pour ce lancement (une tâche peut en choisir une autre que celle du projet); vide: celle du projet
   ['pipeline_runs', 'base', 'TEXT'],
   ['tasks', 'base', 'TEXT'],
+  ['tasks', 'skip', 'TEXT'],
 ];
 
 export class Db {

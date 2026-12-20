@@ -111,6 +111,13 @@ forced command carries the orders, and a single journal records everything.
 - **Your base branch, not `main`**: each repository starts from its default branch on GitHub (`dev`, `main`…). In the
   project settings you can pick another one from its branches (`v3`, say), for the project's repository and for each
   linked repository, and a task can pick its own. Work branches start from it and pull requests target it.
+- **Skip steps for one task**: the « Étapes » row of a task's panel lists its workflow's steps. Untick Test and Security,
+  for example, to test the application yourself at review. The choice stays on the task for its next launches; during a
+  launch, it applies to the steps that have not started yet.
+- **The review reuses the tested application**: when the tester leaves the application running on the Docker VM (front
+  end, API, database…) and gives its address in `.hub/review.json` (`"app": "http://<VM>:<port>"`), the review opens
+  that one, rebuilding nothing, as long as the code has not changed since the test and it answers. Otherwise the hub
+  starts the branch's application as before.
 - **Your Mac as an iOS worker**: a 5-step guide adds your Mac with the `build` and `ios` capabilities, so agents can build
   with Xcode and drive the iOS Simulator.
 

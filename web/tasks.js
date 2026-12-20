@@ -1116,6 +1116,7 @@ function panel(d, t0) {
     }
     // une sous-tâche finie: le dev qui l'a faite, nommé par sa place (jamais le numéro du hub, assignee)
     const by = t.parentId && t.status === 'done' ? devName(t) : null;
+    const skipEl = skipPick(t);
     return h('dl', { class: 'td-props' },
       row('pulse', 'Statut', h('span', { class: 'td-val-row' }, statusBtn(t, 'tp-status-p'), wfActive(t) || follows(t) ? muted('suit le workflow') : null)),
       row('flag', 'Priorité', prioBtn(t, 'tp-prio-p')),
@@ -1130,6 +1131,7 @@ function panel(d, t0) {
             : by ? h('span', { class: 'td-person' }, avatar({ group: 'dev' }), h('span', { text: by }), muted('· a fini'))
               : muted(t.parentId && t.status === 'done' ? 'Un dev de l\'équipe' : 'Personne')),
       row('merge', 'Workflow', wf),
+      skipEl ? row('check', 'Étapes', skipEl) : null,
       row('branch', 'Branche', t.branch ? h('span', { class: 'td-val-row' }, h('span', { class: 'td-br', title: t.branch }, icon('branch', 'xs'), h('span', { text: t.branch })), push) : muted('Pas encore de branche')),
       row('clock', 'Créée', h('span', {}, timeEl(t.createdAt), t.origin && t.origin !== 'hub' ? muted(` · ${{ auto: 'par un workflow', team: 'par le manager', observer: 'par l\'observateur' }[t.origin] || t.origin}`) : null)),
       row('pencil', 'Modifiée', timeEl(t.updatedAt)));
@@ -1304,6 +1306,36 @@ function panel(d, t0) {
     })));
   }
 
+  // ---- étapes du workflow pour cette tâche: décochée, une étape est sautée (ex. Test et Sécurité, pour tester toi-même
+  // l'application à la relecture). Gardé pour les prochains lancements; pendant un lancement, celles qui n'ont pas commencé ----
+  function skipPick(t) {
+    if (t.parentId) return null;                           // une sous-tâche suit sa tâche
+    const snap = st.snap && t.pipelineRunId && Array.isArray(st.snap.steps) && !['done', 'cancelled'].includes(st.snap.state) ? st.snap : null;
+    let flow = snap;
+    if (!flow) {
+      const wf = wfFor(t); if (!wf) return null;
+      const defs = (S.wfDefs ||= {});
+      if (!(wf in defs)) { defs[wf] = null; api(`/api/pipelines/${wf}`).then((d) => { defs[wf] = d; refresh(true); }, () => { defs[wf] = false; }); }
+      const d = defs[wf]; if (!d || !d.pipeline) return null;
+      flow = { steps: d.pipeline.steps, spec: { edges: d.pipeline.edges || [] } };
+    }
+    const steps = stepsOf(flow); if (!steps.length) return null;
+    const skip = new Set(snap ? snap.skip || [] : t.skip || []);
+    const started = (s) => !!snap && !['idle', 'skip'].includes(s.state);
+    const names = steps.map((s) => stepLabel(s, flow));
+    const toggle = (s, name) => {
+      const next = new Set(skip); if (skip.has(s.id)) next.delete(s.id); else next.add(s.id);
+      act(async () => { const r = await api(`/api/tasks/${t.id}`, 'PATCH', { skip: [...next] }); t.skip = r.skip; refresh(true); },
+        skip.has(s.id) ? `${name} sera lancée.` : `${name} sera sautée.`);
+    };
+    return h('span', { class: 'vs-chips td-skip', role: 'group', 'aria-label': `Étapes du workflow pour ${t.key} : décoche celles à sauter` }, steps.map((s, i) => {
+      const name = names.filter((n) => n === names[i]).length > 1 ? `${names[i]} (${s.id})` : names[i];
+      const done = started(s); const off = skip.has(s.id) && !done;
+      return h('label', { class: `vs-chip${off ? ' off' : ''}${done ? ' done' : ''}`,
+        title: done ? `${name} : déjà commencée` : off ? `${name} sera sautée : coche pour la lancer` : `Décoche pour sauter ${name}` },
+      h('input', { type: 'checkbox', checked: !off, disabled: done, 'data-key': `tp-skip:${s.id}`, onchange: () => toggle(s, name) }), h('span', { text: name }));
+    }), skip.size ? null : muted('décoche une étape pour la sauter'));
+  }
   // ---- branche de base de la tâche: celle du projet, ou une autre pour elle seule (ses branches en partent, sa pull
   // request la vise; un lancement en cours garde la sienne) ----
   function baseRow(t) {

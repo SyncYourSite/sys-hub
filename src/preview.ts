@@ -21,6 +21,9 @@ import type { ProjectConf } from './projectconf.ts';
 export interface ReviewGuide {
   summary?: string; open?: string; checklist: string[]; accounts: { login: string; password?: string; role?: string }[];
   data?: string; notes?: string; from?: string;
+  /** L'application que le testeur a lancée sur la VM Docker, avec ses dépendances (API, base…), et laissée en marche:
+   *  son adresse publiée (http://<VM>:<port>, sans chemin). La relecture la réutilise plutôt que de tout reconstruire. */
+  app?: string;
 }
 /** L'agent observateur de la relecture (src/observer.ts), branché sur le relais de l'aperçu. */
 export interface RelayObserver {
@@ -42,6 +45,8 @@ export interface PreviewInfo {
   /** published: lien direct sur l'adresse de la VM Docker (réglage de la VM), sans le hub ni jeton. publishError: la VM
    *  devait la publier mais n'a pas pu (le lien passe alors par le hub). */
   published?: boolean; publishError?: string;
+  /** Les conteneurs du test, réutilisés tels quels (aucun run « preview »): from, l'étape qui les a lancés. */
+  reused?: { from?: string };
 }
 /** Où lancer l'application d'une relecture, d'après les réglages du projet: la VM Docker « Test et hébergement » (de préférence
  *  celle de la 1re application hébergée), la machine qui a le code et qui lance le conteneur (1er serveur de TEST, sinon de DEV),
@@ -89,8 +94,16 @@ export function sanitizeGuide(raw: unknown, from?: string): ReviewGuide | null {
   const open = str(g.open ?? g.url ?? g.path, 500);
   return {
     summary: str(g.summary, 3000), open: open && PATH_RE.test(open) ? open : undefined, checklist: list(g.checklist ?? g.steps ?? g.tests),
-    accounts, data: str(g.data ?? g.demo_data, 2000), notes: str(g.notes, 3000), from,
+    accounts, data: str(g.data ?? g.demo_data, 2000), notes: str(g.notes, 3000), from, app: appOrigin(g.app ?? g.app_url),
   };
+}
+/** L'adresse d'une application lancée par un agent: http(s)://hôte:port seulement (son chemin, ses identifiants et sa
+ *  requête sont ignorés); sinon rien. */
+export function appOrigin(v: unknown): string | undefined {
+  if (typeof v !== 'string' || v.length > 300) return undefined;
+  let u: URL; try { u = new URL(v.trim()); } catch { return undefined; }
+  if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password || !u.hostname) return undefined;
+  return u.origin;
 }
 
 /** Réponse de `preview-http`: en-têtes de curl (-D), séparateur, corps en base64. */
@@ -129,14 +142,28 @@ function withKey(open: string, key: string): string {
 export class PreviewService extends EventEmitter {
   private live = new Map<string, Live>();
   private guides = new Map<string, ReviewGuide | null>();
+  /** Le run qui a écrit le guide de chaque relecture. */
+  private guideRuns = new Map<string, string>();
+  /** Par workflow: la dernière application laissée en marche par un agent (guide « app »), notée dès la fin de son run. */
+  private apps = new Map<string, { runId: string; app: string; from?: string }>();
   /** Application d'un run « preview » qui tourne dans un conteneur de la VM Docker: les requêtes y vont par docker-http. */
   private dock = new Map<string, DockTarget>();
   private o: { db: Db; runs: RunManager; openBrowser: boolean; log: (m: string) => void; observer?: RelayObserver; dockerHttp?: DockerHttp; plan?: PlanOf; relays?: Relays;
-    dockerPublish?: DockerPublish; publishAddr?: (host: string) => string | null; publishWaitMs?: number };
+    dockerPublish?: DockerPublish; publishAddr?: (host: string) => string | null; publishWaitMs?: number;
+    /** Les VM Docker et leur adresse: une application réutilisée doit tourner sur l'une d'elles. */
+    vmAddrs?: () => { id: string; addr: string }[]; reuseWaitMs?: number };
   private relays: Relays;
   constructor(o: PreviewService['o']) {
     super(); this.o = o; this.relays = o.relays ?? new Relays({ range: null, host: '127.0.0.1' });
-    o.runs.on('run:state', (r: RunRow) => { if (r?.purpose === 'preview') void this.onRun(r); });
+    o.runs.on('run:state', (r: RunRow) => { if (r?.purpose === 'preview') void this.onRun(r); else if (r?.state === 'done' && r.pipeline_run_id) void this.noteApp(r).catch(() => {}); });
+  }
+  /** Un agent du workflow a fini: l'application qu'il a laissée en marche (son guide « app »), notée pour la relecture. */
+  private async noteApp(r: RunRow) {
+    let task: any = {}; try { task = JSON.parse(r.task); } catch { return; }
+    if (task.kind !== 'agent' || (r.purpose && r.purpose !== 'chat')) return;
+    const t = await this.o.runs.artifact(r.id, 'review.json').catch(() => null); if (t === null) return;
+    let app: string | undefined; try { app = sanitizeGuide(JSON.parse(t))?.app; } catch { return; }
+    if (app) this.apps.set(r.pipeline_run_id!, { runId: r.id, app, from: r.step_id ?? undefined });
   }
 
   private gateOf(runId: string) { return this.o.db.get<{ id: string; state: string; pipeline_run_id: string; step_id: string }>('SELECT id, state, pipeline_run_id, step_id FROM gates WHERE preview_run=?', runId); }
@@ -380,16 +407,74 @@ export class PreviewService extends EventEmitter {
       const t = await this.o.runs.artifact(r.id, 'review.json').catch(() => null);
       if (t === null) continue;
       try { found = sanitizeGuide(JSON.parse(t), r.step_id ?? undefined); } catch { found = { summary: 'Le guide de l\'agent (.hub/review.json) est illisible.', checklist: [], accounts: [] }; }
+      this.guideRuns.set(gateId, r.id);
       break;
     }
     this.guides.set(gateId, found);
     return found;
   }
 
+  /** La relecture s'ouvre: l'application que le testeur a laissée en marche (guide « app »), avec ses dépendances, sert
+   *  telle quelle, sans rien reconstruire. Seulement si elle tourne sur une VM Docker du hub, si aucune étape n'a changé le
+   *  code depuis ce test (équipe, étape avec push), et si elle répond depuis le hub. true: servie; false: le hub lance
+   *  l'application de la branche comme avant. Pendant la recherche, la relecture dit qu'elle la cherche. */
+  reuse(gateId: string): Promise<boolean> | null {
+    let g: { pipeline_run_id: string; state: string; preview_run: string | null } | undefined;
+    try { g = this.gateRow(gateId); } catch { return null; }                                    // base fermée: le hub s'arrête
+    const cand = g && this.apps.get(g.pipeline_run_id);
+    if (!g || !cand || g.state !== 'pending' || g.preview_run || this.live.has(gateId)) return null;
+    const cur: Live = { info: { gateId, runId: '', state: 'starting', step: 'Vérifie l\'application laissée en marche par le test…', reused: {} } };
+    this.live.set(gateId, cur); this.emit('change', gateId);
+    return this.adopt(gateId, g.pipeline_run_id, cand, cur);
+  }
+  private gateRow(gateId: string) { return this.o.db.get<{ pipeline_run_id: string; state: string; preview_run: string | null }>('SELECT pipeline_run_id, state, preview_run FROM gates WHERE id=?', gateId); }
+  private async adopt(gateId: string, prId: string, cand: { runId: string; app: string; from?: string }, cur: Live): Promise<boolean> {
+    const mine = () => { const g = this.gateRow(gateId); return this.live.get(gateId) === cur && !!g && !g.preview_run && g.state === 'pending'; };
+    const give = (why: string) => {
+      try { this.o.log(`relecture ${gateId} : application du test pas réutilisée (${why}), la branche est lancée`); } catch { /* hub arrêté */ }
+      if (this.live.get(gateId) === cur) { this.live.delete(gateId); this.emit('change', gateId); }
+      return false;
+    };
+    try {
+      const host = new URL(cand.app).hostname.replace(/^\[|\]$/g, '');
+      const vm = (this.o.vmAddrs?.() ?? []).find(v => v.addr.replace(/^\[|\]$/g, '') === host);
+      if (!vm) return give(`${cand.app} n'est pas l'adresse d'une VM Docker du hub`);
+      const run = this.o.runs.get(cand.runId); if (!run) return give('test introuvable');
+      const changed = this.changedSince(prId, run);
+      if (changed) return give(`le code a changé depuis le test (étape ${changed})`);
+      const up = await fetch(cand.app + '/', { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(this.o.reuseWaitMs ?? 5000) })
+        .then(r => { void r.body?.cancel().catch(() => {}); return true; }, () => false);
+      if (!up) return give(`${cand.app} ne répond pas`);
+      if (!mine()) return false;
+      await this.guide(gateId).catch(() => null);
+      if (!mine()) return false;
+      cur.info = { ...cur.info, state: 'ready', url: cand.app, open: this.openPath(gateId), step: undefined, where: 'docker', host: vm.id, published: true,
+        how: 'conteneurs du test réutilisés, avec leurs dépendances (rien n\'a été reconstruit)', reused: { from: cand.from } };
+      this.o.log(`relecture ${gateId} : application du test réutilisée (${cand.app}, étape ${cand.from ?? '?'})`);
+      this.emit('change', gateId);
+      if (this.o.openBrowser && !cur.opened) { cur.opened = true; openInBrowser(cand.app + cur.info.open); }
+      return true;
+    } catch (e) { return give((e as Error).message.slice(0, 200)); }
+  }
+  /** Une étape qui change la branche (équipe de devs, étape avec push, script comme la fusion) a-t-elle démarré après ce
+   *  test? Son id, sinon null. */
+  private changedSince(prId: string, test: RunRow): string | null {
+    let steps: { id: string; type?: string; push?: boolean; script?: string }[] = [];
+    try { steps = JSON.parse(this.o.db.get<{ spec: string }>('SELECT spec FROM pipeline_runs WHERE id=?', prId)?.spec ?? '{}').steps ?? []; } catch { return 'workflow illisible'; }
+    // une étape sans push garde ses changements dans son propre espace de travail: la branche ne bouge pas
+    const ids = steps.filter(s => s.type === 'team' || s.push || (s.type === 'script' && !['scan', 'preview'].includes(s.script ?? ''))).map(s => s.id);
+    if (!ids.length) return null;
+    const r = this.o.db.get<{ step_id: string }>(`SELECT step_id FROM runs WHERE pipeline_run_id=? AND created_at>? AND (purpose IS NULL OR purpose<>'preview')
+      AND step_id IN (${ids.map(() => '?').join(',')}) ORDER BY created_at LIMIT 1`, prId, test.created_at, ...ids);
+    return r?.step_id ?? null;
+  }
+
   /** reqHost: l'en-tête Host de la page du hub: le lien prend la même adresse quand les relais sont publiés. */
   info(gateId: string, reqHost?: string): PreviewInfo | null {
     const g = this.o.db.get<{ preview_run: string | null; state: string }>('SELECT preview_run, state FROM gates WHERE id=?', gateId);
     const cur = this.live.get(gateId);
+    // conteneurs du test: rien à arrêter ici (ils partent avec le workflow); la relecture décidée, plus de lien
+    if (cur?.info.reused && g && !g.preview_run) return g.state === 'pending' ? cur.info : { ...cur.info, state: 'stopped', url: undefined };
     if (cur && (!g || cur.info.runId === g.preview_run)) {                                                 // relancée: l'ancienne ne compte plus
       if (cur.info.state !== 'ready' || !cur.port || !cur.key) return cur.info;
       return { ...cur.info, url: this.relays.url(cur.port, reqHost), open: withKey(cur.info.open || '/', cur.key) };
@@ -410,6 +495,13 @@ export class PreviewService extends EventEmitter {
   recover() {
     // toutes celles qui tournent encore: celles d'une relecture décidée ou relancée (arrêt qui n'a pas abouti) sont arrêtées
     for (const r of this.o.db.all<RunRow>(`SELECT * FROM runs WHERE purpose='preview' AND state IN ('pending','starting','running')`)) void this.onRun(r);
+    for (const g of this.o.db.all<{ id: string; pipeline_run_id: string }>(`SELECT id, pipeline_run_id FROM gates WHERE state='pending' AND preview_run IS NULL`)) {
+      void (async () => {
+        const guide = await this.guide(g.id).catch(() => null); const runId = this.guideRuns.get(g.id);
+        if (guide?.app && runId && !this.apps.has(g.pipeline_run_id)) this.apps.set(g.pipeline_run_id, { runId, app: guide.app, from: guide.from });
+        await this.reuse(g.id);
+      })().catch(() => {});
+    }
   }
   stop() { for (const c of this.live.values()) c.server?.close(); this.live.clear(); }
 }

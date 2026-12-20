@@ -923,6 +923,25 @@ describe('tâches: tableau, panneau, activité, glisser (Playwright + Chrome)', 
     await closeDrawer();
   });
 
+  it('étapes à sauter: la ligne « Étapes » montre celles du workflow; décochée, une étape est gardée sur la tâche, sautée au lancement, et figée une fois commencée', async () => {
+    const s = await create('Je teste moi-même');
+    await clear(); await openTask(s.id);
+    const chips = page.locator('#drawer .td-prop', { hasText: 'Étapes' }).locator('.vs-chip');
+    await waitFor(async () => (await chips.count()) === 2, 10_000, 'les étapes du workflow proposé');
+    assert.deepEqual((await chips.allTextContents()).map((x) => x.trim()), ['Dev', 'Relecture']);
+    await chips.filter({ hasText: 'Relecture' }).locator('input').uncheck();
+    await until(s.id, (x) => (x.skip || []).join() === 'review', 'relecture sautée, gardée sur la tâche');
+    await waitFor(async () => /\boff\b/.test((await chips.filter({ hasText: 'Relecture' }).getAttribute('class')) ?? ''), 5000, 'puce barrée');
+    assert.match((await toast()) ?? '', /Relecture sera sautée/);
+    const l = await call('POST', `/api/tasks/${s.id}/launch`, { pipeline: 'demo/relire.yml' });
+    // l'étape Dev a commencé: sa case est figée
+    await waitFor(async () => /\bdone\b/.test((await chips.filter({ hasText: 'Dev' }).getAttribute('class')) ?? ''), 15_000, 'Dev commencée, case figée');
+    assert.equal(await chips.filter({ hasText: 'Dev' }).locator('input').isDisabled(), true);
+    const pr = await waitFor(async () => { const x = await call('GET', `/api/pipeline-runs/${l.pipelineRunId}`); return x.state === 'done' ? x : null; }, 30_000, 'workflow fini sans relecture');
+    assert.equal(pr.steps.find((x: any) => x.id === 'review').state, 'skip');
+    await closeDrawer();
+  });
+
   it('aucune erreur dans la page', () => {
     assert.deepEqual(errors, []);
   });
