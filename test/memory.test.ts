@@ -352,7 +352,7 @@ describe('API : projets, notes et contexte', () => {
     assert.equal(j.saved, true); assert.equal(j.commit, null);
     assert.equal(readFileSync(join(t.sb.brains, 'projects', 'demo', 'notes.md'), 'utf8'), '# Notes du projet demo\n\nNe jamais toucher à la prod.\n');
     const mem = await (await fetch(s.base + '/api/projects/demo/memory')).json();
-    assert.deepEqual(mem, { notes: 'Ne jamais toucher à la prod.\n', context: '' });
+    assert.deepEqual(mem, { notes: 'Ne jamais toucher à la prod.\n', context: '', knowledge: '' });
   });
 
   it('POST /api/projects/demo/memory: context.md écrit (changed: true), puis changed: false; l\'interface est prévenue', async () => {

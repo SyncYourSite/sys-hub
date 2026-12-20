@@ -141,6 +141,12 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 - Un éditeur visuel (formulaire, YAML ou graphe). Une session Claude peut aussi **proposer** un workflow à partir de
   l'objectif que tu décris. Tu le relis, et rien n'est enregistré sans ton accord.
 - Le verdict d'un test vient d'un fichier écrit par l'agent (`.hub/verdict.json`), pas d'une interprétation de sa prose.
+- **La connaissance du projet** : donne à une étape agent `knowledge: true` (« Met à jour la connaissance du projet »
+  dans l'éditeur) et, en plus de sa mission, l'agent réécrit `.hub/knowledge.md` : architecture, où est quoi, commandes,
+  conventions, pièges. Le hub masque les secrets, la garde en attente et te la montre à la relecture humaine suivante ;
+  elle n'est enregistrée dans les Brains (`projects/<projet>/knowledge.md`) que si tu valides avec sa case cochée. Tous
+  les agents du projet la reçoivent ensuite, comme des données. Un workflow avec une telle étape doit avoir une
+  relecture après elle.
 - **Des workflows communs** : écris un workflow une seule fois (dans les Brains, `global/pipelines/`) et chaque projet
   peut le lancer. Il travaille sur le projet choisi au lancement : son dépôt, les réglages de son équipe et ses serveurs.
   Les workflows propres à un projet marchent comme avant ; un nom ne sert qu'une fois, pour que les lancements de deux

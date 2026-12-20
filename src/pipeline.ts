@@ -8,6 +8,7 @@ import type { RunManager } from './runs.ts';
 import type { NodeConf, RunRow, TaskSpec } from './types.ts';
 import { extBlock, type ExtItem } from './plane.ts';
 import { IMAGES_ONLY, RUN_IMAGES, runAttachments, type UploadRow } from './uploads.ts';
+import { redact } from './redactor.ts';
 
 // ───────────────────────────── schéma ─────────────────────────────
 export type StepType = 'input' | 'agent' | 'script' | 'gate' | 'command' | 'team';
@@ -19,7 +20,11 @@ export interface Step {
   /** Navigateur de test (Chromium sur la VM Docker, piloté par Playwright MCP, visible en direct dans le hub). */
   browser?: boolean;
   /** Agent d'analyse: il écrit .hub/plan.json (taille de la tâche, modèle par étape); les étapes « model: auto » suivent son choix. */
-  plan?: boolean; ui?: { x: number; y: number }; ui_live?: { x: number; y: number };
+  plan?: boolean;
+  /** Connaissance du projet: en plus de sa mission, l'agent réécrit .hub/knowledge.md (architecture, où est quoi, commandes,
+   *  pièges…). Le hub la garde en attente et l'enregistre dans les Brains (projects/<projet>/knowledge.md) quand tu valides
+   *  la relecture humaine qui suit: une relecture doit venir après cette étape. */
+  knowledge?: boolean; ui?: { x: number; y: number }; ui_live?: { x: number; y: number };
   /** Porte humaine: application de test relayée vers le navigateur. Absent (ou true): l'application de la branche tourne sur le
    *  serveur « Test et hébergement » du projet (conteneur de la VM Docker). Un objet: sur une machine de cette capacité
    *  (script de la liste blanche), comme avant. false: aucune application pour cette porte. */
@@ -108,6 +113,7 @@ export function validatePipeline(raw: unknown, ctx: ValidationCtx = {}): Validat
     if (type === 'command' && !COMMANDS.includes(String(st.command))) err(`${s.id}: command doit être parmi ${COMMANDS.join(', ')}`);
     if (st.model !== undefined && ((type !== 'agent' && type !== 'team') || typeof st.model !== 'string' || !MODEL_RE.test(st.model))) err(`${s.id}.model: réservé aux agents, alias (sonnet, opus, haiku) ou nom de modèle`);
     if (st.plan !== undefined && (type !== 'agent' || typeof st.plan !== 'boolean')) err(`${s.id}.plan: réservé aux agents (true ou false)`);
+    if (st.knowledge !== undefined && (type !== 'agent' || typeof st.knowledge !== 'boolean')) err(`${s.id}.knowledge: réservé aux étapes agent (true ou false)`);
     if (st.model === 'auto' && !r.steps.some((x: any) => x && x.plan === true && (x.type ?? 'agent') === 'agent')) err(`${s.id}.model: « auto » demande une étape d'analyse (plan: true) qui choisit le modèle`);
     if (st.verdict !== undefined && !/^\.hub\/[a-z0-9][a-z0-9._-]*$/.test(st.verdict)) err(`${s.id}.verdict: attendu .hub/<fichier>`);
     if (s.preview !== undefined) {
@@ -185,6 +191,13 @@ export function validatePipeline(raw: unknown, ctx: ValidationCtx = {}): Validat
     const ins = edges.filter(e => e.to === s.id);
     if (ins.some(e => byId.get(e.from)?.type !== 'agent')) err(`${s.id}: une équipe reçoit sa liste de tâches d'une étape agent (le manager), pas de « ${ins.find(e => byId.get(e.from)?.type !== 'agent')!.from} »`);
   }
+  // connaissance du projet: écrite par un agent, elle atteindra les autres agents du projet. Elle n'est enregistrée qu'à
+  // l'approbation d'une relecture humaine qui la suit: sans relecture après l'étape, elle ne le serait jamais
+  for (const s of steps.filter(x => x.knowledge)) {
+    const after = new Set<string>(); const st = edges.filter(e => e.from === s.id).map(e => e.to);
+    while (st.length) { const x = st.pop()!; if (after.has(x)) continue; after.add(x); for (const e of edges) if (e.from === x) st.push(e.to); }
+    if (![...after].some(x => byId.get(x)?.type === 'gate')) err(`${s.id}.knowledge: une relecture humaine (type: gate) doit venir après cette étape : la connaissance du projet n'est enregistrée qu'à ton approbation`);
+  }
   for (const s of steps.filter(x => x.detach)) {
     const repo = s.repo ?? r.repo;
     if (!steps.some(p => (p.push || p.type === 'team') && (p.repo ?? r.repo) === repo)) err(`${s.id}: detach exige une étape en amont avec push: true (ou une équipe) sur le repo "${repo}"`);
@@ -228,6 +241,9 @@ interface PRow {
   created_at: number; finished_at: number | null;
   /** Images qui attendent à une étape sans agent (script, relecture), par étape: JSON { étape: [identifiants d'uploads] }. */
   carry: string | null;
+  /** Connaissance du projet proposée par une étape « knowledge: true », en attente de la relecture humaine qui la suit
+   *  (knowledge_at: quand elle a été proposée). Enregistrée dans les Brains à l'approbation, puis effacée d'ici. */
+  knowledge: string | null; knowledge_at: number | null; knowledge_step: string | null;
   /** Branche de base choisie pour ce lancement (une tâche peut en choisir une autre); null: celle du projet. */
   base: string | null;
 }
@@ -235,6 +251,17 @@ interface PRow {
  *  images: celles de l'humain (décision de relecture, lancement) qui devaient partir avec elle. */
 interface Entry { step: string; edge: string; fromRun: string | null; human?: string; images?: string[] }
 const FILE_CAP = 50_000;
+/** Connaissance du projet: réécrite à chaque fois, jamais allongée sans fin. */
+export const KNOWLEDGE_MAX = 8000;
+/** Le texte d'un agent pour la connaissance du projet: sans caractères de contrôle ni secrets (redact), coupé à 8 000
+ *  caractères sur une fin de ligne. Vide: rien à garder. */
+export function cleanKnowledge(txt: string): string {
+  let t = redact(String(txt ?? '').replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '')).trim();
+  // le titre que le hub met lui-même au fichier, recopié par l'agent: pas deux fois
+  t = t.replace(/^# Connaissance du projet[^\n]*\n+(> [^\n]*\n+)*/, '').trim();
+  if (t.length > KNOWLEDGE_MAX) { const cut = t.slice(0, KNOWLEDGE_MAX); const nl = cut.lastIndexOf('\n'); t = `${(nl > KNOWLEDGE_MAX / 2 ? cut.slice(0, nl) : cut).trimEnd()}\n\n_(coupée à ${KNOWLEDGE_MAX} caractères)_`; }
+  return t;
+}
 
 // ───────────── correction demandée à une relecture ─────────────
 /** Route implicite d'une correction: une relecture sans flèche « fix » renvoie la correction au premier agent du workflow qui
@@ -329,6 +356,10 @@ export interface EngineHooks {
   /** La relecture s'ouvre: l'application laissée en marche par le test, si un agent en a donné une. null: aucune, le moteur
    *  lance tout de suite celle de la branche; sinon la vérification (true: réutilisée; false: celle de la branche est lancée). */
   reusePreview?: (gateId: string) => Promise<boolean> | null;
+  /** Connaissance du projet (Brains: projects/<projet>/knowledge.md): la version actuelle, donnée à l'étape qui la réécrit. */
+  knowledge?: (project: string) => string;
+  /** Enregistre (et publie) la connaissance du projet approuvée à une relecture. */
+  saveKnowledge?: (project: string, text: string, why: string) => Promise<unknown>;
 }
 export interface PreviewTarget { host: string; node: string; app: string }
 const PREVIEW_WHY = {
@@ -525,11 +556,27 @@ export class PipelineEngine extends EventEmitter {
         outcome = j.verdict;
       } catch (e) { this.stuck(pr.id, `verdict illisible à l'étape ${step.id}: ${(e as Error).message}`, step.id); return; }
     }
+    if (step.knowledge) await this.takeKnowledge(pr.id, step, r);
     // les images qui attendaient la fin du script partent avec ses flèches
     const carry = step.type === 'script' ? this.carryOf(pr.id, step.id) : undefined;
     await this.fire(pr.id, step.id, outcome, r.id, undefined, carry);
     if (carry) this.carryDone(pr.id, step.id);
     this.refresh(pr.id);
+  }
+
+  /** La connaissance du projet écrite par une étape « knowledge: true »: nettoyée, gardée en attente sur le lancement jusqu'à
+   *  la relecture humaine qui suit. Absente ou vide: rien ne change (l'étape a quand même fait sa mission). */
+  private async takeKnowledge(prId: string, step: Step, r: RunRow) {
+    const txt = await this.runs.artifact(r.id, 'knowledge.md').catch(() => null);
+    const t = txt === null ? '' : cleanKnowledge(txt);
+    if (!t) { this.log(`${step.id} : pas de .hub/knowledge.md, la connaissance du projet ne change pas`); return; }
+    this.save(prId, { knowledge: t, knowledge_at: Date.now(), knowledge_step: step.id });
+  }
+  /** La connaissance du projet en attente d'une relecture de ce lancement (null: aucune). */
+  pendingKnowledge(prId: string): { text: string; at: number; step: string | null; project: string } | null {
+    const pr = this.row(prId); if (!pr?.knowledge) return null;
+    const st = this.spec(pr).steps.find(s => s.id === pr.knowledge_step);
+    return { text: pr.knowledge, at: pr.knowledge_at ?? 0, step: pr.knowledge_step, project: st ? this.repoOf(st, pr) : this.spec(pr).repo ?? pr.repo };
   }
 
   // ---- flèches ----
@@ -716,7 +763,7 @@ export class PipelineEngine extends EventEmitter {
     // correction par la route implicite vers une session neuve: la demande d'origine, sinon l'agent ne saurait pas de quoi il s'agit
     if (h.task || step.type === 'agent' && (!mission || (via.id.startsWith(FIX_PREFIX) && !resume))) prompt += `\n\n## Tâche\n${pr.task}`;
     if (h.summary && fromRun) { const fr = this.runs.get(fromRun); const src = p.steps.find(x => x.id === via.from); prompt += `\n\n## Résumé de l'étape précédente (${via.from})\n${src?.type === 'team' ? this.teamReport(prId, src.id) : fr?.result_text ?? '(aucun)'}`; }
-    if (step.type === 'agent') prompt += this.teamBrief(p, step, pr) + this.contextBlock(repo);
+    if (step.type === 'agent') prompt += this.teamBrief(p, step, pr) + this.contextBlock(repo) + (step.knowledge ? this.knowledgeBrief(repo) : '');
     for (const f of h.files ?? []) {
       const src = fromRun ? await this.runs.artifact(fromRun, f) : null;
       prompt += `\n\n## Fichier ${f} (étape ${via.from})\n${src === null ? '(absent)' : src.slice(0, FILE_CAP)}`;
@@ -747,7 +794,19 @@ export class PipelineEngine extends EventEmitter {
   /** Contexte du projet (Brains: tes notes, les tâches en cours), ajouté à la fin de la mission de chaque agent. */
   private contextBlock(repo: string): string {
     let c = ''; try { c = this.hooks.context?.(repo) ?? ''; } catch { /* contexte illisible: la mission part sans */ }
-    return c.trim() ? `\n\n## Contexte du projet (Brains, tenu à jour par le hub)\n${c.trim().slice(0, 6000)}` : '';
+    return c.trim() ? `\n\n## Contexte du projet (Brains, tenu à jour par le hub)\n${c.trim().slice(0, 16_000)}` : '';
+  }
+  /** La consigne d'une étape « knowledge: true »: réécrire .hub/knowledge.md (le hub la lit à la fin de l'étape). */
+  private knowledgeBrief(repo: string): string {
+    let cur = ''; try { cur = this.hooks.knowledge?.(repo) ?? ''; } catch { /* illisible: comme s'il n'y en avait pas */ }
+    return `\n\n## Connaissance du projet (.hub/knowledge.md)
+En plus de ta mission, écris le fichier .hub/knowledge.md : ce qu'un agent qui arrive sur ce projet doit savoir pour y travailler vite et bien.
+- Architecture et dossiers : où est quoi, et les dépôts liés s'il y en a.
+- Commandes : installer, lancer, tester, construire, migrer.
+- Conventions du code, décisions à respecter, pièges rencontrés.
+Seulement ce qui reste vrai après cette tâche : pas son historique, aucun secret (mot de passe, jeton, clé). En Markdown, ${KNOWLEDGE_MAX} caractères au plus.
+${cur.trim() ? 'Pars de la version actuelle (« Connaissance du projet » dans le contexte ci-dessus) : garde ce qui est toujours vrai, corrige ce qui ne l\'est plus, ajoute ce que tu as appris, et réécris le fichier en entier.' : 'Il n\'y en a pas encore : écris la première version.'}
+Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relecture et ne l'enregistre dans les Brains que s'il valide.`;
   }
 
   private teamMeta(prId: string, stepId: string, round?: number) {
@@ -1190,7 +1249,8 @@ export class PipelineEngine extends EventEmitter {
 
   // ---- portes, état, annulation ----
   /** images: identifiants d'uploads (6 au plus), gardés avec la décision et joints aux agents qui reçoivent la correction. */
-  async decideGate(gateId: string, decision: string, comment = '', images?: unknown): Promise<void> {
+  /** opts.knowledge: false: « Valider » sans enregistrer la connaissance du projet en attente (elle est alors oubliée). */
+  async decideGate(gateId: string, decision: string, comment = '', images?: unknown, opts: { knowledge?: boolean } = {}): Promise<void> {
     if (decision !== 'ok' && decision !== 'fix') throw new Error('décision: ok ou fix');
     const g = this.db.get<{ id: string; pipeline_run_id: string; step_id: string; state: string }>('SELECT * FROM gates WHERE id=?', gateId);
     if (!g) throw new Error('porte inconnue'); if (g.state !== 'pending') throw new Error('porte déjà décidée');
@@ -1203,6 +1263,15 @@ export class PipelineEngine extends EventEmitter {
     if (ids.length) this.runs.uploads?.link(ids, 'gate', gateId);
     const pv = this.db.get<{ preview_run: string | null }>('SELECT preview_run FROM gates WHERE id=?', gateId)?.preview_run;
     if (pv) void this.runs.cancel(pv).catch(() => {});      // l'aperçu n'a plus de raison de tourner
+    // connaissance du projet en attente: enregistrée à ta validation (sauf si tu l'as décochée); une correction la garde, l'étape
+    // qui l'écrit la réécrira peut-être
+    const kn = decision === 'ok' ? this.pendingKnowledge(g.pipeline_run_id) : null;
+    if (kn) {
+      this.db.run('UPDATE pipeline_runs SET knowledge=NULL, knowledge_at=NULL, knowledge_step=NULL WHERE id=?', g.pipeline_run_id);
+      if (opts.knowledge === false) this.log(`relecture ${g.step_id} : connaissance du projet ${kn.project} non enregistrée (décochée)`);
+      else if (!this.hooks.saveKnowledge) this.log(`relecture ${g.step_id} : connaissance du projet ${kn.project} perdue (aucun enregistrement possible)`);
+      else void this.hooks.saveKnowledge(kn.project, kn.text, `relecture ${g.step_id} validée`).catch(e => this.log(`connaissance du projet ${kn.project} : ${(e as Error).message}`));
+    }
     this.emit('gate:decided', { prId: g.pipeline_run_id, gateId, decision });
     await this.enqueue(async () => {
       this.unstick(g.pipeline_run_id);
@@ -1249,7 +1318,7 @@ export class PipelineEngine extends EventEmitter {
 
   async cancel(prId: string) {
     const pr = this.row(prId); if (!pr) throw new Error('pipeline inconnu');
-    this.db.run(`UPDATE pipeline_runs SET state='cancelled', finished_at=? WHERE id=?`, Date.now(), prId);
+    this.db.run(`UPDATE pipeline_runs SET state='cancelled', finished_at=?, knowledge=NULL, knowledge_at=NULL, knowledge_step=NULL WHERE id=?`, Date.now(), prId);
     this.db.run(`UPDATE gates SET state='cancelled' WHERE pipeline_run_id=? AND state='pending'`, prId);
     for (const r of this.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=?', prId)) {
       if (ACTIVE_RUN.includes(r.state) || r.state === 'waiting_human') await this.runs.cancel(r.id).catch(() => {});
@@ -1272,7 +1341,8 @@ export class PipelineEngine extends EventEmitter {
         // où repartirait une correction (null: « Demander une correction » est refusée, fixWhy dit pourquoi), et les images
         // de la décision
         const fixTarget = gate ? fixTargetOf(p, s.id) : null;
-        if (gate) gate = { ...gate, fixTarget, fixWhy: fixTarget ? null : NO_FIX_WHY, images: this.gateImages(gate.images) };
+        // knowledge: une connaissance du projet attend ta validation (le texte: /api/gates/:id)
+        if (gate) gate = { ...gate, fixTarget, fixWhy: fixTarget ? null : NO_FIX_WHY, images: this.gateImages(gate.images), knowledge: gate.state === 'pending' && !!pr.knowledge };
       } else if (s.type === 'command') state = (sr[s.id] ?? []).length ? 'done' : 'idle';
       else if (s.type === 'team') state = this.teamState(prId, s);
       else if (last) state = last.state;

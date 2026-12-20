@@ -526,7 +526,7 @@ describe('suppression d\'un projet: noms qui ne diffèrent que par une majuscule
     const b = t.sb.brains; const head = git(b, 'rev-parse', 'HEAD'); const why = /les Brains ne distinguent pas Demo de demo/;
     const demoFiles = () => ['notes.md', 'context.md', 'team.yml', 'pipelines/feature-standard.yml'].map(f => readFileSync(join(b, 'projects', 'demo', f), 'utf8'));
     const before = demoFiles();
-    assert.deepEqual(await ok('GET', '/api/projects/Demo/memory'), { notes: '', context: '' }, 'les notes de demo ne sont pas les siennes');
+    assert.deepEqual(await ok('GET', '/api/projects/Demo/memory'), { notes: '', context: '', knowledge: '' }, 'les notes de demo ne sont pas les siennes');
     const notes = await call('PUT', '/api/projects/Demo/notes', { text: 'écrit par Demo' });
     assert.equal(notes.status, 400); assert.match(notes.body.error, why);
     // le contexte s'enregistre tout seul (changement de projet): rien d'écrit, la raison dans la réponse

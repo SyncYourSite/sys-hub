@@ -105,7 +105,7 @@ export function createServerFor(hub: Hub): Server {
       if (r.waiting_for === 'question') out.push({ type: 'question', runId: r.id, stepId: r.step_id, pipelineRunId: r.pipeline_run_id, question: runs.questionOf(r) });
       else out.push({ type: 'approval', runId: r.id, stepId: r.step_id, pipelineRunId: r.pipeline_run_id, approvals: runs.pendingApprovals(r.id) });
     }
-    for (const g of db.all(`SELECT * FROM gates WHERE state='pending' ORDER BY created_at`)) out.push({ type: 'gate', gateId: g.id, stepId: g.step_id, pipelineRunId: g.pipeline_run_id, ...engine.fixInfo(g.id) });
+    for (const g of db.all(`SELECT * FROM gates WHERE state='pending' ORDER BY created_at`)) out.push({ type: 'gate', gateId: g.id, stepId: g.step_id, pipelineRunId: g.pipeline_run_id, ...engine.fixInfo(g.id), knowledge: !!engine.pendingKnowledge(g.pipeline_run_id) });
     for (const p of db.all(`SELECT id, pipeline, stuck_reason FROM pipeline_runs WHERE state='stuck'`)) out.push({ type: 'stuck', pipelineRunId: p.id, pipeline: p.pipeline, reason: p.stuck_reason });
     const since = Date.now() - 86_400_000;
     for (const r of db.all<RunRow>(`SELECT * FROM runs WHERE state IN ('lost','failed') AND resolved_by IS NULL AND created_at>? ORDER BY created_at DESC LIMIT 20`, since)) {
@@ -756,7 +756,9 @@ export function createServerFor(hub: Hub): Server {
       // images: celles de la décision
       return send(res, 200, { id: g.id, pipelineRunId: g.pipeline_run_id, stepId: g.step_id, state: g.state, decision: g.decision, comment: g.comment, createdAt: g.created_at,
         pipeline: pr?.pipeline, task: pr?.task, branch: pr?.branch, preview: hub.previews.info(b, req.headers.host), guide: await hub.previews.guide(b).catch(() => null), observer: hub.observer.view(b),
-        ...engine.fixInfo(b), images: engine.gateImages(g.images) });
+        ...engine.fixInfo(b), images: engine.gateImages(g.images),
+        // la connaissance du projet qu'une étape a écrite: enregistrée si tu valides (case cochée), seulement pendant la relecture
+        knowledge: g.state === 'pending' ? engine.pendingKnowledge(g.pipeline_run_id) : null });
     }
     if (m === 'POST' && a === 'gates' && b && c === 'preview') { try { return send(res, 200, { runId: await engine.restartPreview(b) }); } catch (e) { throw bad((e as Error).message); } }
     // ---- agent observateur de la relecture: une tâche par problème vu, capture, analyse par un agent TEST ----
@@ -769,7 +771,7 @@ export function createServerFor(hub: Hub): Server {
         if (m === 'POST' && c === 'analyze') return send(res, 200, hub.observer.analyze(b));
       } catch (e) { if (e instanceof HttpError) throw e; const err = e as Error & { code?: number }; throw new HttpError(err.code === 404 ? 404 : 400, err.message); }
     }
-    if (m === 'POST' && a === 'gates' && b) { await engine.decideGate(b, String(body.decision ?? ''), String(body.comment ?? ''), body.images); return send(res, 200, { ok: true }); }
+    if (m === 'POST' && a === 'gates' && b) { await engine.decideGate(b, String(body.decision ?? ''), String(body.comment ?? ''), body.images, { knowledge: body.knowledge !== false }); return send(res, 200, { ok: true }); }
     // ---- nœuds ----
     if (a === 'nodes') {
       if (m === 'GET' && !b) return send(res, 200, runs.nodeRows());

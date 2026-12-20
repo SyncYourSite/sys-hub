@@ -150,6 +150,12 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     // une équipe de devs prend dev.workers, une équipe de testeurs test.testers (0 = aucun: l'étape attend, avec un message)
     teamSize: (repo, step) => { const c = confIf(repo); if (!c?.exists || step.type !== 'team') return null; const t = teamOfStep(step, c); return t === 'dev' ? c.dev.workers : t === 'test' ? c.test.testers : null; },
     context: repo => memory && PROJECT_RE.test(repo) ? memory.forPrompt(repo) : '',
+    // connaissance du projet: la version actuelle (pour l'étape qui la réécrit), et son enregistrement à une relecture validée
+    knowledge: repo => memory && PROJECT_RE.test(repo) ? memory.knowledge(repo) : '',
+    saveKnowledge: async (repo, text, why) => {
+      if (!memory || !PROJECT_RE.test(repo)) throw new Error(`projet invalide (${repo})`);
+      const r = await memory.setKnowledge(repo, text, why); bus.emit('push', { type: 'project', data: repo }); return r;
+    },
     // relecture: l'application de la branche sur le serveur « Test et hébergement » du projet (réglages du projet)
     previewTarget: repo => { const c = confIf(repo); return c ? reviewTarget(c, nodes) : 'no-host'; },
     baseOf: (project, repo) => PROJECT_RE.test(project) ? baseFor(project, repo) : null,

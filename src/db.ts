@@ -115,6 +115,8 @@ const MIGRATIONS: [table: string, column: string, ddl: string][] = [
   ['pipeline_runs', 'base', 'TEXT'],
   ['tasks', 'base', 'TEXT'],
   ['tasks', 'skip', 'TEXT'],
+  // connaissance du projet proposée par une étape « knowledge: true », en attente de la relecture humaine qui la suit
+  ['pipeline_runs', 'knowledge', 'TEXT'], ['pipeline_runs', 'knowledge_at', 'INT'], ['pipeline_runs', 'knowledge_step', 'TEXT'],
 ];
 
 export class Db {

@@ -137,6 +137,11 @@ forced command carries the orders, and a single journal records everything.
 - A visual editor (form, YAML or graph). A Claude session can also **propose** a workflow from a goal you describe.
   You review it, and nothing is written until you approve.
 - The test verdict comes from a file the agent writes (`.hub/verdict.json`), not from guessing its prose.
+- **Project knowledge**: give an agent step `knowledge: true` (the editor's « Met à jour la connaissance du projet » box) and, on
+  top of its mission, the agent rewrites `.hub/knowledge.md`: architecture, where things are, commands, conventions,
+  pitfalls. The hub masks secrets, keeps it pending and shows it at the next human review; it is saved to the Brains
+  (`projects/<project>/knowledge.md`) only if you approve with its box ticked. Every agent of the project then gets it,
+  as data. A workflow with such a step must have a review after it.
 - **Common workflows**: write a workflow once (in the Brains, `global/pipelines/`) and every project can launch it. It
   works on the project you pick at launch: its repository, its team settings and its servers. A project's own workflows
   keep working as before; a name is used only once, so the launches of two workflows never mix.

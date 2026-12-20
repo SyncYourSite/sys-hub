@@ -180,7 +180,9 @@ function gateKnown(gateId) {
   // undefined = ce hub ne le dit pas (on cherche ailleurs); null = il dit « personne »
   const pick = (...v) => v.find((x) => x !== undefined);
   return { fixTarget: pick(st?.gate?.fixTarget, st?.fixTarget, inb?.fixTarget, g?.fixTarget), fixWhy: pick(st?.gate?.fixWhy, inb?.fixWhy, g?.fixWhy),
-    prId: pick(st ? S.snap.id : undefined, inb?.pipelineRunId, g?.pipelineRunId), stepId: pick(st?.id, inb?.stepId, g?.stepId) };
+    prId: pick(st ? S.snap.id : undefined, inb?.pipelineRunId, g?.pipelineRunId), stepId: pick(st?.id, inb?.stepId, g?.stepId),
+    // une connaissance du projet attend cette relecture (true/false); son texte est dans /api/gates/:id
+    knowledge: pick(st?.gate?.knowledge, inb?.knowledge, g ? !!g.knowledge : undefined) };
 }
 // Les corrections déjà demandées à une relecture: au-delà de la limite de sa flèche « correction » (sinon 3, FIX_MAX du moteur,
 // src/pipeline.ts), une correction ne part plus, le workflow s'arrête. Lu dans l'instantané du lancement (passages par flèche):
@@ -241,17 +243,34 @@ const firstSentence = (s) => { const t = cap(String(s || '').trim()); const m = 
 /** Le toast après une décision de relecture, d'après ce qu'elle a donné (decisionOutcome), jamais deviné d'avance: une correction
  *  peut ne pas partir (plus d'essai, personne pour la recevoir) et le workflow s'arrête alors. r: la réponse de POST /api/gates/:id;
  *  { target: fixTarget, card: la carte de la tâche, n: nombre d'images }. Exporté: le panneau d'une tâche peut dire la même chose. */
-export async function decisionText(decision, r, prId, { target, card, n = 0 } = {}) {
+export async function decisionText(decision, r, prId, { target, card, n = 0, know } = {}) {
   const out = await decisionOutcome(r, prId);
   if (out.stuck !== null) {
     await specOf(prId).catch(() => null);                      // pour nommer les étapes (« le dev », jamais « build »)
     const why = stuckText(out.stuck, prId).text;
     return decision === 'fix' ? `La correction n'est pas partie. ${why}` : `Validé, puis le workflow s'est arrêté. ${why}`;
   }
-  if (decision === 'ok') return n ? `Validé, avec ${imgWord(n)}.` : 'Validé.';
+  if (decision === 'ok') return `${n ? `Validé, avec ${imgWord(n)}.` : 'Validé.'}${know === true ? ' Connaissance du projet enregistrée dans les Brains.' : ''}`;
   return `Correction envoyée ${target ? toWhom(target) : 'à l\'agent'}${n ? ` avec ${imgWord(n)}` : ''} : ${card ? `la tâche ${card.key} repasse En cours` : 'le workflow repart'}.`;
 }
 const FIX_OPEN = new Set();       // relectures (« À traiter ») dont la boîte de correction est ouverte: survit au redessin
+const KNOW_OFF = new Set();       // relectures où tu as décoché « Enregistrer la connaissance du projet »: survit au redessin
+/** La connaissance du projet qu'une étape a écrite pour cette relecture: le texte (replié) et la case « Enregistrer… ».
+ *  Rien tant que le hub n'en signale pas. → { el, keep(): true | false | undefined } (undefined: aucune) */
+function knowledgeBox(gateId) {
+  const el = h('div', { class: 'g-know', hidden: true }); let box = null;
+  const show = (g) => {
+    const k = g && g.knowledge; if (!k || !k.text) return;
+    box = h('input', { type: 'checkbox', checked: !KNOW_OFF.has(gateId), 'data-key': `${gateId}:know`, onchange: (e) => { if (e.target.checked) KNOW_OFF.delete(gateId); else KNOW_OFF.add(gateId); } });
+    fill(el, h('label', { class: 'g-know-c' }, box, h('span', {}, 'Enregistrer la connaissance du projet dans les Brains',
+      h('span', { class: 'muted', text: ` (réécrite par l'étape « ${k.step || '?'} » : architecture, commandes, pièges ; les agents du projet la recevront)` }))),
+    h('details', {}, h('summary', { text: 'Voir le texte proposé' }), h('pre', { class: 'code', text: k.text })));
+    el.hidden = false;
+  };
+  const k = gateKnown(gateId);
+  if (k.knowledge !== false) { const g = gateInfo(gateId); if (g && g.knowledge) show(g); else askGate(gateId).then(show, () => {}); }
+  return { el, keep: () => (box && !el.hidden ? box.checked : undefined) };
+}
 /** Ta décision sur une relecture. opts: { fixTarget, prId } s'ils sont connus; fold: version courte de « À traiter » (Valider,
  *  et la correction qui ne s'ouvre que si tu la choisis); onDone(decision) après un envoi réussi.
  *  Le commentaire, les captures et l'envoi sont rangés sous la relecture elle-même (`<porte>:gate`), quelle que soit la clé
@@ -268,8 +287,9 @@ export function gateUI(gateId, _key, opts = {}) {
   const fix = h('button', { class: fold ? 'primary g-fix' : 'g-fix', 'data-key': `${key}:fix`, text: fold ? 'Envoyer la correction' : 'Demander une correction' });
   // « Annuler »: la boîte se vide et se referme; le focus va sur « Valider » (le bouton cliqué disparaît avec elle)
   const cancel = fold ? h('button', { class: 'ghost g-cancel', 'data-key': `${key}:cancel`, text: 'Annuler', onclick: () => { c.value = ''; delete S.drafts[key]; pk.clear(); FIX_OPEN.delete(gateId); openIf(); ok.focus(); } }) : null;
+  const kn = knowledgeBox(gateId);
   const el = h('div', { class: `act-g${fold ? ' fold' : ''}` }, h('div', { class: 'q', text: 'Relecture humaine' }),
-    fold ? h('div', { class: 'row g-row' }, opts.lead || null, ok, c) : c, pk.el,
+    fold ? h('div', { class: 'row g-row' }, opts.lead || null, ok, c) : c, pk.el, kn.el,
     h('div', { class: 'row g-btns' }, fold ? null : ok, fix, cancel, to));
   // version courte: la boîte s'ouvre quand tu choisis de corriger (clic, texte déjà tapé, image collée), se referme vide
   function openIf(force) {
@@ -312,12 +332,14 @@ export function gateUI(gateId, _key, opts = {}) {
       if (!(await imagesReady(pk, btn))) return;
       const ids = pk.ids(); const card = cardOf(prId);
       let r;
-      try { r = await api(`/api/gates/${gateId}`, 'POST', withImages({ decision, comment: decision === 'fix' ? text : c.value }, ids)); }
+      const keep = kn.keep();
+      try { r = await api(`/api/gates/${gateId}`, 'POST', withImages({ decision, comment: decision === 'fix' ? text : c.value, ...(keep === false ? { knowledge: false } : {}) }, ids)); }
       catch (e) { toast(`Erreur: ${e.message}`); return; }                // refusée: le commentaire et les captures restent
       // décidée: la relecture est finie, son brouillon et ses captures partent
       delete S.drafts[key]; c.value = ''; pk.clear(); FIX_OPEN.delete(gateId);
       // le toast dit ce qui s'est vraiment passé: le workflow a pu s'arrêter au lieu de repartir (plus d'essai, personne pour la recevoir)
-      toast(await decisionText(decision, r, prId, { target, card, n: ids.length }));
+      if (decision === 'ok') KNOW_OFF.delete(gateId);
+      toast(await decisionText(decision, r, prId, { target, card, n: ids.length, know: keep }));
       if (opts.onDone) opts.onDone(decision);
       try { await S.hooks.refresh(); } catch { /* hub injoignable: le bandeau de connexion le dit, le prochain rafraîchissement suivra */ }
     });
