@@ -2,7 +2,8 @@
 # Compte GitHub de cette machine, piloté depuis l'interface du hub (comme la connexion de claude).
 # Outil: gh, le client officiel de GitHub (installé ici sans droits root si absent). Le jeton reste sur la machine
 # (~/.config/gh de l'utilisateur agent): le hub ne le voit jamais et ne le stocke pas. Une fois connecté, git utilise
-# ce compte pour https://github.com (gh auth setup-git) et le compte est ajouté aux propriétaires autorisés pour « clone ».
+# ce compte pour https://github.com (gh auth setup-git), le compte est ajouté aux propriétaires autorisés pour « clone »,
+# et il devient l'identité Git des commits (user.name, user.email « noreply ») si la machine n'en a pas.
 set -euo pipefail
 HUB="${HUB_HOME:-$HOME/hub}"
 VER="${HUB_GH_VERSION:-2.106.1}"; DIR="$HUB/gh"
@@ -12,9 +13,22 @@ need() { [[ -n "$(ghbin)" ]] || { echo "gh n'est pas installé sur cette machine
 gh_() { "$(ghbin)" "$@"; }
 logged() { gh_ auth status --hostname github.com >/dev/null 2>&1; }
 whoami_() { gh_ api user --jq .login 2>/dev/null | tr -cd 'A-Za-z0-9-' | head -c 39; }
-# après connexion: git passe par ce compte pour github.com, et le compte devient un propriétaire autorisé pour « clone »
+# Identité Git de l'utilisateur agent (auteur des commits des agents et du hub), si elle manque: le compte GitHub, avec
+# son adresse « noreply » de GitHub (id+login@users.noreply.github.com: les commits sont reliés au compte, et son adresse
+# privée n'est jamais lue). Une identité déjà réglée n'est jamais écrasée.
+ident() {
+  local who uid
+  [[ -n "$(git -C / config --get user.name 2>/dev/null)" && -n "$(git -C / config --get user.email 2>/dev/null)" ]] && return 0
+  who=$(whoami_); [[ -n "$who" ]] || return 0
+  uid=$(gh_ api user --jq .id 2>/dev/null | tr -cd '0-9' | head -c 20)
+  [[ -n "$(git -C / config --get user.name 2>/dev/null)" ]] || git config --global user.name "$who" 2>/dev/null || true
+  [[ -n "$(git -C / config --get user.email 2>/dev/null)" ]] || git config --global user.email "${uid:+$uid+}$who@users.noreply.github.com" 2>/dev/null || true
+}
+# après connexion: git passe par ce compte pour github.com, le compte devient un propriétaire autorisé pour « clone », et
+# il donne son identité aux commits si la machine n'en a pas
 after() {
   gh_ auth setup-git --hostname github.com >/dev/null 2>&1 || true
+  ident
   local who; who=$(whoami_)
   if [[ -n "$who" ]]; then touch "$HUB/owners.allow"; grep -qxF -- "$who" "$HUB/owners.allow" || echo "$who" >>"$HUB/owners.allow"; fi
   printf '{"ok":true,"login":"%s"}\n' "$who"
@@ -77,6 +91,9 @@ case "${1:-}" in
       || { echo "GitHub a refusé ce jeton (expiré, révoqué ou mal copié ?)" >&2; exit 5; }
     unset tok; after ;;
   cancel) stop_login; echo '{"ok":true}' ;;
+  ident)  # identité Git manquante (run.sh, avant un commit): réglée depuis le compte connecté, si la machine en a un
+    need; logged || exit 5; ident
+    jq -nc --arg n "$(git -C / config --get user.name 2>/dev/null)" --arg e "$(git -C / config --get user.email 2>/dev/null)" '{name:$n, email:$e}' ;;
   logout)
     need; stop_login
     if logged; then gh_ auth logout --hostname github.com >/dev/null 2>&1 || true; fi
@@ -84,5 +101,5 @@ case "${1:-}" in
   repos)
     need; logged || { echo "pas de compte GitHub connecté sur cette machine" >&2; exit 5; }
     gh_ repo list --limit 200 --json nameWithOwner,description,isPrivate,updatedAt ;;
-  *) echo "usage: github.sh install|status|login|cancel|token|logout|repos" >&2; exit 64 ;;
+  *) echo "usage: github.sh install|status|login|cancel|token|logout|repos|ident" >&2; exit 64 ;;
 esac

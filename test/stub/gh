@@ -19,7 +19,7 @@ case "${1:-} ${2:-}" in
     echo "error: device code expired" >&2; exit 1 ;;
   "auth logout") rm -f "$D/hosts" ;;
   "auth setup-git") echo "setup-git" >>"$D/calls" ;;
-  "api user") [[ -f "$D/hosts" ]] || exit 1; echo "$LOGIN" ;;
+  "api user") [[ -f "$D/hosts" ]] || exit 1; if [[ " $* " == *" .id "* ]]; then echo 4242; else echo "$LOGIN"; fi ;;
   "api -i") [[ -f "$D/hosts" ]] || exit 1; printf 'HTTP/2.0 200 OK\r\nX-Oauth-Scopes: repo, read:org\r\n\r\n{"login":"%s"}\n' "$LOGIN" ;;
   "repo list") [[ -f "$D/hosts" ]] || exit 1
     echo '[{"nameWithOwner":"octo-stub/site-vitrine","description":"Site","isPrivate":false,"updatedAt":"2026-12-01T10:00:00Z"},{"nameWithOwner":"octo-stub/api","description":"API privée","isPrivate":true,"updatedAt":"2026-11-01T10:00:00Z"}]' ;;

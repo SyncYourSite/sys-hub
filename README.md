@@ -158,6 +158,8 @@ forced command carries the orders, and a single journal records everything.
   Run it again and it resumes where it stopped.
 - **MCP configured once, applied everywhere**: you set your MCP servers on the hub. Each machine receives them, keeps the final say (`mcp.allow`), and is flagged if it drifts.
 - **GitHub per machine**: connect a GitHub account on a machine with the device-code flow from the UI. The token stays on that machine.
+  If the machine has no Git identity yet, the account gives it one for its commits (its name and GitHub `noreply`
+  address). With no account either, commits are signed `sys-hub`. The machine card shows the identity in use.
 - **Delete a project, safely**: the hub lists what goes (tasks, workflows, settings, memory, hosted apps, the copies on
   the servers) and warns about branches that are not pushed yet, server by server. You type the project's name to
   confirm. The GitHub repository is never touched, and the Brains keep the history.

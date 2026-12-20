@@ -9,6 +9,22 @@ wt() { cat "$RUN/wt" 2>/dev/null || true; }
 STAGE="$HUB/attach/$id"
 start_fail() { rm -rf "$RUN" "$STAGE"; echo "{\"error\":\"$1\"}"; exit 65; }
 
+# Identité Git des commits (ceux des agents, et le bouton « Commit » du hub): celle de l'utilisateur agent, réglée à la
+# connexion GitHub de la machine. Absente: le compte GitHub connecté la donne (github.sh ident, réglée une fois pour
+# toutes), sinon repli « sys-hub » comme merge.sh. Jamais « Author identity unknown », et rien d'écrasé.
+git_ident() {
+  local d="$1" n e
+  n=$(git -C "$d" config user.name 2>/dev/null || true); e=$(git -C "$d" config user.email 2>/dev/null || true)
+  if [[ -z "$n" || -z "$e" ]] && [[ -z "${GIT_AUTHOR_EMAIL:-}" && -f "$HUB/bin/github.sh" ]]; then
+    if command -v timeout >/dev/null 2>&1; then timeout 20 bash "$HUB/bin/github.sh" ident >/dev/null 2>&1 </dev/null || true
+    else bash "$HUB/bin/github.sh" ident >/dev/null 2>&1 </dev/null || true; fi
+    n=$(git -C "$d" config user.name 2>/dev/null || true); e=$(git -C "$d" config user.email 2>/dev/null || true)
+  fi
+  if [[ -n "$n" && -n "$e" ]]; then return 0; fi
+  export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-${n:-sys-hub}}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-${e:-sys-hub@localhost}}"
+  export GIT_COMMITTER_NAME="${GIT_COMMITTER_NAME:-$GIT_AUTHOR_NAME}" GIT_COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL:-$GIT_AUTHOR_EMAIL}"
+}
+
 status() {
   [[ -d "$RUN" ]] || { echo '{"state":"unknown"}'; return; }
   # seule la marque d'une annulation arrivée avant le start: rien n'a jamais tourné ici
@@ -341,6 +357,7 @@ BROW
     trap - ERR; : >>"$RUN/stream.jsonl"; echo 130 >"$RUN/exit_code.tmp" && mv -f "$RUN/exit_code.tmp" "$RUN/exit_code"
     status; return
   fi
+  git_ident "$WT"                                         # l'agent commite sous cette identité (ou le repli)
   export WT RUN allowed resume rolefile kind script HUB mcp_cfg plugin adddirs model reuse_sid
   set -m                                                  # job control: groupe de processus propre, SIGINT non ignoré
   nohup bash -c '
@@ -432,6 +449,7 @@ case "$cmd" in
             if (( ${#lp[@]} )); then printf '%s\n' "${lp[@]}" | jq -R -s -c '{pushed:true, links:(split("\n")|map(select(length>0)))}'; else echo '{"pushed":true}'; fi ;;
   commit)   # commit demandé depuis le hub (bouton « Commit » d'une tâche): message sur stdin, tout l'espace de travail
             w="$(wt)"; [[ -n "$w" && -d "$w" ]] || { echo "espace de travail absent" >&2; exit 3; }
+            git_ident "$w"
             # fusion, rebase ou cherry-pick laissé en plan: « add -A » marquerait les conflits comme réglés et le commit
             # garderait les marqueurs <<<<<<< dans les fichiers
             # les fichiers d'état de git, pas « rev-parse MERGE_HEAD »: une branche nommée MERGE_HEAD répondrait à sa place

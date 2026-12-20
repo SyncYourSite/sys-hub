@@ -163,6 +163,9 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
   Relancé, il reprend où il s'était arrêté.
 - **MCP réglés une fois, appliqués partout** : tu configures tes serveurs MCP sur le hub. Chaque machine les reçoit, garde le dernier mot (`mcp.allow`), et est signalée si elle dérive.
 - **GitHub par machine** : connecte un compte GitHub sur une machine avec le code d'appareil, depuis l'interface. Le jeton reste sur cette machine.
+  Si la machine n'a pas encore d'identité Git, le compte lui en donne une pour ses commits (son nom et son adresse
+  `noreply` de GitHub). Sans compte non plus, les commits sont signés `sys-hub`. La carte de la machine montre l'identité
+  utilisée.
 - **Supprimer un projet, sans risque** : le hub liste ce qui part (tâches, workflows, réglages, mémoire, applications
   hébergées, copies sur les serveurs) et te prévient des branches pas encore poussées, serveur par serveur. Tu tapes le
   nom du projet pour confirmer. Le dépôt GitHub n'est jamais touché, et les Brains gardent l'historique.

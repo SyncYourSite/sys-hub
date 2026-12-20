@@ -41,6 +41,10 @@ for d in "$WORK"/*/; do
   [[ "$b" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$ && "$b" != *..* && "$b" != HEAD ]] && bases=$(jq -c --arg n "$n" --arg b "$b" '.[$n]=$b' <<<"$bases")
 done
 
+# identité Git des commits (celle que run.sh donnera aux agents): « Nom <adresse> », vide si elle manque
+gn=${GIT_AUTHOR_NAME:-$(git -C / config --get user.name 2>/dev/null)}; ge=${GIT_AUTHOR_EMAIL:-$(git -C / config --get user.email 2>/dev/null)}
+gid=''; [[ -n "$gn" && -n "$ge" ]] && gid="$gn <$ge>"
+
 # connexion du compte Claude: lecture locale (claude auth status), sans appel facturé. Le faux claude n'en a pas.
 auth='{}'
 if [[ "$ver" != absent && "$ver" != *lab-stub* ]]; then
@@ -57,7 +61,7 @@ fi
 jq -nc --arg claude "$ver" --arg jq "${jqv:-absent}" --arg git "${gitv:-absent}" \
   --arg disk "${disk:-0}" --arg load "${load:-0}" --arg brains "$brains" --arg login "$login" \
   --arg mcp "$mcp_hash" --arg nodev "$node_v" --argjson repos "$repos" --argjson bases "$bases" \
-  --arg npmv "$npm_v" --arg os "$os" --arg arch "$arch" --arg virt "$virt" --arg hostv "$hostv" --argjson wtl "$wt_list" --argjson auth "$auth" --arg cpus "${cpus:-0}" --arg mem "$mem" --arg wts "${wts:-0}" \
+  --arg npmv "$npm_v" --arg os "$os" --arg arch "$arch" --arg virt "$virt" --arg hostv "$hostv" --argjson wtl "$wt_list" --argjson auth "$auth" --arg gid "${gid:0:200}" --arg cpus "${cpus:-0}" --arg mem "$mem" --arg wts "${wts:-0}" \
   '{claude_version:$claude, jq:$jq, git:$git, disk_free_gb:($disk|tonumber), load:($load|tonumber? // 0),
     brains_commit:$brains, claude_login:$login, mcp_hash:$mcp, node:$nodev, repos:$repos, bases:$bases,
-    npm:$npmv, os:$os, arch:$arch, virt:$virt, host:$hostv, cpus:($cpus|tonumber? // 0), mem_gb:($mem|tonumber? // 0), workspaces:($wts|tonumber? // 0), wt_ids:$wtl, claude_auth:$auth}'
+    npm:$npmv, os:$os, arch:$arch, virt:$virt, host:$hostv, cpus:($cpus|tonumber? // 0), mem_gb:($mem|tonumber? // 0), workspaces:($wts|tonumber? // 0), wt_ids:$wtl, claude_auth:$auth, git_ident:$gid}'
