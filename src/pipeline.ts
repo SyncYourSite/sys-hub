@@ -626,7 +626,13 @@ export class PipelineEngine extends EventEmitter {
       if (!cands.length) throw Object.assign(new Error(`aucun serveur de l'équipe (${allowed.join(', ')}) n'a la capacité « ${step.node_cap} » : ajoute-en un dans Réglages du projet`), { noNode: true });
     }
     if (!cands.length) throw Object.assign(new Error(`aucun serveur n'a la capacité « ${step.node_cap} »`), { noNode: true });
-    if (!step.detach) for (const n of cands) if (wts[`${repo}@${n.id}`]) return { nodeId: n.id, wtOf: wts[`${repo}@${n.id}`] };
+    if (!step.detach) for (const n of cands) {
+      const k = `${repo}@${n.id}`; const own = wts[k]; if (!own) continue;
+      // le run noté là a été refusé au démarrage (rien de créé): le worktree est celui de sa relance, sinon il est à créer
+      const w = this.runs.worktreeOf(own);
+      if (w !== own) { if (w) wts[k] = w; else delete wts[k]; this.save(prId, { worktrees: wts }); }
+      return { nodeId: n.id, ...(w ? { wtOf: w } : {}) };
+    }
     const load = (n: NodeConf) => this.db.get<{ c: number }>(`SELECT COUNT(*) c FROM runs WHERE node_id=? AND state IN ('pending','starting','running')`, n.id)!.c;
     cands.sort((a, b) => load(a) - load(b));
     return { nodeId: cands[0]!.id };

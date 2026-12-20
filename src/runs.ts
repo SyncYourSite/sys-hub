@@ -131,6 +131,14 @@ export class RunManager extends EventEmitter {
       if (!att.length || (spec.task.kind ?? 'agent') !== 'agent') { const { attachments: _a, ...rest } = spec.task; spec = { ...spec, task: rest }; }
     }
     const id = `r_${randomBytes(6).toString('hex')}`;
+    // le worktree désigné par un run refusé au démarrage (rien de créé sur la machine): celui de sa relance, ou un neuf
+    if (spec.task.wt_of) {
+      const w = this.worktreeOf(spec.task.wt_of);
+      if (w !== spec.task.wt_of) {
+        this.log(`lancement: worktree de ${spec.task.wt_of} jamais créé (démarrage refusé) : ${w ? `celui de sa relance ${w}` : 'un neuf'}`);
+        const { wt_of: _w, ...rest } = spec.task; spec = { ...spec, task: w ? { ...rest, wt_of: w } : rest };
+      }
+    }
     let owner = id;
     if (spec.task.wt_of) owner = this.get(spec.task.wt_of)?.wt_owner ?? spec.task.wt_of;
     // propriétaire des conteneurs Docker de la session: son workflow (sinon la session elle-même), gardé par les reprises.
@@ -642,6 +650,21 @@ export class RunManager extends EventEmitter {
     await this.transport.exec(this.node(r.node_id)!, `cancel ${runId}`);
     await this.waitState(runId, s => !ACTIVE.includes(s), 40_000);
     return this.resumeRun(runId, { prompt: `Message de l'utilisateur (tu avais été interrompu):\n${message}\n\nPrends-le en compte et continue.`, attachments: att });
+  }
+
+  /** Le run qui a créé le worktree que désigne « id » (wt_of d'un lancement), ou null s'il n'y en a aucun. Un run refusé au
+   *  démarrage (base absente, nœud injoignable…) n'a rien créé sur la machine: relancé, c'est sa relance qui a créé le
+   *  worktree (« Relancer » ne lui donne pas de wt_of). Sans cela, les étapes suivantes le désigneraient encore, et la
+   *  machine les refuserait (« wt_of invalide »). */
+  worktreeOf(id: string): string | null {
+    let r = this.get(id); if (!r) return id;            // inconnu du hub: la machine jugera
+    for (let k = 0; r && k < 100; k++) {
+      if (r.wt_owner && r.wt_owner !== r.id) { r = this.get(r.wt_owner); continue; }
+      if (!['failed', 'lost', 'cancelled'].includes(r.state) || !NEVER_STARTED.test(r.note ?? '')) return r.id;
+      if (!r.resolved_by) return null;
+      r = this.get(r.resolved_by);
+    }
+    return r ? r.id : null;
   }
 
   /** Relance un run perdu ou en échec avec la même tâche, sur le même nœud, avec un nouvel identifiant. */
