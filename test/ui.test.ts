@@ -789,9 +789,9 @@ const flow3 = (name: string, build: string[], fix = true) => [
 ].join('\n');
 const QUICK = ['STUB say Je fais la page.', 'STUB write page.html <h1>Page</h1>', 'STUB commit Ajoute la page'];
 
-describe('messages justes: limite de corrections, arrêts en clair, notifications à leur place, images (Playwright + Chrome)', { skip: CHROME ? false : 'aucun Chrome/Chromium trouvé (CHROME_PATH)' }, () => {
+describe('messages justes: corrections sans limite, arrêts en clair, notifications à leur place, images (Playwright + Chrome)', { skip: CHROME ? false : 'aucun Chrome/Chromium trouvé (CHROME_PATH)' }, () => {
   let t: TestHub; let browser: Browser; let page: Page; let base = ''; let close: () => Promise<void>; let oldPath: string | undefined;
-  let uploadDelay = 0; let uploadFail = false; let hideIterations = false; let snapDelay = 0;
+  let uploadDelay = 0; let uploadFail = false;
   const errors: string[] = []; const posts: { u: string; body: any; at: number }[] = [];
   // un identifiant d'étape ou de machine montré comme un mot de la phrase
   const IDS = /\b(build|review|dev-hub|qa-hub)\b/;
@@ -848,93 +848,36 @@ describe('messages justes: limite de corrections, arrêts en clair, notification
       if (uploadFail) return route.abort('connectionrefused').catch(() => {});
       return route.continue().catch(() => {});                // abandonnée entre-temps (image retirée): la requête n'existe plus
     });
-    // un hub qui ne compte pas encore les corrections (ou un autre onglet): l'instantané du lancement sans ses passages;
-    // snapDelay: un hub lent à le donner
-    await page.route('**/api/pipeline-runs/*', async (route) => {
-      if (route.request().method() !== 'GET' || (!hideIterations && !snapDelay)) return route.continue();
-      if (snapDelay) await sleep(snapDelay);
-      try {
-        if (!hideIterations) return await route.continue();
-        const r = await route.fetch(); const j = await r.json(); delete j.iterations;
-        return await route.fulfill({ response: r, json: j });
-      } catch { /* page rechargée entre-temps: la requête n'existe plus */ }
-    });
   });
   after(async () => { process.env.PATH = oldPath; await browser?.close(); await close?.(); await t?.close(); });
 
-  it('4e correction (limite 3): la ligne et le bouton le disent avant; envoyée quand même, le toast dit qu\'elle n\'est pas partie; l\'arrêt est dit en clair', async () => {
-    // deux tâches: la flèche « correction » du workflow (max: 3), la route implicite (3 aussi); trois corrections chacune
-    const fourth = async (x: { id: string; pr: string; key: string }) => {
+  it('4e correction: aucune limite, la ligne dit où elle repart, le bouton reste actif et la correction part', async () => {
+    // deux tâches: la flèche « correction » du workflow (max: 3, qui ne borne que les boucles entre agents), la route
+    // implicite; trois corrections chacune, puis une 4e
+    const third = async (x: { id: string; pr: string; key: string }) => {
       let g = await gateOf(x.pr);
       for (let n = 1; n <= 3; n++) { await call('POST', `/api/gates/${g.gateId}`, { decision: 'fix', comment: `correction ${n}` }); g = await gateOf(x.pr, g.gateId); }
       return { ...x, gate: g.gateId as string };
     };
-    const [E, I] = await Promise.all([launch('demo/limitflow.yml', 'Limite de la flèche').then(fourth), launch('demo/nofixflow.yml', 'Limite implicite').then(fourth)]);
+    const [E, I] = await Promise.all([launch('demo/limitflow.yml', 'Sans limite (flèche)').then(third), launch('demo/nofixflow.yml', 'Sans limite (implicite)').then(third)]);
     await home(); await page.click('#inbox-btn');
     for (const x of [E, I]) {
       const card = page.locator(`#drawer .ibx-card:has([data-key="${x.gate}:gate"])`); await card.waitFor();
-      await waitFor(async () => (await card.locator('.g-to').textContent()) === 'Plus de correction possible : 3 déjà demandées, c\'est la limite.', 8000, 'la ligne dit que la limite est atteinte');
+      await waitFor(async () => (await card.locator('.g-to').textContent()) === 'La correction repart vers : le dev', 8000, 'la ligne dit où repart la correction');
       const fix = card.locator(`[data-key="${x.gate}:gate:fix"]`);
-      assert.equal(await fix.getAttribute('aria-disabled'), 'true', '« Envoyer la correction » grisé');
-      const why = (await fix.getAttribute('title')) ?? '';
-      assert.match(why, /^Tu as déjà renvoyé le travail 3 fois au dev : c'est la limite de ce workflow, une correction de plus l'arrêterait\. Valide, ou annule le workflow/);
-      // la même raison pour un autre panneau qui propose une correction (celui d'une tâche)
-      assert.equal(await page.evaluate(async (id) => { const path = '/blocks.js'; const m = await import(path); return m.fixLimitWhy(id); }, x.gate), why, 'fixLimitWhy');
-      await card.locator('textarea').fill('Encore cassé.'); posts.length = 0; await toasts();
-      await fix.click({ force: true }); await sleep(300);
-      assert.deepEqual(await toasts(), [why], 'un clic dit pourquoi');
-      assert.equal(sent(new RegExp(`^/api/gates/${x.gate}$`)).length, 0, 'rien ne part');
+      assert.notEqual(await fix.getAttribute('aria-disabled'), 'true', '« Envoyer la correction » reste actif');
+      await card.locator('textarea').fill('Encore cassé.'); posts.length = 0;
+      await fix.click();
+      await waitFor(() => sent(new RegExp(`^/api/gates/${x.gate}$`)).length === 1 || null, 8000, 'la 4e correction part');
+      await gateOf(x.pr, x.gate);                                   // le dev a corrigé: une nouvelle relecture s'ouvre
+      const st = t.hub.db.get<{ state: string }>('SELECT state FROM pipeline_runs WHERE id=?', x.pr)!.state;
+      assert.notEqual(st, 'stuck', 'jamais arrêté par une limite');
     }
-    // un clic avant que la limite soit connue (hub lent à donner l'instantané du lancement): la correction attend de la
-    // connaître, ne part pas, le dit; ton texte reste
-    snapDelay = 1500;
-    try {
-      await home(); await page.click('#inbox-btn');
-      const card = page.locator(`#drawer .ibx-card:has([data-key="${E.gate}:gate"])`); await card.waitFor();
-      assert.equal(await card.locator('.g-to').textContent(), 'La correction repart vers : le dev', 'la limite n\'est pas encore connue');
-      await card.locator('textarea').fill('Toujours cassé.'); posts.length = 0; await toasts();
-      await card.locator(`[data-key="${E.gate}:gate:fix"]`).click();
-      const all: string[] = [];
-      const said = await waitFor(async () => { all.push(...await toasts()); return all.find((m) => /^Tu as déjà renvoyé le travail 3 fois au dev/.test(m)) ?? null; }, 6000, 'le clic attend la limite, puis dit pourquoi');
-      assert.match(said, /une correction de plus l'arrêterait\./);
-      assert.equal(sent(new RegExp(`^/api/gates/${E.gate}$`)).length, 0, 'rien ne part');
-      assert.equal(await card.locator('textarea').inputValue(), 'Toujours cassé.', 'ton texte reste');
-      assert.equal(await card.locator(`[data-key="${E.gate}:gate:fix"]`).getAttribute('aria-disabled'), 'true', 'puis le bouton est grisé');
-    } finally { snapDelay = 0; }
-    // envoyée quand même (l'interface ne sait pas, le hub ne la refuse pas): le hub arrête le workflow, le toast le dit
-    hideIterations = true;
-    try {
-      await home(); await page.click('#inbox-btn');
-      for (const [x, said] of [[E, /^La correction n'est pas partie\. Tu as déjà renvoyé le travail 3 fois au dev : c'est la limite de ce workflow, il s'arrête ici\. Annule-le puis relance/],
-        [I, /^La correction n'est pas partie\. Tu as déjà demandé 3 corrections à cette relecture : c'est la limite, le workflow s'arrête ici\. Annule-le puis relance/]] as const) {
-        const card = page.locator(`#drawer .ibx-card:has([data-key="${x.gate}:gate"])`); await card.waitFor();
-        await waitFor(async () => (await card.locator('.g-to').textContent()) === 'La correction repart vers : le dev', 8000, 'sans les passages, la ligne ne peut pas savoir');
-        await card.locator('textarea').fill('Encore cassé.'); await toasts();
-        await card.locator(`[data-key="${x.gate}:gate:fix"]`).click();
-        const all: string[] = [];
-        const said2 = await waitFor(async () => { all.push(...await toasts()); return all.find((m) => /^(La correction|Correction envoyée)/.test(m)) ?? null; }, 10_000, 'le toast de la décision');
-        assert.match(said2, said, 'le toast dit ce qui s\'est passé');
-        assert.doesNotMatch(said2, IDS);
-        assert.equal((await call('GET', `/api/tasks/${x.id}`)).status, 'review', 'la tâche reste à vérifier (personne ne corrige)');
-      }
-    } finally { hideIterations = false; }
-    // « À traiter »: les deux arrêts, en clair
-    await page.evaluate(() => (window as any).__hub.hooks.refresh());
-    for (const [x, say] of [[E, /^Tu as déjà renvoyé le travail 3 fois au dev : c'est la limite de ce workflow, il s'arrête ici\./], [I, /^Tu as déjà demandé 3 corrections à cette relecture : c'est la limite/]] as const) {
-      const stuck = page.locator(`#drawer .ibx-card[data-kind=stuck]:has([data-key="open:${x.pr}"]) .ibx-say`);
-      await waitFor(async () => say.test((await stuck.first().textContent({ timeout: 500 }).catch(() => '')) ?? ''), 10_000, 'la carte « Bloqué » dit pourquoi');
-      assert.doesNotMatch((await stuck.first().textContent()) ?? '', IDS);
-    }
-    // la notification de l'arrêt: le workflow, la tâche, et pourquoi en clair
-    const n = await waitFor(async () => (await notifs()).find(([b, nb]) => b === `Workflow limitflow bloqué · ${E.key}` && /^Tu as déjà renvoyé le travail 3 fois au dev/.test(nb)) ?? null, 10_000, 'notification de l\'arrêt');
-    assert.doesNotMatch(n[1], IDS);
   });
 
   it('arrêts: chaque raison du moteur dite avec qui (« le dev », « la relecture »), jamais l\'identifiant d\'une étape', async () => {
     const x = await launch('demo/limitflow.yml', 'Raisons en clair');
-    const g = await gateOf(x.pr);
-    // une relecture loin de sa limite: rien n'empêche une correction
-    assert.equal(await page.evaluate(async (id) => { const path = '/blocks.js'; const m = await import(path); return m.fixLimitWhy(id); }, g.gateId), null, 'fixLimitWhy');
+    await gateOf(x.pr);
     const said = await page.evaluate(async (pr) => {
       const path = '/blocks.js'; const m = await import(path); await m.specOf(pr);
       return ['verdict absent (.hub/verdict.json) à l\'étape build', 'verdict illisible à l\'étape build: JSON invalide', 'run failed à l\'étape build: exit 1', 'run lost à l\'étape build',

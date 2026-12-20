@@ -318,7 +318,7 @@ edges:
   - { from: test,   to: scan,   when: pass, label: "Look for secrets in the diff." }
   - { from: scan,   to: review, when: pass }
   - { from: review, to: ship,   when: ok }
-  - { from: review, to: build,  when: fix, label: "Change requested: {{human.comment}}", max: 2, then: stuck }
+  - { from: review, to: build,  when: fix, label: "Change requested: {{human.comment}}" }   # no limit: you decide each time
 ```
 
 </details>

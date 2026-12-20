@@ -284,7 +284,7 @@ edges:
 `;
   const pending = (t: TestHub, id: string) => t.hub.db.get<{ id: string }>(`SELECT id FROM gates WHERE pipeline_run_id=? AND state='pending'`, id);
 
-  it('sans flèche « fix »: route implicite vers le premier agent (même session), 3 corrections puis arrêt clair', async () => {
+  it('sans flèche « fix »: route implicite vers le premier agent (même session), sans limite de corrections', async () => {
     const t = makeHub({ nodes: NODES });
     try {
       const id = await t.hub.engine.start(terminal, 'Page contact');
@@ -304,14 +304,15 @@ edges:
       }
       assert.equal(t.hub.db.all(`SELECT 1 FROM edge_events WHERE pipeline_run_id=? AND edge_id='__fix:review'`, id).length, 3);
       assert.equal(t.hub.engine.snapshot(id)!.steps.find(s => s.id === 'ship')!.state, 'idle', 'une correction ne livre jamais');
+      // pas de limite: c'est toi qui décides à chaque fois, la 4e correction part comme les autres
       await t.hub.engine.decideGate(g.id, 'fix', 'Correction 4');
-      const p = await waitPipe(t, id, 'stuck');
-      assert.match(p.stuck_reason ?? '', /relecture review : 3 corrections déjà demandées/);
-      await sleep(400); assert.equal(stepRuns(t, id, 'build').length, 4, 'aucun nouveau build après la 3e correction');
+      const b5 = await waitFor(() => stepRuns(t, id, 'build')[4], 10_000, 'build n°5');
+      assert.match(JSON.parse(b5.task).prompt, /^Correction demandée à la relecture : Correction 4/);
+      assert.notEqual(prState(t, id).state, 'stuck', 'jamais arrêté par une limite');
     } finally { await t.close(); }
   });
 
-  it('une flèche « fix » explicite garde la main (sa cible, son texte), jamais la route implicite', async () => {
+  it('une flèche « fix » explicite garde la main (sa cible, son texte), jamais la route implicite; son « max » ne te limite pas', async () => {
     const t = makeHub({ nodes: NODES });
     try {
       const id = await t.hub.engine.start(`
@@ -336,8 +337,11 @@ edges:
       assert.equal(stepRuns(t, id, 'build').length, 1, 'build ne repart pas');
       const g2 = await waitFor(() => { const x = pending(t, id); return x && x.id !== g.id && x; }, 20_000, 'seconde relecture');
       assert.equal(t.hub.db.all(`SELECT 1 FROM edge_events WHERE pipeline_run_id=? AND edge_id LIKE '__fix:%'`, id).length, 0);
+      // « max: 1 » ne borne que les boucles entre agents: ta 2e correction part quand même
       await t.hub.engine.decideGate(g2.id, 'fix', 'encore');
-      assert.match((await waitPipe(t, id, 'stuck')).stuck_reason ?? '', /e_fixit.*bloquée/, 'son max à elle');
+      const f2 = await waitFor(() => stepRuns(t, id, 'fixer')[1], 10_000, 'fixer relancé');
+      assert.match(JSON.parse(f2.task).prompt, /^Corrige vite : encore/);
+      assert.notEqual(prState(t, id).state, 'stuck', 'jamais arrêté par une limite');
     } finally { await t.close(); }
   });
 

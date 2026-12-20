@@ -267,7 +267,6 @@ export function cleanKnowledge(txt: string): string {
 /** Route implicite d'une correction: une relecture sans flèche « fix » renvoie la correction au premier agent du workflow qui
  *  mène à elle. Flèche synthétique, jamais dans le YAML ni dans la carte (spec.edges); ses passages comptent comme les autres. */
 export const FIX_PREFIX = '__fix:';
-export const FIX_MAX = 3;
 const WHO: Record<string, string> = { build: 'le dev', dev: 'le dev', fix: 'le dev', manager: 'le manager', test: 'le testeur', qa: 'le testeur',
   review: 'le relecteur', reviewer: 'le relecteur', architect: 'l\'architecte', security: 'l\'agent sécurité', docs: 'le rédacteur', design: 'le designer' };
 /** Qui est une étape, en mots simples (« le manager », « l'équipe de devs »): jamais l'identifiant seul. */
@@ -291,7 +290,7 @@ export function fixRoute(p: Pipeline, gateId: string): { edge: Edge; explicit: b
   const order = (list: Step[]) => list.filter(s => !s.detach && reaches(s.id)).sort((a, b) => (dist.get(a.id) ?? 1e9) - (dist.get(b.id) ?? 1e9) || p.steps.indexOf(a) - p.steps.indexOf(b));
   const to = order(p.steps.filter(s => s.type === 'agent'))[0] ?? order(p.steps.filter(s => s.type === 'team'))[0];
   if (!to) return null;
-  return { explicit: false, edge: { id: `${FIX_PREFIX}${gateId}`, from: gateId, to: to.id, when: 'fix', label: 'Correction demandée à la relecture : {{human.comment}}', max: FIX_MAX, then: 'stuck' } };
+  return { explicit: false, edge: { id: `${FIX_PREFIX}${gateId}`, from: gateId, to: to.id, when: 'fix', label: 'Correction demandée à la relecture : {{human.comment}}' } };
 }
 /** Pourquoi personne ne peut recevoir une correction de cette relecture (fixTarget null): le refus de la décision, et pour
  *  l'interface l'infobulle de « Demander une correction » (fixWhy). Les mots de l'éditeur, jamais « fix » ni un identifiant. */
@@ -599,14 +598,11 @@ export class PipelineEngine extends EventEmitter {
     for (const e of match) {
       if (fromRun && this.db.get('SELECT 1 FROM edge_events WHERE pipeline_run_id=? AND edge_id=? AND from_run=?', prId, e.id, fromRun)) continue;   // déjà tirée (reprise)
       const it = JSON.parse(this.row(prId)!.iterations) as Record<string, number>;
-      if (e.max !== undefined) {
+      // « max » ne borne que les boucles entre agents (test échoué → correction → test…), qui tourneraient seules. Une
+      // correction demandée à une relecture, c'est toi qui la décides à chaque fois: jamais de limite
+      if (e.max !== undefined && step?.type !== 'gate') {
         it[e.id] = (it[e.id] ?? 0) + 1; this.save(prId, { iterations: it });
-        if (it[e.id]! > e.max) {
-          this.stuck(prId, e.id.startsWith(FIX_PREFIX)
-            ? `relecture ${fromStep} : ${e.max} corrections déjà demandées, le workflow s'arrête ici. Annule-le puis relance la tâche avec tes consignes, ou termine le travail à la main.`
-            : `flèche ${e.id} (${e.from} → ${e.to}) bloquée: ${e.max} tentative(s) épuisée(s)`, e.from);
-          continue;
-        }
+        if (it[e.id]! > e.max) { this.stuck(prId, `flèche ${e.id} (${e.from} → ${e.to}) bloquée: ${e.max} tentative(s) épuisée(s)`, e.from); continue; }
       }
       const target = p.steps.find(s => s.id === e.to)!;
       if (target.join === 'all') {

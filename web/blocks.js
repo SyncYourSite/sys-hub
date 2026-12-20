@@ -184,38 +184,6 @@ function gateKnown(gateId) {
     // une connaissance du projet attend cette relecture (true/false); son texte est dans /api/gates/:id
     knowledge: pick(st?.gate?.knowledge, inb?.knowledge, g ? !!g.knowledge : undefined) };
 }
-// Les corrections déjà demandées à une relecture: au-delà de la limite de sa flèche « correction » (sinon 3, FIX_MAX du moteur,
-// src/pipeline.ts), une correction ne part plus, le workflow s'arrête. Lu dans l'instantané du lancement (passages par flèche):
-// tant que la relecture attend, rien d'autre ne les change, la réponse est gardée pour elle.
-const FIX_MAX = 3;
-const LIMITS = new Map();         // relecture → Promise<{ used, max, to } | null> (null: la limite n'est pas atteinte, ou on ne sait pas)
-function fixLimit(gateId, prId, stepId) {
-  if (!gateId || !prId || !stepId) return Promise.resolve(null);
-  if (!LIMITS.has(gateId)) {
-    LIMITS.set(gateId, api(`/api/pipeline-runs/${prId}`).then((s) => {
-      const st = stepsOfSnap(s); if (st) SPECS.set(prId, st);
-      const it = (s && s.iterations) || {}; const used = (id) => Number(it[id]) || 0;
-      const own = ((s && s.spec && s.spec.edges) || []).filter((e) => e.from === stepId && e.when === 'fix');
-      if (own.length) { const e = own.find((x) => typeof x.max === 'number' && used(x.id) >= x.max); return e ? { used: used(e.id), max: e.max, to: e.to } : null; }
-      return used(`__fix:${stepId}`) >= FIX_MAX ? { used: used(`__fix:${stepId}`), max: FIX_MAX, to: null } : null;
-    }, () => { LIMITS.delete(gateId); return null; }));
-  }
-  return LIMITS.get(gateId);
-}
-/** « Tu as déjà demandé 3 corrections… »: pourquoi une correction ne partirait plus (limite atteinte), et quoi faire à la place. */
-function limitWhy(l, prId, target) {
-  const to = l.to ? stepName(prId, l.to) : target && target.label ? String(target.label) : '';
-  return `${to ? `Tu as déjà renvoyé le travail ${l.used} fois ${au(to)}` : `Tu as déjà demandé ${l.used} corrections à cette relecture`} : c'est la limite de ce workflow, une correction de plus l'arrêterait. Valide, ou annule le workflow puis relance la tâche avec tes consignes.`;
-}
-/** Pourquoi une correction de cette relecture ne partirait plus (limite atteinte: le workflow s'arrêterait), en clair; null: elle
- *  peut partir, ou on ne sait pas. Pour un autre panneau qui propose « Demander une correction » (celui d'une tâche): griser son
- *  bouton avec cette raison, et ne rien envoyer. → Promise<string | null> */
-export async function fixLimitWhy(gateId) {
-  let k = gateKnown(gateId);
-  if (!k.prId || !k.stepId) { await askGate(gateId).catch(() => null); k = gateKnown(gateId); }
-  const l = await fixLimit(gateId, k.prId, k.stepId);
-  return l ? limitWhy(l, k.prId, k.fixTarget || null) : null;
-}
 /** La dernière réponse connue de /api/gates/:id (sans requête), ou null. */
 export const gateInfo = (gateId) => { const c = GATES.get(gateId); return c ? c.g : null; };
 const asked = new Map();
@@ -304,22 +272,18 @@ export function gateUI(gateId, _key, opts = {}) {
     el.addEventListener('focusout', (e) => { if (!el.contains(e.relatedTarget) && !c.value.trim() && !pk.items().length && !pk.busy() && !pk.failed()) { FIX_OPEN.delete(gateId); openIf(); } });
     openIf();
   }
-  let target; let prId = opts.prId; let stepId; let limit = null;
+  let target; let prId = opts.prId;
   function showTarget(k) {
-    target = k.fixTarget; prId = prId || k.prId; stepId = stepId || k.stepId;
+    target = k.fixTarget; prId = prId || k.prId;
     if (target === undefined) { fill(to); offWhy(fix, ''); return; }   // hub plus ancien: on ne sait pas, la correction part comme avant
     // personne ne la recevrait (aucun agent avant la relecture, ou plus d'essai): la raison du hub, sa première phrase en clair
     if (target === null) { fill(to, h('span', { class: 'muted', text: k.fixWhy ? firstSentence(k.fixWhy) : 'Aucun agent ne peut recevoir de correction.' })); offWhy(fix, k.fixWhy ? cap(k.fixWhy) : NO_TARGET); return; }
-    // limite atteinte: la correction ne partirait pas (le workflow s'arrêterait), le bouton le dit avant que tu écrives
-    if (limit) { fill(to, h('span', { class: 'muted', text: `Plus de correction possible : ${limit.used} déjà demandée${limit.used > 1 ? 's' : ''}, c'est la limite.` })); offWhy(fix, limitWhy(limit, prId, target)); return; }
     fill(to, h('span', { class: 'muted', text: 'La correction repart vers : ' }), h('b', { text: target.label || target.stepId, title: target.stepId ? `étape « ${target.stepId} »` : null }));
     offWhy(fix, '');
   }
   const known = gateKnown(gateId); let last = { ...known, ...('fixTarget' in opts ? { fixTarget: opts.fixTarget } : {}) };
   showTarget(last);
-  const checkLimit = () => fixLimit(gateId, prId, stepId).then((l) => { if (l && !limit) { limit = l; showTarget(last); } }, () => {});
-  if (!('fixTarget' in opts) && known.fixTarget === undefined) askGate(gateId).then((g) => { if (el.isConnected || !el.parentNode) { last = gateKnown(gateId); showTarget(last); checkLimit(); } }, () => {});
-  else checkLimit();
+  if (!('fixTarget' in opts) && known.fixTarget === undefined) askGate(gateId).then((g) => { if (el.isConnected || !el.parentNode) { last = gateKnown(gateId); showTarget(last); } }, () => {});
   // pendant l'envoi (attente des captures comprise), « Valider », « Demander une correction » et « Annuler » attendent
   const lock = (on) => { ok.disabled = on; fix.disabled = on; if (cancel) cancel.disabled = on; c.readOnly = on; };
   async function decide(decision, btn) {
@@ -327,8 +291,6 @@ export function gateUI(gateId, _key, opts = {}) {
     const text = c.value.trim();
     if (decision === 'fix' && !text) { toast(pk.items().length ? 'Écris aussi ce qu\'il faut corriger : les images accompagnent ton texte.' : 'Écris ce qu\'il faut corriger.'); openIf(true); c.focus(); return; }
     await sendOnce(key, lock, async () => {
-      // la limite pas encore lue (clic rapide, hub lent): on l'attend; une correction de trop ne part pas, ton texte reste
-      if (decision === 'fix' && !limit) { await checkLimit(); if (limit) { toast(limitWhy(limit, prId, target)); return; } }
       if (!(await imagesReady(pk, btn))) return;
       const ids = pk.ids(); const card = cardOf(prId);
       let r;
