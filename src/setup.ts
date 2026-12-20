@@ -230,6 +230,17 @@ const RE = {
   slug: /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/,
   repoUrl: /^(git@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+|ssh:\/\/git@[A-Za-z0-9.-]+(:\d+)?\/[A-Za-z0-9._/-]+|https:\/\/[A-Za-z0-9.-]+\/[A-Za-z0-9._/-]+)$/,
 };
+/** Ce que la machine essaie, avec SA clé SSH, pour lire les Brains: l'URL donnée, puis sa forme SSH si elle est en https://
+ *  (en https la clé ne sert pas: un dépôt privé y reste fermé), et pour GitHub le port 443 (ssh.github.com) si le 22 ne passe pas. */
+export function brainsUrls(repo: string): { urls: string[]; fallback?: string; host: string; port: string; ssh: string } {
+  let m: RegExpExecArray | null; let host = '', port = '', path = '';
+  if ((m = /^git@([A-Za-z0-9.-]+):(.+)$/.exec(repo))) [host, path] = [m[1]!, m[2]!];
+  else if ((m = /^ssh:\/\/git@([A-Za-z0-9.-]+)(?::(\d+))?\/(.+)$/.exec(repo))) [host, port, path] = [m[1]!, m[2] ?? '', m[3]!];
+  else if ((m = /^https:\/\/([A-Za-z0-9.-]+)\/(.+?)\/?$/.exec(repo))) [host, path] = [m[1]!, m[2]!];
+  const ssh = /^https:\/\//.test(repo) && host && path ? `git@${host}:${path}` : repo;
+  const fallback = host === 'github.com' && (!port || port === '22') && path ? `ssh://git@ssh.github.com:443/${path}` : undefined;
+  return { urls: [...new Set([repo, ssh])], ...(fallback ? { fallback } : {}), host, port, ssh };
+}
 export function validateNewNode(n: NewNode): string[] {
   const e: string[] = [];
   if (!RE.id.test(n.id ?? '')) e.push('id: a-z, 0-9, _ ou -, 32 caractères max');
@@ -667,24 +678,60 @@ echo home="$(as_agent 'echo $HOME')"
         const repo = o.brainsRepo ?? this.d.brainsRepo;
         if (!repo) return { state: 'manual', detail: 'Indique l\'URL Git de tes Brains.', data: { needs: 'brains_repo' } };
         if (!RE.repoUrl.test(repo)) return { state: 'failed', detail: 'URL Git invalide (pas d\'identifiants dans l\'URL)' };
-        const gitHost = /^git@([A-Za-z0-9.-]+):/.exec(repo)?.[1] ?? /^ssh:\/\/git@([A-Za-z0-9.-]+)/.exec(repo)?.[1] ?? '';
+        const u = brainsUrls(repo);
+        // known_hosts note « [hôte]:port » un serveur Git hors du port 22
+        const fpHost = u.port && u.port !== '22' ? `[${u.host}]:${u.port}` : u.host;
         const script = `as_agent 'export GIT_TERMINAL_PROMPT=0
 K=~/.ssh/id_ed25519_hub_brains
-SSHC="ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+SSHC="ssh -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new"
 [ -f "$K" ] && SSHC="$SSHC -i $K -o IdentitiesOnly=yes"
-if GIT_SSH_COMMAND="$SSHC" git ls-remote ${shq(repo)} >/dev/null 2>&1; then
-  GIT_SSH_COMMAND="$SSHC" git clone ${shq(repo)} ~/brains && { [ -f "$K" ] && git -C ~/brains config core.sshCommand "$SSHC" || true; }; echo cloned=yes
+U=; E=
+probe() { E=$(GIT_SSH_COMMAND="$SSHC" git ls-remote "$1" 2>&1 >/dev/null) && U=$1; }
+${u.urls.map(x => `probe ${shq(x)}`).join(' || ')}${u.fallback ? ` || { printf "%s" "$E" | grep -qiE "timed out|refused|unreachable|no route to host" && probe ${shq(u.fallback)}; }` : ''} || true
+if [ -n "$U" ]; then
+  if [ -d ~/brains/.git ]; then
+    git -C ~/brains remote set-url origin "$U" && C=$(GIT_SSH_COMMAND="$SSHC" git -C ~/brains fetch -q origin 2>&1)
+  else
+    rmdir ~/brains 2>/dev/null; C=$(GIT_SSH_COMMAND="$SSHC" git clone -q "$U" ~/brains 2>&1)
+  fi; S=$?
+  if [ "$S" = 0 ]; then
+    [ -f "$K" ] && git -C ~/brains config core.sshCommand "$SSHC"
+    echo cloned=yes; echo url="$U"
+  else
+    echo cloned=no; echo stage=clone; echo err="$(printf "%s" "$C" | tail -n 3 | tr "\\n" " " | cut -c1-300)"
+  fi
 else
   [ -f "$K" ] || ssh-keygen -q -t ed25519 -N "" -C "brains-$(hostname)" -f "$K"
-  echo cloned=no; echo pub="$(cat $K.pub)"
+  echo cloned=no; echo pub="$(cat "$K.pub")"
+  echo err="$(printf "%s" "$E" | grep -v "^Warning: Permanently added" | tail -n 3 | tr "\\n" " " | cut -c1-300)"
 fi
-${gitHost ? `echo gitfp="$(ssh-keygen -F ${gitHost} 2>/dev/null | grep -v "^#" | ssh-keygen -lf - 2>/dev/null | awk "{print \\$4\\" \\"\\$2}" | tr "\\n" ";")"` : ':'}'`;
+${u.host ? `echo gitfp="$(ssh-keygen -F "${fpHost}" 2>/dev/null | grep -v "^#" | ssh-keygen -lf - 2>/dev/null | awk "{print \\$4\\" \\"\\$2}" | tr "\\n" ";")"` : ':'}'`;
         const r = await this.adminRun(node, script, { timeoutMs: 180_000 });
         const f = this.kv(r.stdout);
         const gitfp = (f.gitfp ?? '').replace(/;$/, '');
         const fpNote = gitfp ? ` · empreinte du serveur Git acceptée à la première connexion: ${gitfp} (compare-la à celle publiée par ton hébergeur Git)` : '';
-        if (f.cloned === 'yes') return { state: 'ok', detail: `Brains clonés avec les accès Git de la machine${fpNote}`, data: { git_host_fingerprints: gitfp } };
-        if (f.cloned === 'no' && f.pub) return { state: 'manual', detail: 'La machine ne peut pas lire le dépôt: ajoute sa clé publique comme « deploy key » en lecture seule, puis relance.' + fpNote, data: { needs: 'deploy_key', public_key: f.pub, repo, git_host_fingerprints: gitfp } };
+        const err = (f.err ?? '').trim(); const why = err ? `\nErreur de git sur la machine : ${err}` : '';
+        if (f.cloned === 'yes') return { state: 'ok', detail: `Brains clonés avec les accès Git de la machine${f.url && f.url !== repo ? ` (par ${f.url})` : ''}${fpNote}`, data: { git_host_fingerprints: gitfp, ...(f.url ? { url: f.url } : {}) } };
+        // le dépôt se lit, mais git clone échoue (~/brains déjà là et pas vide, disque plein…): pas une affaire de clé
+        if (f.cloned === 'no' && f.stage === 'clone') return { state: 'failed', detail: `La machine lit bien le dépôt, mais le clonage dans ~/brains a échoué.${why}`, data: { git_error: err } };
+        if (f.cloned === 'no' && f.pub) {
+          // la vraie raison, d'après git: la clé n'est pas autorisée, le dépôt n'est pas vu, ou le réseau bloque
+          const net = /Could not resolve hostname|timed out|Connection refused|Network is unreachable|No route to host/i.test(err);
+          const via443 = net && !!u.fallback;
+          // à lancer sur la machine: GitHub répond « Hi <dépôt>! You've successfully authenticated » si la deploy key est bien posée.
+          // Chemin absolu de la clé: un « ~ » serait développé par le shell de l'administrateur, avant sudo.
+          const home = this.facts(id).agent_home as string | undefined;
+          const keyArg = home ? `${home}/.ssh/id_ed25519_hub_brains` : '.ssh/id_ed25519_hub_brains';
+          const [tHost, tPort] = via443 ? ['ssh.github.com', '443'] : [u.host, u.port && u.port !== '22' ? u.port : ''];
+          const test_cmd = tHost ? `sudo -${home ? '' : 'i'}u ${agent} ssh -T -i ${keyArg} -o IdentitiesOnly=yes${tPort ? ` -p ${tPort}` : ''} git@${tHost}` : undefined;
+          const data = { needs: 'deploy_key', public_key: f.pub, repo, git_host_fingerprints: gitfp, ...(err ? { git_error: err } : {}), ...(test_cmd ? { test_cmd } : {}) };
+          const viaSsh = u.ssh !== repo ? ` La machine passe par SSH (${u.ssh}) : en https://, sa clé ne sert pas.` : '';
+          if (net) return { state: 'failed', detail: `La machine ne joint pas ${u.host || 'le serveur Git'} en SSH (port 22 bloqué, DNS ou pare-feu ?)${via443 ? ', ni par le port 443 (ssh.github.com)' : ''}. Ouvre la sortie SSH de la machine vers ${u.host || 'le serveur Git'}, puis relance.${why}`, data };
+          if (/Host key verification failed/i.test(err)) return { state: 'failed', detail: `La machine refuse l'empreinte de ${u.host || 'du serveur Git'} : une autre clé est déjà notée pour lui dans ~/.ssh/known_hosts de l'utilisateur des agents (${agent}). Retire l'ancienne ligne (ssh-keygen -R ${u.host}) si tu sais pourquoi elle a changé, puis relance.${why}`, data };
+          if (/Repository not found|does not appear to be a git repository|repository '[^']*' not found/i.test(err))
+            return { state: 'manual', detail: `La clé est acceptée mais ce dépôt ne lui est pas ouvert : vérifie le nom exact du dépôt (${repo}) et que la « deploy key » est ajoutée sur CE dépôt (Settings → Deploy keys), puis relance.${viaSsh}${why}`, data };
+          return { state: 'manual', detail: `La machine ne peut pas lire le dépôt : ajoute sa clé publique comme « deploy key » en lecture seule sur ${repo}, puis relance.${viaSsh}${why}${fpNote}`, data };
+        }
         return { state: 'failed', detail: `clone impossible: ${(r.stdout + r.stderr).trim().split('\n').pop()}`, output: r.stdout + r.stderr };
       }
       case 'repos': {

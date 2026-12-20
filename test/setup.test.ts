@@ -2,7 +2,7 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync, execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -273,10 +273,86 @@ describe('Installation automatique des machines', () => {
         s = await f.hub.setup.run('mini', confirmed({ brainsRepo: 'git@git.example.test:me/brains.git' })); b = s.steps.find(x => x.id === 'brains')!;
         assert.equal(b.state, 'manual'); assert.equal((b.data as any).needs, 'deploy_key'); assert.equal((b.data as any).public_key, 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAADEPLOYKEY brains-mini');
         assert.match(b.detail, /deploy key/); assert.match(b.detail, /empreinte du serveur Git acceptée à la première connexion/);
-        const clone = a.calls.find(c => /ls-remote/.test(c.script))!; assert.match(clone.script, /git ls-remote 'git@git\.example\.test:me\/brains\.git'/);
+        const clone = a.calls.find(c => /ls-remote/.test(c.script))!; assert.match(clone.script, /probe 'git@git\.example\.test:me\/brains\.git'/); assert.ok(!/ssh\.github\.com/.test(clone.script), 'pas de détour par le 443 hors de GitHub');
         assert.ok(!/ghp_|token|password/i.test(clone.script), 'aucun jeton dans le script de clonage');
         assert.equal(spawnSync('bash', ['-n'], { input: clone.script }).status, 0);
       } finally { await f.close(); }
+    });
+    it('Brains: la vraie erreur de git est montrée, avec la bonne explication (dépôt non vu, réseau, clé refusée, clonage raté)', async () => {
+      let out = '';
+      const a = goodAdmin().on(/ls-remote/, () => ok(out));
+      const f = sshHub({ admin: a, hostKeys: scanOf(KEY('SHA256:' + 'A'.repeat(43))), extra: { brainsRepo: undefined } });
+      const PUB = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAADEPLOYKEY brains-mini';
+      try {
+        f.hub.setup.addNode(NEW);
+        await f.hub.setup.run('mini', confirmed());
+        (f.hub.db as any).run(`UPDATE setup_steps SET state='ok' WHERE node_id='mini' AND step_id='login'`);
+        const brains = async (repo: string, o: string) => { out = o; f.hub.setup.reset('mini', 'brains'); return (await f.hub.setup.run('mini', confirmed({ brainsRepo: repo }))).steps.find(x => x.id === 'brains')!; };
+        const no = (err: string) => `cloned=no\npub=${PUB}\nerr=${err}\n`;
+        // https: la machine essaie l'URL telle quelle, puis sa forme SSH (sa clé ne sert qu'en SSH), puis le 443 de GitHub
+        let b = await brains('https://github.com/me/brains.git', no('git@github.com: Permission denied (publickey). fatal: Could not read from remote repository.'));
+        assert.equal(b.state, 'manual'); assert.match(b.detail, /ajoute sa clé publique comme « deploy key »/); assert.match(b.detail, /La machine passe par SSH \(git@github\.com:me\/brains\.git\)/);
+        assert.match(b.detail, /Erreur de git sur la machine : git@github\.com: Permission denied \(publickey\)/);
+        assert.equal((b.data as any).git_error, 'git@github.com: Permission denied (publickey). fatal: Could not read from remote repository.');
+        assert.equal((b.data as any).test_cmd, 'sudo -u agent ssh -T -i /home/agent/.ssh/id_ed25519_hub_brains -o IdentitiesOnly=yes git@github.com', 'chemin absolu: pas de « ~ » développé côté administrateur');
+        let clone = a.calls.filter(c => /ls-remote/.test(c.script)).pop()!;
+        assert.match(clone.script, /probe 'https:\/\/github\.com\/me\/brains\.git' \|\| probe 'git@github\.com:me\/brains\.git' \|\| \{ .*probe 'ssh:\/\/git@ssh\.github\.com:443\/me\/brains\.git'; \}/);
+        assert.equal(spawnSync('bash', ['-n'], { input: clone.script }).status, 0);
+        b = await brains('git@github.com:me/brains.git', no('ERROR: Repository not found. fatal: Could not read from remote repository.'));
+        assert.equal(b.state, 'manual'); assert.match(b.detail, /ce dépôt ne lui est pas ouvert/); assert.equal((b.data as any).public_key, PUB); assert.doesNotMatch(b.detail, /passe par SSH/);
+        b = await brains('git@github.com:me/brains.git', no('ssh: connect to host ssh.github.com port 443: Connection timed out fatal: Could not read from remote repository.'));
+        assert.equal(b.state, 'failed'); assert.match(b.detail, /ne joint pas github\.com en SSH/); assert.match(b.detail, /ni par le port 443/);
+        assert.equal((b.data as any).test_cmd, 'sudo -u agent ssh -T -i /home/agent/.ssh/id_ed25519_hub_brains -o IdentitiesOnly=yes -p 443 git@ssh.github.com');
+        b = await brains('git@github.com:me/brains.git', 'cloned=no\nstage=clone\nerr=fatal: destination path \'/home/agent/brains\' already exists and is not an empty directory.\n');
+        assert.equal(b.state, 'failed'); assert.match(b.detail, /lit bien le dépôt, mais le clonage dans ~\/brains a échoué/); assert.match(b.detail, /already exists/);
+        b = await brains('https://github.com/me/brains.git', 'cloned=yes\nurl=ssh://git@ssh.github.com:443/me/brains.git\n');
+        assert.equal(b.state, 'ok'); assert.match(b.detail, /par ssh:\/\/git@ssh\.github\.com:443\/me\/brains\.git/);
+        // serveur Git sur un autre port: son empreinte est notée « [hôte]:port » dans known_hosts
+        await brains('ssh://git@git.example.test:2223/srv/git/brains.git', no('x'));
+        clone = a.calls.filter(c => /ls-remote/.test(c.script)).pop()!; assert.match(clone.script, /ssh-keygen -F "\[git\.example\.test\]:2223"/);
+      } finally { await f.close(); }
+    });
+    it('Brains: le script de la machine, exécuté pour de vrai (faux git): https privé et port 22 bloqué → clone par le 443', async () => {
+      const a = goodAdmin();
+      const f = sshHub({ admin: a, hostKeys: scanOf(KEY('SHA256:' + 'A'.repeat(43))), extra: { brainsRepo: undefined } });
+      const dir = mkdtempSync(join(tmpdir(), 'syshub-brains-'));
+      try {
+        // le faux git: https sans identifiants refusé, github.com:22 injoignable, ssh.github.com:443 répond
+        mkdirSync(join(dir, 'bin')); mkdirSync(join(dir, 'home', '.ssh'), { recursive: true });
+        writeFileSync(join(dir, 'bin', 'git'), `#!/bin/sh
+echo "git $* | $GIT_SSH_COMMAND" >> "$HOME/git.log"
+case "$1" in
+  ls-remote) case "$2" in
+    ssh://git@ssh.github.com:443/*) [ -n "$NET_OK" ] && exit 0; echo "ssh: connect to host ssh.github.com port 443: Connection timed out" >&2; exit 128 ;;
+    https://*) echo "fatal: could not read Username for 'https://github.com': terminal prompts disabled" >&2; exit 128 ;;
+    *) echo "Warning: Permanently added 'github.com' (ED25519) to the list of known hosts." >&2; echo "ssh: connect to host github.com port 22: Connection timed out" >&2; echo "fatal: Could not read from remote repository." >&2; exit 128 ;;
+  esac ;;
+  clone) mkdir -p "$4/.git" ;;
+esac
+exit 0
+`, { mode: 0o755 });
+        f.hub.setup.addNode(NEW);
+        await f.hub.setup.run('mini', confirmed());
+        (f.hub.db as any).run(`UPDATE setup_steps SET state='ok' WHERE node_id='mini' AND step_id='login'`);
+        await f.hub.setup.run('mini', confirmed({ brainsRepo: 'https://github.com/me/brains.git' }));
+        const script = a.calls.filter(c => /ls-remote/.test(c.script)).pop()!.script;
+        const sh = (env: Record<string, string>) => spawnSync('bash', ['-c', `as_agent() { bash -c "$1"; }\n${script}`], { encoding: 'utf8', env: { PATH: `${join(dir, 'bin')}:${process.env.PATH}`, HOME: join(dir, 'home'), ...env } });
+        // 1er passage: rien n'ouvre le dépôt → la machine crée SA clé et donne l'erreur du dernier essai (le 443)
+        let r = sh({});
+        assert.equal(r.status, 0, r.stderr);
+        assert.match(r.stdout, /^cloned=no$/m); assert.match(r.stdout, /^pub=ssh-ed25519 \S+ brains-/m);
+        assert.match(r.stdout, /^err=ssh: connect to host ssh\.github\.com port 443: Connection timed out $/m);
+        let log = readFileSync(join(dir, 'home', 'git.log'), 'utf8');
+        assert.match(log, /ls-remote https:\/\/github\.com\/me\/brains\.git/); assert.match(log, /ls-remote git@github\.com:me\/brains\.git/); assert.match(log, /ls-remote ssh:\/\/git@ssh\.github\.com:443\/me\/brains\.git/);
+        // 2e passage: le 443 répond → clone par le 443 avec la clé de la machine, gardée pour les pull suivants
+        r = sh({ NET_OK: '1' });
+        assert.equal(r.status, 0, r.stderr);
+        assert.match(r.stdout, /^cloned=yes$/m); assert.match(r.stdout, /^url=ssh:\/\/git@ssh\.github\.com:443\/me\/brains\.git$/m);
+        log = readFileSync(join(dir, 'home', 'git.log'), 'utf8');
+        assert.match(log, /clone -q ssh:\/\/git@ssh\.github\.com:443\/me\/brains\.git \S+\/home\/brains \| ssh .*-i \S+id_ed25519_hub_brains -o IdentitiesOnly=yes/);
+        assert.match(log, /-C \S+\/home\/brains config core\.sshCommand ssh .*ConnectTimeout=20/);
+        assert.ok(existsSync(join(dir, 'home', 'brains', '.git')));
+      } finally { rmSync(dir, { recursive: true, force: true }); await f.close(); }
     });
   });
 });

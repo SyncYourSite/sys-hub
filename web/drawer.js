@@ -563,6 +563,7 @@ async function setupPanel(el, d) {
     }
     if (dt.instructions) extra.push(copyBlock(dt.instructions));
     if (dt.public_key) extra.push(h('div', { class: 'hint', text: dt.needs === 'deploy_key' ? 'Clé publique de la machine: ajoute-la comme « deploy key » en lecture seule sur le dépôt.' : 'Clé publique:' }), copyBlock(dt.public_key));
+    if (dt.test_cmd) extra.push(h('div', { class: 'hint', text: 'Pour tester la clé depuis la machine (réponse attendue : « Hi <dépôt>! You\'ve successfully authenticated ») :' }), copyBlock(dt.test_cmd));
     if (dt.git_host_fingerprints) extra.push(h('div', { class: 'hint', text: `Empreinte du serveur Git vue par la machine: ${dt.git_host_fingerprints}` }));
     const again = ['manual', 'failed'].includes(s.state) && !(s.id === 'hostkey' && dt.fingerprints) ? h('button', { text: s.id === 'login' ? 'J\'ai connecté claude: revérifier' : 'Réessayer', onclick: () => run() }) : null;
     const redo = s.state === 'ok' ? h('button', { class: 'ghost', title: 'Rejouer cette étape', text: 'Rejouer', onclick: () => act(() => api(`/api/setup/${d.node}/reset`, 'POST', { from: s.id }), 'Étape remise à faire.').then(() => loadSetup(d.node).then(renderDrawer)) }) : null;
