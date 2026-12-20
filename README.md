@@ -121,6 +121,9 @@ forced command carries the orders, and a single journal records everything.
 - A visual editor (form, YAML or graph). A Claude session can also **propose** a workflow from a goal you describe.
   You review it, and nothing is written until you approve.
 - The test verdict comes from a file the agent writes (`.hub/verdict.json`), not from guessing its prose.
+- **Common workflows**: write a workflow once (in the Brains, `global/pipelines/`) and every project can launch it. It
+  works on the project you pick at launch: its repository, its team settings and its servers. A project's own workflows
+  keep working as before; a name is used only once, so the launches of two workflows never mix.
 
 <p align="center"><img src="docs/screenshots/workflow-question.png" alt="A workflow running: the build agent asks a question and waits for your answer" width="49%"> <img src="docs/screenshots/workflow-editor.png" alt="The workflow editor" width="49%"></p>
 

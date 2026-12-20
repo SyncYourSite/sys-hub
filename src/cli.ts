@@ -31,7 +31,8 @@ const HELP = `hubctl — hub d'orchestration d'agents Claude Code
        [--host H] [--insecure-no-token]  écoute ailleurs que sur 127.0.0.1 avec HUB_TOKEN, ou sans jeton seulement dans un
                                     conteneur publié sur le 127.0.0.1 de l'hôte (compose.demo.yaml)
   backup <fichier>                  copie cohérente de la base SQLite (hub en marche ou non), vérifiée; n'écrase jamais un fichier
-  validate <pipeline.yml>           valide un pipeline avec les nœuds, rôles et scripts de Brains
+  validate <pipeline.yml> [--common]  valide un pipeline avec les nœuds, rôles et scripts de Brains (--common: workflow
+                                    commun à tous les projets, sans dépôt: celui du projet choisi au lancement)
   install-node <dossier>            installe les scripts de nœud (bin/, scripts/) dans <dossier> (nœud local ou à copier)
   mcp validate [fichier]            valide infra/mcp.yml (la config MCP faite une fois sur le hub)
   mcp init                          crée infra/mcp.yml avec le serveur « brains » (lecture seule des Brains) pour toutes les machines
@@ -154,7 +155,9 @@ function validate() {
   const file = positional[0]; if (!file) { console.error('usage: hubctl validate <pipeline.yml>'); process.exit(2); }
   const cfg = loadConfig(flag('config'));
   const nodes = loadNodes(cfg.brains);
-  const v = parsePipelineText(readFileSync(file, 'utf8'), { nodes, roles: listRoles(cfg.brains), scripts: new Set(cfg.scripts) });
+  // un fichier de global/pipelines est un workflow commun: le dépôt vient du lancement
+  const common = has('common') || /(^|\/)global\/pipelines\/[^/]+$/.test(file);
+  const v = parsePipelineText(readFileSync(file, 'utf8'), { nodes, roles: listRoles(cfg.brains), scripts: new Set(cfg.scripts), ...(common ? { repoAtLaunch: true } : {}) });
   for (const w of v.warnings) console.log(`avertissement: ${w}`);
   for (const e of v.errors) console.error(`erreur: ${e}`);
   if (v.errors.length) process.exit(1);

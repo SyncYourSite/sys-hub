@@ -57,7 +57,7 @@ export class ProjectMemory {
       '## Tâches en cours', s.open.length ? s.open.map(line).join('\n') : '_aucune_', '',
       '## Dernières tâches terminées', s.done.length ? s.done.map(line).join('\n') : '_aucune_', '',
       '## Équipe et serveurs', ...team, '',
-      '## Workflows', wf.length ? wf.map(w => `- ${w}${c.workflow === w ? ' (par défaut)' : ''}`).join('\n') : '_aucun_', '',
+      '## Workflows', wf.length ? wf.map(w => `- ${w}${w.startsWith('_global/') ? ' (commun à tous les projets)' : ''}${c.workflow === w ? ' (par défaut)' : ''}`).join('\n') : '_aucun_', '',
     ].join('\n'));
   }
 

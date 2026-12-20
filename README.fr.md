@@ -125,6 +125,10 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 - Un éditeur visuel (formulaire, YAML ou graphe). Une session Claude peut aussi **proposer** un workflow à partir de
   l'objectif que tu décris. Tu le relis, et rien n'est enregistré sans ton accord.
 - Le verdict d'un test vient d'un fichier écrit par l'agent (`.hub/verdict.json`), pas d'une interprétation de sa prose.
+- **Des workflows communs** : écris un workflow une seule fois (dans les Brains, `global/pipelines/`) et chaque projet
+  peut le lancer. Il travaille sur le projet choisi au lancement : son dépôt, les réglages de son équipe et ses serveurs.
+  Les workflows propres à un projet marchent comme avant ; un nom ne sert qu'une fois, pour que les lancements de deux
+  workflows ne se mélangent jamais.
 
 <p align="center"><img src="docs/screenshots/workflow-question.png" alt="Un workflow en cours : l'agent build pose une question et attend ta réponse" width="49%"> <img src="docs/screenshots/workflow-editor.png" alt="L'éditeur de workflows" width="49%"></p>
 

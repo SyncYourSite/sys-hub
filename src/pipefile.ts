@@ -3,6 +3,8 @@
 import { existsSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { Document, Scalar, isMap, isScalar, isSeq, parse as parseYaml, type YAMLMap, type YAMLSeq } from 'yaml';
+import { pipelineDir } from './brains.ts';
+import { COMMON } from './projectconf.ts';
 
 const TOP = ['name', 'repo', 'steps', 'edges'];
 const STEP_ORDER = ['id', 'type', 'role', 'node_cap', 'model', 'plan', 'script', 'command', 'repo', 'push', 'detach', 'branch_from', 'verdict', 'join', 'on_denied', 'resume_on_loop', 'mcp', 'tools', 'preview', 'prompt', 'ui', 'ui_live'];
@@ -47,18 +49,30 @@ export function pipelineToYaml(p: PipelineDraft, description = ''): string {
   return doc.toString({ lineWidth: 0 });
 }
 
-/** Un autre fichier du même projet porte-t-il déjà ce nom de workflow ? (les lancements sont rangés par nom) */
-export function nameTaken(brainsDir: string, project: string, name: string, exceptFile?: string): string | null {
-  const dir = join(brainsDir, 'projects', project, 'pipelines'); if (!existsSync(dir)) return null;
+/** Le fichier d'un dossier de workflows qui porte déjà ce nom (sauf exceptFile), ou null. */
+function sameName(dir: string, name: string, exceptFile?: string): string | null {
+  if (!existsSync(dir)) return null;
   for (const f of readdirSync(dir)) {
     if (!/\.ya?ml$/.test(f) || f === exceptFile) continue;
     try { if ((parseYaml(readFileSync(join(dir, f), 'utf8')) as { name?: string })?.name === name) return f; } catch { /* fichier illisible: ignoré */ }
   }
   return null;
 }
+/** Un autre workflow porte-t-il déjà ce nom là où un projet le verrait ? Les lancements sont rangés par nom: un workflow
+ *  d'un projet ne prend pas le nom d'un workflow commun, ni un commun celui du workflow d'un projet. scope: le projet, ou
+ *  COMMON. Rend « le workflow x.yml du projet » (qui le porte déjà), ou null. */
+export function nameTaken(brainsDir: string, scope: string, name: string, exceptFile?: string): string | null {
+  const own = sameName(pipelineDir(brainsDir, scope), name, exceptFile);
+  if (own) return scope === COMMON ? `le workflow commun ${own}` : `le workflow ${own} du projet`;
+  if (scope !== COMMON) { const c = sameName(pipelineDir(brainsDir, COMMON), name); return c ? `le workflow commun ${c}` : null; }
+  let projects: string[] = []; try { projects = readdirSync(join(brainsDir, 'projects')).sort(); } catch { /* pas de projet */ }
+  for (const p of projects) { const f = sameName(pipelineDir(brainsDir, p), name); if (f) return `le workflow ${f} du projet ${p}`; }
+  return null;
+}
 
-export function deletePipelineFile(brainsDir: string, project: string, file: string): void {
-  const p = join(brainsDir, 'projects', project, 'pipelines', file);
+/** Supprime le fichier d'un workflow (scope: son projet, ou COMMON). */
+export function deletePipelineFile(brainsDir: string, scope: string, file: string): void {
+  const p = join(pipelineDir(brainsDir, scope), file);
   if (!existsSync(p)) throw new Error('workflow introuvable');
   unlinkSync(p);
 }

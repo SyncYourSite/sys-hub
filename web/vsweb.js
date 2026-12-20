@@ -2,7 +2,7 @@
 // dans le navigateur (serveur sur une machine, relayé par le hub, avec le chat Claude de cette machine) et, à côté, les
 // dossiers à ouvrir et les agents lancés. L'iframe n'est construite qu'une fois: les rafraîchissements ne touchent qu'au reste.
 import { S, $, h, fill, api, toast, stateChip } from './core.js';
-import { icon, projects, renderFlow } from './flow.js';
+import { icon, projects, renderFlow, isCommon } from './flow.js';
 
 const V = () => (S.vsw ||= { node: null, st: null, at: 0, folder: '', wf: '', snap: null, snapAt: 0, defs: {}, skip: {}, busy: false, fold: false, pin: null, sent: '', want: null, mode: 'workflow' });
 const LIVE = ['running', 'starting', 'pending', 'waiting_human'];
@@ -112,9 +112,11 @@ function wantedTarget() {
 }
 async function sendTarget() {
   const v = V(); const st = v.st; if (!st || !st.running || !st.claude) return;
-  const t = wantedTarget(); const key = `${v.node}:${t ? t.id : 'dev'}:${v.mode}:${v.wf}`;
+  // un workflow commun (tous les projets) part sur le projet actif du hub
+  const repo = isCommon(v.wf) ? S.project || '' : '';
+  const t = wantedTarget(); const key = `${v.node}:${t ? t.id : 'dev'}:${v.mode}:${v.wf}:${repo}`;
   if (v.sent === key) return; v.sent = key;
-  const mw = { mode: v.mode, wf: v.wf || '' };
+  const mw = { mode: v.mode, wf: v.wf || '', ...(repo ? { repo } : {}) };
   try {
     await api(`/api/vsweb/${v.node}/focus`, 'PUT', t ? { run: t.id, ...mw } : { role: 'build', ...mw });
     v.st = { ...v.st, focus: t ? { run: t.id, role: t.role, step: t.stepId, ...mw } : { run: '', role: 'build', ...mw } }; renderTarget();
@@ -222,8 +224,8 @@ function renderSteps() {
   const pipes = S.state.pipelines || []; const def = v.defs[v.wf]; const p = def && def.pipeline;
   const pr = p && liveRunOf(p.name); const snap = pr && v.snap && v.snap.id === pr.id ? v.snap : null;
   if (pr && !snap) loadSteps(); else if (snap && Date.now() - v.snapAt > 2500) loadSteps();
-  const pick = $('#vs-wf'); const psig = pipes.map((x) => x.id).join(',') + v.wf;
-  if (pick.dataset.sig !== psig) { pick.dataset.sig = psig; fill(pick, pipes.map((x) => h('option', { value: x.id, text: x.id.replace('/', ' › '), selected: x.id === v.wf }))); }
+  const pick = $('#vs-wf'); const psig = pipes.map((x) => x.id).join(',') + v.wf + (S.project || '');
+  if (pick.dataset.sig !== psig) { pick.dataset.sig = psig; fill(pick, pipes.map((x) => h('option', { value: x.id, text: x.common ? `commun › ${x.file} (sur ${S.project || 'le projet actif'})` : x.id.replace('/', ' › '), selected: x.id === v.wf }))); }
   const wst = $('#vs-wf-state');
   if (!p) { wst.textContent = ''; if (el.dataset.sig !== 'load') { el.dataset.sig = 'load'; fill(el, h('div', { class: 'hint', text: pipes.length ? 'Chargement…' : 'Aucun workflow : crée-en un dans l\'onglet Workflows.' })); } return; }
   if (!v.skip[v.wf]) v.skip[v.wf] = [...((v.st && v.st.skips && v.st.skips[v.wf]) || [])];

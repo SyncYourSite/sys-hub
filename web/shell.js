@@ -2,7 +2,7 @@
 // Le projet choisi est le contexte de tout le reste (cockpit, tâches, équipe, Git). Il est gardé dans le navigateur, et chaque
 // changement de projet demande au hub d'enregistrer le contexte du projet quitté dans les Brains (voir app.js, switchProject).
 import { S, $, h, fill, hueOf } from './core.js';
-import { icon } from './flow.js';
+import { icon, pipesOf } from './flow.js';
 import { allProjects, openDeleteProject, projOf } from './projects.js';
 import { teamModel, teamTree } from './team.js';
 
@@ -73,7 +73,7 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !e.defau
 export function renderProjectSwitch() {
   const el = $('#proj-switch'); if (!el) return;
   const names = projectNames(); const cur = S.project;
-  const pipes = S.state ? S.state.pipelines.filter((p) => p.project === cur).length : 0;
+  const pipes = S.state ? pipesOf(cur).length : 0;
   const open = !!S.projMenu;
   // rien n'a changé: on ne reconstruit pas (le menu ouvert et le focus clavier restent où ils sont)
   const sig = JSON.stringify([names, cur, pipes, open]); if (el.dataset.sig === sig && el.childElementCount) return; el.dataset.sig = sig;

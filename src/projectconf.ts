@@ -60,8 +60,13 @@ const TOOL_RE = /^[A-Za-z_][\w-]*(\([^\n\r]{1,200}\))?$/;
 const MCP_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 const APP_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 // identifiant Brains d'un workflow « <projet>/<fichier>.yml »: le projet comme PROJECT_RE (points, majuscules), jamais « .. »,
-// ni point au début, ni « / » en plus (le chemin reste dans projects/<projet>/pipelines/)
-export const PIPE_RE = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]*\.ya?ml$/;
+// ni point au début, ni « / » en plus (le chemin reste dans projects/<projet>/pipelines/). Un workflow commun à tous les
+// projets: « _global/<fichier>.yml », dans global/pipelines/ (« _ » ne commence jamais un nom de projet: aucun projet ne
+// peut porter ce nom).
+export const COMMON = '_global';
+export const PIPE_RE = /^(?!.*\.\.)(?:_global|[A-Za-z0-9][A-Za-z0-9._-]{0,99})\/[a-z0-9][a-z0-9._-]*\.ya?ml$/;
+/** Workflow commun (tous les projets): il travaille sur le projet choisi au lancement, jamais sur un dépôt écrit dans son fichier. */
+export const isCommonPipe = (id: string) => id.startsWith(`${COMMON}/`);
 const MAX_AGENTS = 12;
 
 const fileOf = (brains: string, project: string) => {

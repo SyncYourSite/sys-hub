@@ -12,9 +12,10 @@ export interface VsStatus {
 }
 /** L'agent auquel parle le chat Claude de VS Code: une session d'agent de la machine (run), sinon l'agent du rôle donné. */
 /** mode « workflow »: chaque message du chat lance le workflow wf (hook vscode-prompt.sh); « chat »: le chat parle à l'agent. */
-export interface VsFocus { run?: string; role?: string; step?: string; pipeline?: string; task?: string; mode?: 'workflow' | 'chat'; wf?: string }
+export interface VsFocus { run?: string; role?: string; step?: string; pipeline?: string; task?: string; mode?: 'workflow' | 'chat'; wf?: string; repo?: string }
 /** Demande déposée par le chat Claude (outil lancer_workflow du serveur MCP « hub »). */
-export interface VsRequest { kind: 'launch'; pipeline: string; task: string; skip?: string[] }
+/** repo: le projet choisi pour un workflow commun (tous les projets), sinon celui du workflow. */
+export interface VsRequest { kind: 'launch'; pipeline: string; task: string; skip?: string[]; repo?: string }
 export interface VsOptions {
   transport: Transport; node: (id: string) => NodeConf | undefined; nodeIds: () => string[]; log: (m: string) => void; basePort?: number;
   onRequest?: (node: string, r: VsRequest) => Promise<void> | void; pollMs?: number;
@@ -63,7 +64,8 @@ export class VsCodes {
         let list: unknown; try { list = JSON.parse(r.stdout); } catch { continue; }
         for (const q of Array.isArray(list) ? list.slice(0, 20) : []) {
           if (!q || q.kind !== 'launch' || typeof q.pipeline !== 'string' || typeof q.task !== 'string') continue;
-          const req: VsRequest = { kind: 'launch', pipeline: q.pipeline, task: q.task.slice(0, 8000), skip: Array.isArray(q.skip) ? q.skip.map(String).slice(0, 50) : undefined };
+          const req: VsRequest = { kind: 'launch', pipeline: q.pipeline, task: q.task.slice(0, 8000), skip: Array.isArray(q.skip) ? q.skip.map(String).slice(0, 50) : undefined,
+            ...(typeof q.repo === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(q.repo) && !q.repo.includes('..') ? { repo: q.repo } : {}) };
           try { await this.o.onRequest?.(id, req); } catch (e) { this.o.log(`VS Code sur ${id}: demande du chat Claude refusée (${(e as Error).message})`); }
         }
       }

@@ -14,7 +14,7 @@
 import { S, $, h, fill, api, toast, act, ago, fmtCost, confirmDialog, nodeState, labelFor } from './core.js';
 import { feedOf, loadFeed, questionUI, approvalUI, retryUI } from './blocks.js';
 import { renderConsole, composer, shortPath } from './console.js';
-import { icon, projectLinks } from './flow.js';
+import { icon, projectLinks, pipesOf, pipeLabel } from './flow.js';
 import { teamModel, activityOf, botState, GROUPS, confOf, RECENT_MS, pinStore, knownRuns } from './team.js';
 import { renderTeamSide } from './shell.js';
 import { miniBoard, loadTasks } from './tasks.js';
@@ -283,7 +283,8 @@ function taskGroups(model, top) {
 /** Le lancement d'un workflow, dans son graphe (page Projets). */
 function openWf(run) {
   S.proj = S.project;
-  const pipe = (S.state.pipelines || []).find((x) => x.project === S.project && x.file.replace(/\.ya?ml$/, '') === run.pipeline) || (S.state.pipelines || []).find((x) => x.project === S.project);
+  const ps = pipesOf(S.project);                                    // les siens, puis les communs
+  const pipe = ps.find((x) => x.name === run.pipeline) || ps.find((x) => x.file.replace(/\.ya?ml$/, '') === run.pipeline) || ps[0];
   S.pipelineId = pipe ? pipe.id : ''; S.runId = run.id; S.snap = null; S.defn = null; S.hooks.goTab('canvas');
 }
 /** Clic sur l'en-tête d'une tâche: sa carte (comme depuis le tableau), sinon le lancement de son workflow; « Sessions »: la page Sessions. */
@@ -591,7 +592,7 @@ function updateWin(w, a) {
 }
 function emptyTerm(model, hidden = 0) {
   const p = S.project; const conf = model.conf;
-  const pipes = ((S.state && S.state.pipelines) || []).filter((x) => x.project === p);
+  const pipes = pipesOf(p);
   const wf = conf.workflow || (pipes[0] && pipes[0].id) || '';
   const box = h('div', { class: 'tw empty s-idle' },
     h('div', { class: 'tw-bar' }, h('span', { class: 'lights', 'aria-hidden': 'true' }, h('i', { class: 'lt r off' }), h('i', { class: 'lt y off' }), h('i', { class: 'lt g off' })), h('b', { class: 'tw-name', text: `claude — ${p}` })),
@@ -1150,10 +1151,10 @@ export function onCockpitFeed(runId, items) {
 // ---------- nouvelle tâche (et lancement) ----------
 function newTaskDialog(launch = false) {
   const p = S.project; const conf = confOf(p);
-  const pipes = ((S.state && S.state.pipelines) || []).filter((x) => x.project === p);
+  const pipes = pipesOf(p);
   const title = h('input', { placeholder: 'Ex. : Ajouter la connexion avec Apple' });
   const desc = h('textarea', { rows: 4, placeholder: 'Détails, critères de réussite… (optionnel)' });
-  const wf = h('select', {}, pipes.map((x) => h('option', { value: x.id, text: x.file.replace(/\.ya?ml$/, ''), selected: x.id === (conf.workflow || (pipes[0] && pipes[0].id)) })));
+  const wf = h('select', {}, pipes.map((x) => h('option', { value: x.id, text: pipeLabel(x), selected: x.id === (conf.workflow || (pipes[0] && pipes[0].id)) })));
   // un double clic ne crée pas deux tâches; un lancement refusé ne recrée pas la tâche au deuxième essai
   let busy = false; let made = null;
   const go = async (andLaunch) => {

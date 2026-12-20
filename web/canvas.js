@@ -2,7 +2,7 @@
 import { S, $, h, fill, svg, api, act, toast, ago, fmtCost, stateChip, confirmDialog, lights } from './core.js';
 import { questionUI, approvalUI, gateUI, retryUI } from './blocks.js';
 import { renderConsole, composer, agentLabel } from './console.js';
-import { icon, iconOf, purpose, explain, startsWhen, order, explainStuck, isStub, stubNodes, renderFlow, projects } from './flow.js';
+import { icon, iconOf, purpose, explain, startsWhen, order, explainStuck, isStub, stubNodes, renderFlow, projects, isCommon } from './flow.js';
 import { roleExtras } from './agents.js';
 import { bot } from './bot.js';
 import { vscodeHref } from './infra.js';
@@ -38,7 +38,8 @@ export function buildCanvasPage() {
   const proj = projOf(); const defRepo = (S.defn && S.defn.pipeline && S.defn.pipeline.repo) || '';
   S.repo = projects().some((p) => p.name === proj) ? proj : defRepo || proj;
   // le lancement ouvert est toujours dans la liste, même avant que la définition du workflow soit chargée
-  const mine = S.state.pipelineRuns.filter((r) => r.id === S.runId || (S.defn && S.defn.pipeline && r.pipeline === S.defn.pipeline.name));
+  // un workflow commun: seulement ses lancements sur ce projet
+  const mine = S.state.pipelineRuns.filter((r) => r.id === S.runId || (S.defn && S.defn.pipeline && r.pipeline === S.defn.pipeline.name && (!isCommon(S.pipelineId) || r.repo === proj)));
   const rSel = h('select', { id: 'run-sel', onchange: (e) => { S.runId = e.target.value || ''; S.snap = null; S.selectedEdge = null; S.cvTarget = null; S.hooks.refresh(); } },
     h('option', { value: '', text: 'aucun : modifier le workflow', selected: !S.runId }),
     mine.map((r) => h('option', { value: r.id, selected: r.id === S.runId, text: runLabel(r) })));

@@ -5,7 +5,7 @@
 // que la colonne est visible, tout de suite après un changement de conteneur (flux « docker-live ») ou de session / workflow
 // du projet; le flux en direct des VM des apps reste ouvert tant qu'on regarde (mesures chaque seconde, peintes sur place).
 import { S, $, h, fill, api, toast, ago, clock, confirmDialog, reducedMotion } from './core.js';
-import { icon } from './flow.js';
+import { icon, pipesOf } from './flow.js';
 import { teamModel, confOf, kindOf, GROUPS, activityOf } from './team.js';
 import { setNav } from './shell.js';
 
@@ -179,7 +179,7 @@ export function appRow(a, { model, selected } = {}) {
 // ---------- tiroir « app » ----------
 const CTR = { running: ['en marche', 'ok'], created: ['créé', 'wait'], restarting: ['redémarre', 'wait'], paused: ['en pause', 'wait'], exited: ['arrêté', 'bad'], dead: ['hors service', 'bad'], removing: ['suppression', 'wait'] };
 const ports = (list) => (list || []).map((x) => { const m = /^(\d+):(\d+)\/(\w+)$/.exec(x); return m ? `${m[1]} → ${m[2]}${m[3] === 'tcp' ? '' : `/${m[3]}`}` : x; });
-const pipeIdOf = (project, name) => (((S.state && S.state.pipelines) || []).find((x) => x.project === project && x.file.replace(/\.ya?ml$/, '') === name) || {}).id || '';
+const pipeIdOf = (project, name) => (pipesOf(project).find((x) => x.name === name || x.file.replace(/\.ya?ml$/, '') === name) || {}).id || '';
 
 function goAgent(project, runId) {
   const slot = project === S.project ? slotOf(project, runId) : null;

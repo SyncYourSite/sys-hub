@@ -321,7 +321,7 @@ export class ProjectDeleter {
     const count = (sql: string) => this.db.get<{ n: number }>(sql, p)?.n ?? 0;
     const tasks = count('SELECT COUNT(*) AS n FROM tasks WHERE project=? AND parent_id IS NULL AND deleted_at IS NULL');
     const subtasks = count('SELECT COUNT(*) AS n FROM tasks WHERE project=? AND parent_id IS NOT NULL AND deleted_at IS NULL');
-    const workflows = this.hub.pipelinesOf(p); const files = mine ? countFiles(dir) : 0;
+    const workflows = this.hub.ownPipelinesOf(p); const files = mine ? countFiles(dir) : 0;
     // unpublished: fichiers du projet jamais publiés (perdus avec lui); pendingDeletions: déjà effacés du disque, pas encore
     // publiés (suppression refaite après un commit raté, dossier retiré à la main): ils sont dans l'historique, la suppression
     // les publie
@@ -356,7 +356,7 @@ export class ProjectDeleter {
     if (active.length) throw new DeleteError(409, `Arrête d'abord : ${active.map(a => a.label).join(' ; ')}`, active);
     const steps: Step[] = STEPS.map(([id, label]) => ({ id, label, state: 'todo' }));
     this.deleting.set(p, steps); this.done.delete(p);
-    const res: DeleteResult = { ok: false, project: p, tasks: 0, workflows: this.hub.pipelinesOf(p), apps: { stopped: 0, containers: 0, kept: [], errors: [] },
+    const res: DeleteResult = { ok: false, project: p, tasks: 0, workflows: this.hub.ownPipelinesOf(p), apps: { stopped: 0, containers: 0, kept: [], errors: [] },
       brains: { commit: null, pushed: false }, nodes: [], steps };
     this.log(`suppression du projet ${p} demandée (le dépôt GitHub n'est pas touché)`);
     try {

@@ -1,8 +1,9 @@
 // Onglet « Workflows »: créer, modifier, dupliquer et supprimer les workflows. À gauche la liste (par projet); au centre
 // l'aperçu du chemin, les étapes et les flèches (missions); à droite le détail de ce qui est sélectionné. Validation en direct
 // par le hub, enregistrement dans Brains (projects/<projet>/pipelines/<fichier>.yml). Mode YAML pour tout le reste.
+// Un workflow commun (global/pipelines/<fichier>.yml) sert à tous les projets: il travaille sur celui choisi au lancement.
 import { S, $, h, fill, api, toast, confirmDialog } from './core.js';
-import { icon, iconOf, purpose, explain, renderFlow, projects } from './flow.js';
+import { icon, iconOf, purpose, explain, renderFlow, projects, COMMON, isCommon } from './flow.js';
 import { allProjects } from './projects.js';
 
 const W = () => (S.wf ||= { id: null, def: null, draft: null, desc: '', dirty: false, sel: null, mode: 'form', check: null, meta: null, rev: 0 });
@@ -40,7 +41,8 @@ let vt = null;
 function changed(full = false) {
   const w = W(); w.dirty = true;
   if (full) redraw(); else soft();
-  clearTimeout(vt); vt = setTimeout(async () => { try { w.check = await api('/api/pipelines/validate', 'POST', { pipeline: w.draft }); soft(); } catch { /* hors ligne: on revalidera */ } }, 350);
+  // un workflow commun n'a pas de dépôt (celui du projet choisi au lancement): le hub le valide comme tel
+  clearTimeout(vt); vt = setTimeout(async () => { try { w.check = await api('/api/pipelines/validate', 'POST', { pipeline: w.draft, common: isCommon(w.id) }); soft(); } catch { /* hors ligne: on revalidera */ } }, 350);
 }
 async function save() {
   const w = W(); if (!w.draft) return;
@@ -52,9 +54,14 @@ async function save() {
   } catch (e) { w.check = { errors: e.body && e.body.errors ? e.body.errors : [e.message], warnings: (e.body && e.body.warnings) || [] }; soft(); toast(`Pas enregistré : ${e.message}`); }
 }
 async function createWorkflow({ project, file, pipeline, description }) {
-  const r = await api('/api/pipelines', 'POST', { project, file, pipeline, description });
-  await S.hooks.refresh(); await openWorkflow(r.id, true); toast('Workflow créé.');
+  const common = project === COMMON;
+  // commun: aucun dépôt dans le fichier, c'est le projet choisi au lancement qui le donne
+  if (common && pipeline) delete pipeline.repo;
+  const r = await api('/api/pipelines', 'POST', common ? { common: true, file, pipeline, description } : { project, file, pipeline, description });
+  await S.hooks.refresh(); await openWorkflow(r.id, true); toast(common ? 'Workflow commun créé : tous les projets le voient.' : 'Workflow créé.');
 }
+/** Où un workflow est écrit dans Brains. */
+const pathOf = (p) => (p.common ? `global/pipelines/${p.file}` : `projects/${p.project}/pipelines/${p.file}`);
 
 // ---------- opérations sur les étapes et les flèches ----------
 const uniq = (base, taken) => { let id = base, i = 2; while (taken.has(id)) id = `${base}${i++}`; return id; };
@@ -232,16 +239,25 @@ function soft() {
 // ---------- page ----------
 function listCol() {
   const w = W(); const groups = allProjects().filter((p) => p.pipes.length || p.nodes.length);
+  const common = S.state.pipelines.filter((p) => p.common);
+  const item = (p) => h('button', { class: `wf-item${w.id === p.id ? ' on' : ''}`, 'data-pipeline': p.id, onclick: () => openWorkflow(p.id) }, icon('gear', 'xs'), h('span', { text: nameOfPipe(p) }), h('span', { class: 'muted mono sm', text: p.file }));
   return h('aside', { class: 'wf-list', id: 'wfe-list' },
     h('div', { class: 'wf-list-h' }, h('b', { text: 'Workflows' }), h('button', { class: 'primary sm-btn', id: 'wfe-new', text: '+ Nouveau', onclick: newDialog })),
+    // les workflows communs d'abord: ils servent à tous les projets, même avant le premier projet
+    h('div', { class: 'wf-grp', id: 'wfe-common' }, h('div', { class: 'wf-grp-h', title: 'Brains global/pipelines : chaque projet les voit et les lance sur lui-même' }, icon('team', 'xs'), 'Communs à tous les projets'),
+      common.length ? common.map(item) : h('div', { class: 'muted sm pad', text: 'Aucun : « + Nouveau » puis « Commun à tous les projets ».' })),
     groups.length ? groups.map((g) => h('div', { class: 'wf-grp' }, h('div', { class: 'wf-grp-h' }, icon('repo', 'xs'), g.name),
-      g.pipes.length ? g.pipes.map((p) => h('button', { class: `wf-item${w.id === p.id ? ' on' : ''}`, 'data-pipeline': p.id, onclick: () => openWorkflow(p.id) }, icon('gear', 'xs'), h('span', { text: nameOfPipe(p) }), h('span', { class: 'muted mono sm', text: p.file })))
-        : h('div', { class: 'muted sm pad', text: 'Aucun workflow.' }))) : h('div', { class: 'muted sm pad', text: 'Aucun projet : ajoute un projet GitHub depuis « Projets ».' }));
+      g.pipes.length ? g.pipes.map(item)
+        : h('div', { class: 'muted sm pad', text: 'Aucun workflow à lui (les communs servent aussi).' }))) : h('div', { class: 'muted sm pad', text: 'Aucun projet : ajoute un projet GitHub depuis « Projets ».' }));
 }
+/** Le projet sur lequel ouvrir un workflow commun pour le lancer: le projet actif, sinon le premier. */
+const launchProject = () => { const names = allProjects().map((p) => p.name); return names.includes(S.project) ? S.project : names[0] || ''; };
 function headerBar() {
   const w = W(); const P = w.draft; const p = S.state.pipelines.find((x) => x.id === w.id) || { project: '', file: '' };
   return h('div', { class: 'wf-head' },
-    h('div', { class: 'wf-title' }, icon('gear'), h('b', { text: P ? P.name || '(sans nom)' : p.file }), h('span', { class: 'muted mono sm', text: `projects/${p.project}/pipelines/${p.file}` }), h('span', { id: 'wfe-st', class: 'wf-st' }, status())),
+    h('div', { class: 'wf-title' }, icon('gear'), h('b', { text: P ? P.name || '(sans nom)' : p.file }),
+      p.common ? h('span', { class: 'wc-common', id: 'wfe-common-chip', title: 'Chaque projet le voit et le lance sur lui-même : son dépôt, son équipe, ses serveurs', text: 'commun à tous les projets' }) : null,
+      h('span', { class: 'muted mono sm', text: pathOf(p) }), h('span', { id: 'wfe-st', class: 'wf-st' }, status())),
     h('div', { class: 'row wf-actions' },
       h('div', { class: 'seg', role: 'group', 'aria-label': 'Mode d\'édition' },
         h('button', { id: 'wfe-mode-form', class: w.mode === 'form' ? 'on' : '', text: 'Formulaire', disabled: !P, onclick: () => { w.mode = 'form'; redraw(); } }),
@@ -249,7 +265,10 @@ function headerBar() {
       w.mode === 'form' ? h('button', { class: 'primary', id: 'wfe-save', text: 'Enregistrer', disabled: !w.dirty, onclick: save }) : null,
       w.mode === 'form' ? h('button', { id: 'wfe-revert', text: 'Annuler les modifications', disabled: !w.dirty, onclick: () => openWorkflow(w.id, true) }) : null,
       h('span', { class: 'grow' }),
-      h('button', { id: 'wfe-run', text: 'Ouvrir pour lancer →', title: 'Projets › ce workflow : lancer une tâche et suivre les agents', onclick: () => { S.proj = p.project; S.pipelineId = w.id; S.runId = null; S.snap = null; S.defn = null; S.hooks.goTab('canvas'); } }),
+      h('button', { id: 'wfe-run', text: 'Ouvrir pour lancer →', title: p.common ? 'Projets › ce workflow, sur le projet actif (tu changes de projet dans le lancement)' : 'Projets › ce workflow : lancer une tâche et suivre les agents', onclick: () => {
+        const proj = p.common ? launchProject() : p.project;
+        if (!proj) { toast('Ajoute d\'abord un projet GitHub (page Projets) : un workflow commun se lance sur un projet.'); return; }
+        S.proj = proj; S.pipelineId = w.id; S.runId = null; S.snap = null; S.defn = null; S.hooks.goTab('canvas'); } }),
       h('button', { id: 'wfe-dup', text: 'Dupliquer', onclick: dupDialog }),
       h('button', { class: 'danger', id: 'wfe-del', text: 'Supprimer', onclick: del })));
 }
@@ -261,7 +280,8 @@ function formBody() {
   return [
     h('div', { class: 'wf-meta' },
       field('Nom', h('input', { id: 'wfe-name', value: P.name || '', spellcheck: 'false', oninput: (ev) => { P.name = ev.target.value.trim(); changed(); } }), 'Minuscules, chiffres, - et _ ; les lancements sont rangés par nom.'),
-      field('Projet GitHub (repo)', sel('wfe-repo', P.repo || '', [['', '(aucun : à préciser par étape)'], ...repos.map((r) => [r, r])], (v) => { setOrDel(P, 'repo', v); changed(); })),
+      isCommon(w.id) ? field('Projet GitHub (repo)', h('div', { class: 'hint', id: 'wfe-repo-common', text: 'Celui choisi au lancement : ce workflow est commun à tous les projets (dépôt, équipe et serveurs du projet).' }))
+        : field('Projet GitHub (repo)', sel('wfe-repo', P.repo || '', [['', '(aucun : à préciser par étape)'], ...repos.map((r) => [r, r])], (v) => { setOrDel(P, 'repo', v); changed(); })),
       field('Description', h('textarea', { id: 'wfe-desc', rows: 3, value: w.desc, placeholder: 'À quoi sert ce workflow ? (affiché sur la carte du workflow)', oninput: (ev) => { w.desc = ev.target.value; changed(); } }))),
     h('div', { class: 'flow wf-flow', id: 'wfe-flow' }),
     h('div', { class: 'wf-cols' },
@@ -287,7 +307,7 @@ function yamlBody() {
   const run = async (doSave) => {
     try {
       if (doSave) { await api(`/api/pipelines/${w.id}`, 'PUT', { yaml: ta.value }); toast('YAML enregistré.'); await openWorkflow(w.id, true); await S.hooks.refresh(); return; }
-      w.check = await api('/api/pipelines/validate', 'POST', { yaml: ta.value }); soft(); toast(w.check.errors.length ? 'Le YAML a des erreurs.' : 'YAML valide.');
+      w.check = await api('/api/pipelines/validate', 'POST', { yaml: ta.value, common: isCommon(w.id) }); soft(); toast(w.check.errors.length ? 'Le YAML a des erreurs.' : 'YAML valide.');
     } catch (e) { w.check = { errors: e.body && e.body.errors ? e.body.errors : [e.message], warnings: (e.body && e.body.warnings) || [] }; soft(); toast(`Pas enregistré : ${e.message}`); }
   };
   return [w.dirty ? h('div', { class: 'banner', text: 'Le formulaire a des modifications non enregistrées : enregistre-les ou annule-les avant d\'éditer le YAML.' }) : h('p', { class: 'hint', text: 'Le fichier tel qu\'il est dans Brains, commentaires compris. Pour les réglages avancés (mcp, join, on_denied…).' }),
@@ -329,15 +349,17 @@ async function newDialog() {
   await loadMeta();
   const projs = [...new Set([...allProjects().map((p) => p.name), ...projects().map((p) => p.name)])].filter((p) => PROJECT_RE.test(p));
   const cur = S.state.pipelines.find((p) => p.id === W().id);
-  const proj = sel('nw-project', (cur && cur.project) || projs[0] || '', projs.map((p) => [p, p]), () => {});
+  // « Commun à tous les projets » d'abord: il marche même sans aucun projet
+  const first = cur ? (cur.common ? COMMON : cur.project) : projs[0] || COMMON;
+  const proj = sel('nw-project', first, [[COMMON, 'Commun à tous les projets'], ...projs.map((p) => [p, p])], () => {});
   const file = h('input', { id: 'nw-file', placeholder: 'ex. nouvelle-page', spellcheck: 'false' });
-  const from = sel('nw-from', 'template', [['template', 'Modèle simple : tâche → agent → ta relecture → livraison'], ...S.state.pipelines.map((p) => [p.id, `Copie de ${p.id}`]), ['claude', 'Proposé par une session Claude Code (tu relis avant)']], () => {});
-  const ok = await confirmDialog({ title: 'Nouveau workflow', text: 'Il est écrit dans Brains, dans le dossier du projet.', ok: 'Créer', extra: h('div', { class: 'wf-dialog' }, field('Projet', proj), field('Nom du fichier', file, 'Devient aussi le nom du workflow.'), field('Point de départ', from)) });
+  const from = sel('nw-from', 'template', [['template', 'Modèle simple : tâche → agent → ta relecture → livraison'], ...S.state.pipelines.map((p) => [p.id, `Copie de ${p.common ? `commun › ${p.file}` : p.id}`]), ['claude', 'Proposé par une session Claude Code (tu relis avant)']], () => {});
+  const ok = await confirmDialog({ title: 'Nouveau workflow', text: 'Il est écrit dans Brains : dans le dossier du projet, ou dans global/pipelines s\'il est commun (chaque projet le voit et le lance sur lui-même).', ok: 'Créer', extra: h('div', { class: 'wf-dialog' }, field('Pour', proj), field('Nom du fichier', file, 'Devient aussi le nom du workflow.'), field('Point de départ', from)) });
   if (!ok) return;
   if (from.value === 'claude') { S.hooks.openDrawer({ type: 'newwf' }); return; }
   const name = slug(file.value); if (!name) { toast('Donne un nom au workflow.'); return; }
   try {
-    let pipeline = template(name, proj.value); let description = '';
+    let pipeline = template(name, proj.value === COMMON ? undefined : proj.value); let description = '';
     if (from.value !== 'template') { const d = await api(`/api/pipelines/${from.value}`); if (!d.pipeline) throw new Error('le workflow à copier a des erreurs'); pipeline = { ...clone(d.pipeline), name }; description = d.description || ''; }
     await createWorkflow({ project: proj.value, file: name, pipeline, description });
   } catch (e) { toast(`Pas créé : ${e.message}`); }
@@ -345,13 +367,13 @@ async function newDialog() {
 async function dupDialog() {
   const w = W(); const p = S.state.pipelines.find((x) => x.id === w.id); if (!p || !w.draft) { toast('Corrige d\'abord le workflow (mode YAML) pour pouvoir le dupliquer.'); return; }
   const file = h('input', { id: 'dup-file', value: `${slug(w.draft.name)}-copie`, spellcheck: 'false' });
-  if (!(await confirmDialog({ title: `Dupliquer « ${w.draft.name} »`, text: `La copie est créée dans le projet ${p.project}, avec les modifications en cours.`, ok: 'Dupliquer', extra: field('Nom de la copie', file) }))) return;
+  if (!(await confirmDialog({ title: `Dupliquer « ${w.draft.name} »`, text: `La copie est créée ${p.common ? 'dans les workflows communs' : `dans le projet ${p.project}`}, avec les modifications en cours.`, ok: 'Dupliquer', extra: field('Nom de la copie', file) }))) return;
   const name = slug(file.value); if (!name) return;
-  try { await createWorkflow({ project: p.project, file: name, pipeline: { ...clone(w.draft), name }, description: w.desc }); } catch (e) { toast(`Pas dupliqué : ${e.message}`); }
+  try { await createWorkflow({ project: p.common ? COMMON : p.project, file: name, pipeline: { ...clone(w.draft), name }, description: w.desc }); } catch (e) { toast(`Pas dupliqué : ${e.message}`); }
 }
 async function del() {
   const w = W(); const p = S.state.pipelines.find((x) => x.id === w.id); if (!p) return;
-  if (!(await confirmDialog({ title: `Supprimer ${p.file} ?`, text: 'Le fichier est retiré de Brains. Les lancements passés restent visibles dans Sessions.', ok: 'Supprimer', danger: true }))) return;
+  if (!(await confirmDialog({ title: `Supprimer ${p.file} ?`, text: `Le fichier est retiré de Brains${p.common ? ' : ce workflow commun disparaît de tous les projets' : ''}. Les lancements passés restent visibles dans Sessions.`, ok: 'Supprimer', danger: true }))) return;
   try { await api(`/api/pipelines/${w.id}`, 'DELETE', {}); Object.assign(w, { id: null, draft: null, def: null, dirty: false, sel: null }); toast('Workflow supprimé.'); await S.hooks.refresh(); redraw(); }
   catch (e) { toast(`Pas supprimé : ${e.message}`); }
 }

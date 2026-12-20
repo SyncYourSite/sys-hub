@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
 import { parse as parseYaml } from 'yaml';
 import { validateMcp, MCP_CATALOG } from './mcp.ts';
-import { validateProjectConf, writeProjectConf, writeProjectLinks, validateLinks, PROJECT_RE, brainsAlias, aliasError } from './projectconf.ts';
+import { validateProjectConf, writeProjectConf, writeProjectLinks, validateLinks, PROJECT_RE, PIPE_RE, brainsAlias, aliasError, COMMON, isCommonPipe } from './projectconf.ts';
 import { keyPrefix } from './tasks.ts';
 import { readdirSync } from 'node:fs';
 import { STEPS, dockerOnly, adminCredOf } from './setup.ts';
@@ -138,7 +138,7 @@ export function createServerFor(hub: Hub): Server {
   const projectList = () => {
     const set = new Set<string>();
     try { for (const d of readdirSync(join(cfg.brains, 'projects'))) if (PROJECT_RE.test(d)) set.add(d); } catch { /* pas encore de projets */ }
-    for (const p of listPipelines(cfg.brains)) set.add(p.project);
+    for (const p of listPipelines(cfg.brains)) if (!p.common) set.add(p.project);   // un workflow commun n'est pas un projet
     for (const n of db.all<{ last_health: string | null }>('SELECT last_health FROM nodes')) { try { for (const r of Object.keys(JSON.parse(n.last_health ?? '{}').repos ?? {})) if (PROJECT_RE.test(r)) set.add(r); } catch { /* santé illisible */ } }
     for (const gone of deleter.removedNames()) set.delete(gone);
     return [...set].sort().map(name => { const c = hub.confOf(name); return { name, key: keyPrefix(name), configured: c.exists, workflow: c.workflow || null, links: c.links }; });
@@ -275,31 +275,39 @@ export function createServerFor(hub: Hub): Server {
         const x = hub.ctx();
         return send(res, 200, { roles: [...(x.roles ?? [])].sort(), caps: [...new Set((x.nodes ?? []).flatMap(n => n.caps))].sort(), scripts: [...(x.scripts ?? [])].sort(), mcp: [...(x.mcp ?? [])].sort(), commands: ['ship'] });
       }
-      if (m === 'POST' && b === 'validate' && !c) { const v = typeof body.yaml === 'string' ? parsePipelineText(body.yaml, hub.ctx()) : validatePipeline(body.pipeline, hub.ctx()); return send(res, 200, { errors: v.errors, warnings: v.warnings }); }
+      // un workflow commun n'a pas de dépôt: celui du projet choisi au lancement (common: l'éditeur le dit)
+      const vctx = (scope: string | boolean) => ({ ...hub.ctx(), ...(scope === true || scope === COMMON ? { repoAtLaunch: true } : {}) });
+      if (m === 'POST' && b === 'validate' && !c) { const ctx = vctx(body.common === true); const v = typeof body.yaml === 'string' ? parsePipelineText(body.yaml, ctx) : validatePipeline(body.pipeline, ctx); return send(res, 200, { errors: v.errors, warnings: v.warnings }); }
+      // workflow commun (tous les projets): body.common à la création, « _global/<fichier> » ensuite (global/pipelines/)
+      const scopeOf = () => String(m === 'POST' && !b ? (body.common === true ? COMMON : body.project ?? '') : b && c ? b : '');
       // un projet supprimé ne retrouve pas de workflow par l'éditeur (création, enregistrement, YAML brut, flèches)
-      if (m !== 'GET') notRemoved(m === 'POST' && !b ? body.project : b && c ? b : '');
+      if (m !== 'GET' && scopeOf() !== COMMON) notRemoved(scopeOf());
       // projects/Demo serait le dossier de demo (disque qui ignore la casse): la vraie raison avant toute validation
-      if (m !== 'GET') { const pj = String(m === 'POST' && !b ? body.project ?? '' : b && c ? b : ''); const other = pj && PROJECT_RE.test(pj) ? brainsAlias(cfg.brains, pj) : null; if (other) throw bad(aliasError(pj, other)); }
+      if (m !== 'GET') { const pj = scopeOf(); const other = pj && pj !== COMMON && PROJECT_RE.test(pj) ? brainsAlias(cfg.brains, pj) : null; if (other) throw bad(aliasError(pj, other)); }
+      // un workflow commun travaille sur le projet choisi au lancement: un « repo » écrit dans son fichier ne sert pas
+      const commonRepo = (scope: string, p: { repo?: string } | undefined) => scope === COMMON && p?.repo ? [`repo: « ${p.repo} » ne sert pas dans un workflow commun : il travaille sur le projet choisi au lancement`] : [];
       const saveDraft = (project: string, file: string, create: boolean) => {
-        const draft = body.pipeline as PipelineDraft; const v = validatePipeline(draft, hub.ctx());
+        const draft = body.pipeline as PipelineDraft; const v = validatePipeline(draft, vctx(project));
         if (!v.pipeline) return send(res, 422, { errors: v.errors, warnings: v.warnings });
         const other = nameTaken(cfg.brains, project, v.pipeline.name, file);
-        if (other) return send(res, 422, { errors: [`name: le workflow ${other} du projet s'appelle déjà « ${v.pipeline.name} » (les lancements sont rangés par nom)`], warnings: v.warnings });
+        if (other) return send(res, 422, { errors: [`name: ${other} s'appelle déjà « ${v.pipeline.name} » (les lancements sont rangés par nom)`], warnings: v.warnings });
         const id = `${project}/${file}`; let exists = true; try { readPipeline(cfg.brains, id); } catch { exists = false; }
-        if (create && exists) throw new HttpError(409, `${file} existe déjà dans le projet ${project}`);
+        if (create && exists) throw new HttpError(409, project === COMMON ? `${file} existe déjà dans les workflows communs` : `${file} existe déjà dans le projet ${project}`);
         if (!create && !exists) throw new HttpError(404, 'workflow introuvable');
         writePipeline(cfg.brains, id, pipelineToYaml(draft, typeof body.description === 'string' ? body.description : ''));
-        return send(res, create ? 201 : 200, { ok: true, id, warnings: v.warnings });
+        return send(res, create ? 201 : 200, { ok: true, id, warnings: [...v.warnings, ...commonRepo(project, v.pipeline)] });
       };
       if (m === 'POST' && !b) {
-        const project = String(body.project ?? ''); let file = String(body.file ?? '').trim().toLowerCase();
+        const project = scopeOf(); let file = String(body.file ?? '').trim().toLowerCase();
         if (file && !/\.ya?ml$/.test(file)) file += '.yml';
-        if (!/^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]*\.ya?ml$/.test(`${project}/${file}`)) throw bad('projet ou nom de fichier invalide (fichier : minuscules, chiffres, ., - et _)');
+        if (!/^(?!.*\.\.)(?:_global|[A-Za-z0-9][A-Za-z0-9._-]{0,99})\/[a-z0-9][a-z0-9._-]*\.ya?ml$/.test(`${project}/${file}`)) throw bad('projet ou nom de fichier invalide (fichier : minuscules, chiffres, ., - et _)');
         return saveDraft(project, file, true);
       }
       if (b && c) {
         const id = `${b}/${c}`;
-        if (m === 'GET' && !d) { const yaml = readPipeline(cfg.brains, id); const v = parsePipelineText(yaml, hub.ctx()); let raw: unknown = null; try { raw = parseYaml(yaml); } catch { /* YAML cassé: l'éditeur passe en mode texte */ } return send(res, 200, { id, yaml, description: headerOf(yaml), pipeline: v.pipeline ?? null, raw, errors: v.errors, warnings: v.warnings }); }
+        // « ../ » et compagnie: refusés avant tout (même avant la règle des noms, qui lit les dossiers de workflows)
+        if (!PIPE_RE.test(id)) throw bad('identifiant de workflow invalide');
+        if (m === 'GET' && !d) { const yaml = readPipeline(cfg.brains, id); const v = parsePipelineText(yaml, vctx(b)); let raw: unknown = null; try { raw = parseYaml(yaml); } catch { /* YAML cassé: l'éditeur passe en mode texte */ } return send(res, 200, { id, yaml, description: headerOf(yaml), pipeline: v.pipeline ?? null, raw, errors: v.errors, warnings: v.warnings }); }
         if (m === 'PUT' && !d && body.pipeline) return saveDraft(b, c, false);
         if (m === 'DELETE' && !d) {
           let name = ''; try { name = String((parseYaml(readPipeline(cfg.brains, id)) as { name?: string })?.name ?? ''); } catch { throw new HttpError(404, 'workflow introuvable'); }
@@ -308,9 +316,12 @@ export function createServerFor(hub: Hub): Server {
           deletePipelineFile(cfg.brains, b, c); return send(res, 200, { ok: true });
         }
         if (m === 'PUT' && !d) {
-          const yaml = String(body.yaml ?? ''); const v = parsePipelineText(yaml, hub.ctx());
+          const yaml = String(body.yaml ?? ''); const v = parsePipelineText(yaml, vctx(b));
           if (!v.pipeline) return send(res, 422, { errors: v.errors, warnings: v.warnings });
-          writePipeline(cfg.brains, id, yaml); return send(res, 200, { ok: true, warnings: v.warnings });
+          // même règle de nom que le formulaire: deux workflows du même nom se mélangeraient dans les lancements
+          const other = nameTaken(cfg.brains, b, v.pipeline.name, c);
+          if (other) return send(res, 422, { errors: [`name: ${other} s'appelle déjà « ${v.pipeline.name} » (les lancements sont rangés par nom)`], warnings: v.warnings });
+          writePipeline(cfg.brains, id, yaml); return send(res, 200, { ok: true, warnings: [...v.warnings, ...commonRepo(b, v.pipeline)] });
         }
         if (m === 'PATCH' && (d === 'edge' || d === 'layout')) {
           const old = readPipeline(cfg.brains, id);
@@ -318,7 +329,7 @@ export function createServerFor(hub: Hub): Server {
             ? { edge: { id: String(body.id ?? ''), set: { label: body.label, when: body.when, max: body.max === '' || body.max === undefined ? undefined : Number(body.max) } as Record<string, unknown> } }
             : { positions: body.positions as Record<string, { x: number; y: number }>, field: body.field === 'ui_live' ? 'ui_live' as const : 'ui' as const };
           let next: string; try { next = patchYaml(old, patch); } catch (e) { throw bad((e as Error).message); }
-          const v = parsePipelineText(next, hub.ctx());
+          const v = parsePipelineText(next, vctx(b));
           if (!v.pipeline) return send(res, 422, { errors: v.errors, warnings: v.warnings });
           writePipeline(cfg.brains, id, next); return send(res, 200, { ok: true, pipeline: v.pipeline, warnings: v.warnings });
         }
@@ -367,11 +378,13 @@ export function createServerFor(hub: Hub): Server {
           const runId = typeof body.run === 'string' ? body.run : '';
           const mode = body.mode === 'chat' ? 'chat' as const : 'workflow' as const;
           const wf = typeof body.wf === 'string' && /^[\w.-]+\/[\w.-]+\.ya?ml$/.test(body.wf) ? body.wf : '';
-          let f: { run: string; role: string; step?: string; pipeline?: string; task?: string; mode: 'workflow' | 'chat'; wf: string } = { run: '', role: typeof body.role === 'string' && body.role ? body.role : 'build', mode, wf };
+          // workflow commun: le projet sur lequel le chat le lance (celui choisi dans le hub)
+          const repo = isCommonPipe(wf) && typeof body.repo === 'string' && PROJECT_RE.test(body.repo) ? body.repo : '';
+          let f: { run: string; role: string; step?: string; pipeline?: string; task?: string; mode: 'workflow' | 'chat'; wf: string; repo?: string } = { run: '', role: typeof body.role === 'string' && body.role ? body.role : 'build', mode, wf, repo };
           if (runId) {
             const r = hub.runs.get(runId); if (!r || r.node_id !== b) throw bad('session inconnue sur cette machine');
             const snap = r.pipeline_run_id ? hub.engine.snapshot(r.pipeline_run_id) : null;
-            f = { run: r.id, role: r.role ?? 'build', step: r.step_id ?? '', pipeline: snap?.pipeline ?? '', task: String(snap?.task ?? r.task ?? '').slice(0, 300), mode, wf };
+            f = { run: r.id, role: r.role ?? 'build', step: r.step_id ?? '', pipeline: snap?.pipeline ?? '', task: String(snap?.task ?? r.task ?? '').slice(0, 300), mode, wf, repo };
           }
           return send(res, 200, await hub.vscode.focus(b, f));
         }
@@ -685,7 +698,10 @@ export function createServerFor(hub: Hub): Server {
       if (m === 'GET' && !b) return send(res, 200, engine.list());
       if (m === 'POST' && !b) {
         const id = String(body.pipeline ?? ''); if (!id) throw bad('pipeline requis');
-        notRemoved(id.split('/')[0]); notRemoved(body.repo);               // projet supprimé: pas de nouveau lancement
+        // un workflow commun travaille sur le projet choisi: sans lui, il ne saurait pas quel dépôt prendre
+        if (isCommonPipe(id) && !(typeof body.repo === 'string' && body.repo)) throw bad('workflow commun : choisis le projet sur lequel le lancer');
+        if (!isCommonPipe(id)) notRemoved(id.split('/')[0]);
+        notRemoved(body.repo);                                              // projet supprimé: pas de nouveau lancement
         let yaml: string; try { yaml = readPipeline(cfg.brains, id); } catch (e) { throw bad((e as Error).message); }
         try {
           const external = Array.isArray(body.plane) && body.plane.length ? await hub.plane.pick(body.plane) : undefined;

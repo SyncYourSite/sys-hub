@@ -35,7 +35,9 @@ export interface Edge {
   handoff?: { task?: boolean; branch?: boolean; summary?: boolean; files?: string[] };
 }
 export interface Pipeline { name: string; repo?: string; steps: Step[]; edges: Edge[] }
-export interface ValidationCtx { nodes?: NodeConf[]; roles?: Set<string>; scripts?: Set<string>; mcp?: Set<string> }
+/** repoAtLaunch: le dépôt vient du lancement (workflow commun à tous les projets, lancement qui nomme son projet): une
+ *  étape sans « repo » n'est pas une erreur. */
+export interface ValidationCtx { nodes?: NodeConf[]; roles?: Set<string>; scripts?: Set<string>; mcp?: Set<string>; repoAtLaunch?: boolean }
 export interface Validation { pipeline?: Pipeline; errors: string[]; warnings: string[] }
 
 const ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
@@ -85,7 +87,7 @@ export function validatePipeline(raw: unknown, ctx: ValidationCtx = {}): Validat
     if (type === 'agent' || type === 'script' || type === 'team') {
       if (!st.node_cap) err(`${s.id}: node_cap requis`);
       else if (ctx.nodes && !ctx.nodes.some(n => n.caps.includes(st.node_cap!))) err(`${s.id}: aucun nœud n'a la capacité "${st.node_cap}"`);
-      if (!(st.repo ?? r.repo)) err(`${s.id}: repo requis (sur l'étape ou le pipeline)`);
+      if (!(st.repo ?? r.repo) && !ctx.repoAtLaunch) err(`${s.id}: repo requis (sur l'étape ou le pipeline)`);
     }
     if (type === 'agent' || type === 'team') {
       if (!st.role || !/^[a-z0-9_-]+$/.test(st.role)) err(`${s.id}: role requis`);
@@ -119,7 +121,7 @@ export function validatePipeline(raw: unknown, ctx: ValidationCtx = {}): Validat
         if (!/^[a-z0-9_-]+$/.test(String(sc))) err(`${s.id}.preview.script: nom invalide`);
         else if (ctx.scripts && !ctx.scripts.has(sc)) err(`${s.id}.preview: script "${sc}" absent de la liste blanche (hub.yml: scripts)`);
         if (pv.open !== undefined && !/^\/(?!\/)[^\s]*$/.test(String(pv.open))) err(`${s.id}.preview.open: chemin commençant par /`);
-        if (!(pv.repo ?? r.repo)) err(`${s.id}.preview: repo requis (sur l'aperçu ou le pipeline)`);
+        if (!(pv.repo ?? r.repo) && !ctx.repoAtLaunch) err(`${s.id}.preview: repo requis (sur l'aperçu ou le pipeline)`);
       }
     }
     if (st.join !== undefined && !['any', 'all'].includes(st.join)) err(`${s.id}.join: any ou all`);
@@ -382,7 +384,8 @@ export class PipelineEngine extends EventEmitter {
   /** opts.images: identifiants d'uploads (pièces jointes et images des commentaires d'une tâche), donnés aux premiers agents. */
   async start(yamlText: string, task: string, opts: { repo?: string; skip?: string[]; external?: ExtItem[]; branch?: string; images?: string[] } = {}): Promise<string> {
     const images = this.imageIds(opts.images, RUN_IMAGES);
-    const v = parsePipelineText(yamlText, this.ctx());
+    // le projet choisi au lancement donne le dépôt (workflow commun): une étape sans « repo » le prend
+    const v = parsePipelineText(yamlText, { ...this.ctx(), ...(opts.repo ? { repoAtLaunch: true } : {}) });
     if (!v.pipeline) throw new Error(`pipeline invalide: ${v.errors.join(' ; ')}`);
     const ext = opts.external ?? [];
     // tâches d'un outil externe (Plane…) choisies au lancement: elles rejoignent la demande, citées comme des données

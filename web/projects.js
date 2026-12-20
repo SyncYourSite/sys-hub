@@ -2,12 +2,13 @@
 // (consoles des agents ou graphe). Un fil d'Ariane permet de remonter à tout moment.
 // Chaque carte a son menu « ⋯ » (Ouvrir, Réglages, Supprimer…); la fenêtre « Supprimer le projet » est en bas de ce fichier.
 import { S, $, h, fill, api, ago, toast, showModal } from './core.js';
-import { icon, iconOf, projects, projectLinks, linkedTo } from './flow.js';
+import { icon, iconOf, projects, projectLinks, linkedTo, isCommon, pipesOf, runsOfPipe } from './flow.js';
 import { claudeBanner, loggedOut } from './claude.js';
 
 const ACTIVE = { running: 'en cours', waiting: 'attend ta décision', stuck: 'bloqué' };
 const RUN_STATE = { ...ACTIVE, done: 'terminé', cancelled: 'annulé' };
-export const projOf = () => (S.pipelineId ? S.pipelineId.split('/')[0] : S.proj || '');
+// un workflow commun n'a pas de projet dans son identifiant: c'est celui choisi à l'étape ① (S.proj)
+export const projOf = () => (S.pipelineId && !isCommon(S.pipelineId) ? S.pipelineId.split('/')[0] : S.proj || '');
 
 // projets supprimés depuis cet onglet → jusqu'à quand les cacher: un état lu juste avant la fin de la suppression les montrerait encore
 const gone = new Map();
@@ -16,7 +17,7 @@ const gone = new Map();
 export function allProjects() {
   const m = new Map(); const now = Date.now(); const links = projectLinks();
   for (const p of projects()) m.set(p.name, { name: p.name, nodes: p.nodes, pipes: [], links: [] });
-  for (const p of S.state.pipelines) { if (!m.has(p.project)) m.set(p.project, { name: p.project, nodes: [], pipes: [], links: [] }); m.get(p.project).pipes.push(p); }
+  for (const p of S.state.pipelines) { if (p.common) continue; if (!m.has(p.project)) m.set(p.project, { name: p.project, nodes: [], pipes: [], links: [] }); m.get(p.project).pipes.push(p); }
   for (const [name, ls] of Object.entries(links)) if (m.has(name)) m.get(name).links = ls;
   return [...m.values()].filter((p) => !(gone.get(p.name) > now) && !(linkedTo(p.name) && !p.pipes.length)).sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -67,7 +68,7 @@ function guard(id, sig) { const el = $(`#${id}`); if (el && el.dataset.sig === s
 
 export async function renderProjectsPage() {
   const list = allProjects();
-  await loadDefs(list.flatMap((p) => p.pipes));
+  await loadDefs([...list.flatMap((p) => p.pipes), ...S.state.pipelines.filter((p) => p.common)]);
   if (S.tab !== 'canvas' || S.pipelineId || projOf()) return;
   const sig = JSON.stringify([list, S.state.pipelineRuns.map((r) => r.id + r.state), loggedOut(), Math.floor(Date.now() / 60000)]);
   if (guard('proj-page', sig)) return;
@@ -79,7 +80,7 @@ export async function renderProjectsPage() {
         h('div', { class: 'pc-h' }, h('span', { class: 'pc-ic' }, icon('repo')), h('b', { text: p.name }), h('span', { class: 'grow' }), chips(runs)),
         h('div', { class: 'muted sm', text: p.nodes.length ? `Cloné sur ${p.nodes.map((x) => x.node).join(', ')}` : 'Pas encore cloné sur une machine' }),
         p.links.length ? h('div', { class: 'pc-links', title: 'Dépôts liés : chaque agent les a aussi, sur la même branche' }, icon('repo', 'xs'), h('span', { class: 'muted sm', text: `+ ${p.links.map((l) => l.name).join(', ')}` })) : null,
-        h('div', { class: 'pc-f' }, h('span', { text: `${p.pipes.length} workflow${p.pipes.length > 1 ? 's' : ''}` }), h('span', { class: 'muted', text: last ? `dernier lancement il y a ${ago(last.created_at)}` : 'jamais lancé' }), h('span', { class: 'go', text: 'Ouvrir →' }))),
+        h('div', { class: 'pc-f' }, h('span', { text: ((n) => `${n} workflow${n > 1 ? 's' : ''}`)(pipesOf(p.name).length) }), h('span', { class: 'muted', text: last ? `dernier lancement il y a ${ago(last.created_at)}` : 'jamais lancé' }), h('span', { class: 'go', text: 'Ouvrir →' }))),
       cardActions(p.name));
   });
   cards.push(h('button', { class: 'pcard add', id: 'proj-add', onclick: () => S.hooks.openDrawer({ type: 'addrepo' }) }, h('div', { class: 'pc-h' }, h('span', { class: 'pc-ic' }, icon('repo')), h('b', { text: 'Ajouter un projet GitHub' })), h('div', { class: 'muted sm', text: 'Chaque machine le clone avec ses propres accès Git.' })));
@@ -90,16 +91,17 @@ export async function renderProjectsPage() {
 
 export async function renderWorkflowsPage() {
   const proj = projOf(); const P = allProjects().find((p) => p.name === proj) || { name: proj, nodes: [], pipes: [] };
-  await loadDefs(P.pipes);
+  const pipes = pipesOf(proj);                                  // les siens, puis les workflows communs à tous les projets
+  await loadDefs(pipes);
   if (S.tab !== 'canvas' || S.pipelineId || projOf() !== proj) return;
-  const sig = JSON.stringify([P, S.state.pipelineRuns.map((r) => r.id + r.state), Object.keys(S.pipeDefs || {}).length, (S.proposals || []).map((p) => p.id + p.state), loggedOut(), Math.floor(Date.now() / 60000)]);
+  const sig = JSON.stringify([P, pipes, S.state.pipelineRuns.map((r) => r.id + r.state), Object.keys(S.pipeDefs || {}).length, (S.proposals || []).map((p) => p.id + p.state), loggedOut(), Math.floor(Date.now() / 60000)]);
   if (guard('wf-page', sig)) return;
-  const cards = P.pipes.map((p) => {
+  const cards = pipes.map((p) => {
     const d = S.pipeDefs[p.id] && S.pipeDefs[p.id].def; const name = nameOf(p);
-    const runs = S.state.pipelineRuns.filter((r) => r.pipeline === name);
+    const runs = runsOfPipe(S.state.pipelineRuns, p, name, proj);
     const steps = d && d.pipeline ? d.pipeline.steps : [];
     return h('button', { class: 'wcard', 'data-pipeline': p.id, onclick: () => go('workflow', { proj, id: p.id }) },
-      h('div', { class: 'pc-h' }, h('span', { class: 'pc-ic' }, icon('gear')), h('div', { class: 'wc-t' }, h('b', { text: name }), h('span', { class: 'muted sm mono', text: p.file })), h('span', { class: 'grow' }), chips(runs)),
+      h('div', { class: 'pc-h' }, h('span', { class: 'pc-ic' }, icon('gear')), h('div', { class: 'wc-t' }, h('b', { text: name }), h('span', { class: 'muted sm mono', text: p.file })), p.common ? h('span', { class: 'wc-common', title: 'Workflow commun à tous les projets : il travaille ici sur ce projet', text: 'commun' }) : null, h('span', { class: 'grow' }), chips(runs)),
       descOf(p) ? h('div', { class: 'wc-d', text: descOf(p) }) : null,
       steps.length ? h('div', { class: 'wc-steps' }, steps.map((s, i) => [i ? h('span', { class: 'arr', text: '→' }) : null, h('span', { class: 'wst', title: `${s.id} (${s.type}${s.role ? ` · ${s.role}` : ''})` }, icon(iconOf(s), 'xs'), s.id)])) : (d && d.errors && d.errors.length ? h('div', { class: 'q-warn', text: `⚠ ${d.errors[0]}` }) : null),
       runs.length ? h('div', { class: 'wc-runs' }, runs.slice(0, 3).map((r) => h('div', { class: 'wc-run' }, h('span', { class: `rst ${r.state}`, text: RUN_STATE[r.state] || r.state }), h('span', { class: 'tx', text: r.task.slice(0, 70) }), h('span', { class: 'muted', text: `il y a ${ago(r.created_at)}` })))) : h('div', { class: 'muted sm', text: 'Jamais lancé.' }),
@@ -108,7 +110,7 @@ export async function renderWorkflowsPage() {
   cards.push(h('button', { class: 'wcard add', id: 'new-wf', onclick: () => S.hooks.openDrawer({ type: 'newwf' }) }, h('div', { class: 'pc-h' }, h('span', { class: 'pc-ic' }, icon('gear')), h('b', { text: 'Nouveau workflow' })), h('div', { class: 'muted sm', text: 'Un modèle standard, ou proposé par une session Claude Code. Tu relis avant qu\'il soit écrit.' })));
   fill($('#main'), h('div', { class: 'page', id: 'wf-page', 'data-sig': sig },
     h('div', { class: 'page-head' }, crumbs()),
-    h('div', { class: 'page-head' }, h('h2', { text: proj }), h('span', { class: 'sub', text: P.nodes.length ? `Cloné sur ${P.nodes.map((x) => x.node).join(', ')} · quel workflow veux-tu lancer ou suivre ?` : 'Ce projet n\'est cloné sur aucune machine : ajoute-le depuis « Projets ».' }), h('span', { class: 'grow' }), h('button', { id: 'edit-wfs', text: 'Modifier les workflows', title: 'Onglet Workflows : étapes, flèches, missions, outils', onclick: () => S.hooks.openWorkflow(P.pipes[0] ? P.pipes[0].id : '') }), propsBtn()),
+    h('div', { class: 'page-head' }, h('h2', { text: proj }), h('span', { class: 'sub', text: P.nodes.length ? `Cloné sur ${P.nodes.map((x) => x.node).join(', ')} · quel workflow veux-tu lancer ou suivre ?` : 'Ce projet n\'est cloné sur aucune machine : ajoute-le depuis « Projets ».' }), h('span', { class: 'grow' }), h('button', { id: 'edit-wfs', text: 'Modifier les workflows', title: 'Onglet Workflows : étapes, flèches, missions, outils', onclick: () => S.hooks.openWorkflow(pipes[0] ? pipes[0].id : '') }), propsBtn()),
     claudeBanner(), stepper(2), h('div', { class: 'wgrid' }, cards)));
 }
 

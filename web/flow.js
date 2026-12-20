@@ -152,6 +152,21 @@ export function explainStuck(reason, stuckStep = null) {
 export const isStub = (nodeId) => { const n = S.state && S.state.nodes.find((x) => x.id === nodeId); return !!(n && /lab-stub/.test(n.claude_version || '')); };
 export const stubNodes = () => (S.state ? S.state.nodes.filter((n) => /lab-stub/.test(n.claude_version || '')).map((n) => n.id) : []);
 
+/** Workflows communs à tous les projets: identifiant « _global/<fichier>.yml » (Brains global/pipelines/), project vide.
+ *  Ils travaillent sur le projet choisi au lancement (son dépôt, son équipe, ses serveurs). */
+export const COMMON = '_global';
+export const isCommon = (id) => String(id || '').startsWith(`${COMMON}/`);
+/** Les workflows qu'un projet peut lancer: les siens, puis les communs. Un commun qui porte le nom d'un des siens ne compte
+ *  pas pour ce projet (le sien gagne: les lancements sont rangés par nom). */
+export function pipesOf(project) {
+  const all = (S.state && S.state.pipelines) || [];
+  const own = all.filter((x) => !x.common && x.project === project); const taken = new Set(own.map((x) => x.name));
+  return [...own, ...all.filter((x) => x.common && !taken.has(x.name))];
+}
+/** Nom court d'un workflow dans une liste (« site », « equipe-complete (commun) »). */
+export const pipeLabel = (x) => `${x.file.replace(/\.ya?ml$/, '')}${x.common ? ' (commun)' : ''}`;
+/** Les lancements d'un workflow dans un projet: ceux de son nom, et pour un commun seulement ceux de ce projet. */
+export const runsOfPipe = (runs, pipe, name, project) => runs.filter((r) => r.pipeline === name && (!pipe || !pipe.common || r.repo === project));
 /** Projets GitHub disponibles: les dépôts clonés sur les machines (d'après leur dernier contrôle de santé). */
 /** Dépôts liés (front, back…) de chaque projet, d'après ses réglages: { projet: [{ name, slug }] }. */
 export const projectLinks = () => (S.state && S.state.links) || {};

@@ -90,7 +90,8 @@ case "${1:-}" in
                   role: (.role // "build" | tostring | select(test("^[a-z0-9_-]{1,40}$"))),
                   step: (.step // "" | tostring | .[0:64]), pipeline: (.pipeline // "" | tostring | .[0:64]), task: (.task // "" | tostring | .[0:300]),
                   mode: (.mode // "workflow" | tostring | select(test("^(workflow|chat)$"))),
-                  wf: (.wf // "" | tostring | select(test("^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\\.ya?ml)?$")))}' <<<"$in" 2>/dev/null) \
+                  wf: (.wf // "" | tostring | select(test("^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\\.ya?ml)?$"))),
+                  repo: (.repo // "" | tostring | select(test("^([A-Za-z0-9][A-Za-z0-9._-]{0,99})?$")) | select(test("[.][.]") | not))}' <<<"$in" 2>/dev/null) \
       || { echo "agent visé invalide" >&2; exit 64; }
     [[ -n "$out" ]] || { echo "agent visé invalide" >&2; exit 64; }
     # (une session qui démarre n'a pas encore son dossier: vscode-claude.sh vérifie au moment d'ouvrir la conversation)

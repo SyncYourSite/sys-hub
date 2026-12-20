@@ -8,7 +8,7 @@ import { appPanel } from './apps.js';
 import { containersPanel } from './containers.js';
 import { current, drawEdges } from './canvas.js';
 import { renderConsole, agentList, composer } from './console.js';
-import { icon, projects, projectLinks, linkedTo } from './flow.js';
+import { icon, projects, projectLinks, linkedTo, isCommon } from './flow.js';
 import { loginPanel, loggedOut, loginButton } from './claude.js';
 import { connectedRepos } from './github.js';
 import { planePicker } from './plane.js';
@@ -205,7 +205,7 @@ function launchPanel(el) {
   const repo = h('select', { id: 'launch-repo' }, projs.map((p) => h('option', { value: p.name, selected: p.name === S.repo, text: `${p.name} (${p.nodes.map((x) => x.node).join(', ')})` })));
   const out = loggedOut();
   const pp = planePicker();
-  fill(el, head(`Lancer ${S.pipelineId}`),
+  fill(el, head(isCommon(S.pipelineId) ? `Lancer ${S.pipelineId.split('/').pop().replace(/\.ya?ml$/, '')} (commun)` : `Lancer ${S.pipelineId}`),
     out.length ? h('div', { class: 'banner login', id: 'launch-login' }, h('div', { text: `Claude n'est pas connecté sur ${out.join(' et ')} : les étapes envoyées là-bas échoueront.` }), h('div', { class: 'row' }, out.map((id) => loginButton(id)))) : null,
     h('div', { class: 'field' }, h('label', { text: 'Projet GitHub' }), projs.length ? repo : h('div', { class: 'hint', text: 'Aucun projet cloné sur les machines.' }), h('button', { class: 'ghost', text: '+ Ajouter un projet GitHub', onclick: () => openDrawer({ type: 'addrepo' }) })),
     h('div', { class: 'field' }, h('label', { text: 'Tâche' }), task),

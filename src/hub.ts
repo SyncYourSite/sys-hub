@@ -22,9 +22,9 @@ import type { NodeConf, RunRow, TaskSpec } from './types.ts';
 import { VsCodes } from './vscode.ts';
 import { Obsidian } from './obsidian.ts';
 import { existsSync } from 'node:fs';
-import { listPipelines } from './brains.ts';
+import { listPipelines, pipelinesFor, pipelineIdFor } from './brains.ts';
 import { publishBrains } from './brainsgit.ts';
-import { readProjectConf, serversFor, extrasFor, teamOfStep, PROJECT_RE, type ProjectConf } from './projectconf.ts';
+import { readProjectConf, serversFor, extrasFor, teamOfStep, PROJECT_RE, isCommonPipe, type ProjectConf } from './projectconf.ts';
 import { TaskBoard } from './tasks.ts';
 import { GitView } from './gitview.ts';
 import { ProjectMemory } from './context.ts';
@@ -59,7 +59,9 @@ export function loadConfig(file?: string, env = process.env): HubConfig {
 export interface Hub {
   cfg: HubConfig; db: Db; runs: RunManager; engine: PipelineEngine; previews: PreviewService; bus: EventEmitter; logs: LogStore; transport: Transport; mcp: McpSync; setup: SetupEngine; proposals: ProposalService; logins: ClaudeLogins; vscode: VsCodes; github: GitHubs; ghHub: GitHubAccount; obsidian: Obsidian; plane: Plane; docker: DockerHosts; browsers: Browsers;
   nodes: () => NodeConf[]; ctx: () => ValidationCtx; reload: () => void; start: () => void; stop: () => Promise<void>;
-  tasks: TaskBoard; git: GitView; memory: ProjectMemory; confOf: (project: string) => ProjectConf; pipelinesOf: (project: string) => string[];
+  tasks: TaskBoard; git: GitView; memory: ProjectMemory; confOf: (project: string) => ProjectConf;
+  /** Les workflows qu'un projet peut lancer (les siens et les communs); ownPipelinesOf: les siens seulement (dans son dossier). */
+  pipelinesOf: (project: string) => string[]; ownPipelinesOf: (project: string) => string[];
   /** Agent observateur de la relecture humaine (erreurs, requêtes en échec, actions, captures → tâches). */
   observer: Observer;
   /** Images envoyées par l'humain (POST /api/uploads), jointes aux commentaires, relectures, messages et tâches. */
@@ -195,7 +197,9 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     onRequest: async (node, r) => {
       const yaml = readPipeline(cfg.brains, r.pipeline);
       const skip = r.skip ?? vscode.skipOf(r.pipeline);
-      const prId = await engine.start(yaml, r.task, { skip });
+      // un workflow commun travaille sur le projet choisi dans l'onglet VS Code (envoyé avec la demande)
+      if (isCommonPipe(r.pipeline) && !r.repo) throw new Error('workflow commun : choisis le projet en haut de l\'onglet VS Code du hub');
+      const prId = await engine.start(yaml, r.task, { skip, ...(r.repo ? { repo: r.repo } : {}) });
       logs.add({ source: 'hub', node, level: 'info', kind: 'vscode', text: `workflow ${r.pipeline} lancé depuis le chat Claude de VS Code (${node})${skip.length ? `, sans ${skip.join(', ')}` : ''}` });
       bus.emit('push', { type: 'vscode:launch', data: { node, prId, pipeline: r.pipeline } });
     } });
@@ -213,11 +217,12 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   };
   const tasks = new TaskBoard({ db, engine, runs, confOf, uploads,
     start: async (pipeline, task, repo, branch, images) => engine.start(readPipeline(cfg.brains, pipeline), task, { repo, ...(branch ? { branch } : {}), ...(images?.length ? { images } : {}) }),
-    pipelineId: (project, name) => listPipelines(cfg.brains).find(x => x.project === project && x.file.replace(/\.ya?ml$/, '') === name)?.id ?? null,
+    pipelineId: (project, name) => pipelineIdFor(cfg.brains, project, name),
     log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'tasks', text }); }, files: join(cfg.data, 'task-files') });
   tasks.attach();
   tasks.on('change', (d: { project: string; id: string }) => bus.emit('push', { type: 'tasks', data: d }));
-  const pipelinesOf = (p: string) => listPipelines(cfg.brains).filter(x => x.project === p).map(x => x.id);
+  const pipelinesOf = (p: string) => pipelinesFor(cfg.brains, p).map(x => x.id);
+  const ownPipelinesOf = (p: string) => listPipelines(cfg.brains).filter(x => !x.common && x.project === p).map(x => x.id);
   memory = new ProjectMemory({ brains: cfg.brains, tasks, confOf, pipelines: pipelinesOf, publish,
     log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'brains', text }); } });
   engine.on('pipeline:state', (e: { prId: string; state: string }) => {
@@ -245,7 +250,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     } });
   return {
     cfg, db, runs, engine, previews, bus, logs, transport, mcp, setup, proposals, logins, vscode, github, ghHub, obsidian, plane, docker, browsers, nodes: () => nodes, ctx,
-    tasks, git, memory: memory!, confOf, publish, pipelinesOf, forgetConf: (p?: string) => { if (p) confCache.delete(p); else confCache.clear(); },
+    tasks, git, memory: memory!, confOf, publish, pipelinesOf, ownPipelinesOf, forgetConf: (p?: string) => { if (p) confCache.delete(p); else confCache.clear(); },
     observer, reload, uploads,
     start: () => { indexBrains(db, cfg.brains); mcp.reload(); runs.start(); engine.recover(); previews.recover(); mcp.watch(); docker.start(); if (mcp.cur.exists && mcp.valid) void mcp.pushAll();
       // ménage des images que plus rien ne cite (24 h après leur envoi): au démarrage puis toutes les heures

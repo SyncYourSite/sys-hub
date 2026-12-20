@@ -346,7 +346,7 @@ export function renderSettingsPage(force = false) {
     S.setErr ? h('div', { class: 'banner' }, h('b', { text: 'À corriger : ' }), h('ul', {}, S.setErr.map((e) => h('li', { text: e })))) : null,
     h('div', { class: 'sgrid' },
       h('section', { class: 'card sc wide wf' }, h('div', { class: 'sc-h' }, h('span', { class: 'sc-ic' }, icon('merge', 'xs')), h('div', {}, h('h3', { text: 'Workflow par défaut' }), h('div', { class: 'hint', text: 'Celui que prend une tâche quand tu la lances.' })), h('span', { class: 'grow' }),
-        select([['', '— choisir à chaque fois —'], ...op.pipelines.map((x) => [x, x.split('/').pop().replace(/\.ya?ml$/, '')])], c.workflow, (v) => { c.workflow = v; saveBar(p); }, 'Workflow par défaut'),
+        select([['', '— choisir à chaque fois —'], ...op.pipelines.map((x) => [x, `${x.split('/').pop().replace(/\.ya?ml$/, '')}${x.startsWith('_global/') ? ' (commun)' : ''}`])], c.workflow, (v) => { c.workflow = v; saveBar(p); }, 'Workflow par défaut'),
         h('button', { class: 'sm', onclick: () => S.hooks.goTab('workflows') }, icon('merge', 'xs'), 'Créer ou adapter'))),
       sessionsCard(p), linksCard(p),
       teamCard(p, 'dev', { title: 'Équipe DEV', hint: 'Un manager et des devs qui travaillent en parallèle, synchronisés par le workflow.', icon: 'code', cls: 'dev' }),

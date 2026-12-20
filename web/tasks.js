@@ -7,7 +7,7 @@
 // sa description, l'avancement du workflow, ses sous-tâches, ses pièces jointes, sa branche; à droite l'activité: commentaires,
 // réponses des agents, événements, et l'envoi d'un message à l'agent qui y travaille.
 import { S, $, h, fill, api, toast, act, confirmDialog, showModal, typing, token, imagePicker, uploadImage, thumbs, openLightbox } from './core.js';
-import { icon, order, explainStuck } from './flow.js';
+import { icon, order, explainStuck, pipesOf, isCommon } from './flow.js';
 import { teamModel, activityOf, GROUPS, confOf, knownRuns } from './team.js';
 import { openDiff, newBranchDialog, prDialog, commitDialog, loadGit, reposText } from './gitview.js';
 import { shotButton, shotImg } from './observer.js';
@@ -37,11 +37,11 @@ const items = () => (S.tasks && S.tasks.project === S.project ? S.tasks.items : 
 const byPos = (a, b) => (a.position - b.position) || ((b.createdAt || 0) - (a.createdAt || 0));
 /** Après un déplacement fait ici: l'ordre du hub (position, puis la plus récente), sans attendre sa réponse. */
 const resort = () => { if (S.tasks && Array.isArray(S.tasks.items)) S.tasks.items.sort(byPos); };
-const pipelinesOf = (p) => ((S.state && S.state.pipelines) || []).filter((x) => x.project === p);
-const wfName = (id) => String(id || '').split('/').pop().replace(/\.ya?ml$/, '');
+const pipelinesOf = (p) => pipesOf(p);                  // les siens, puis les workflows communs à tous les projets
+const wfName = (id) => `${String(id || '').split('/').pop().replace(/\.ya?ml$/, '')}${isCommon(id) ? ' (commun)' : ''}`;
 /** L'identifiant Brains du workflow d'une tâche (« demo/vite.yml »); les vieilles cartes n'ont que son nom. */
 const pipeIdOf = (t) => (String(t.pipeline || '').includes('/') ? t.pipeline
-  : (pipelinesOf(t.project).find((x) => x.file.replace(/\.ya?ml$/, '') === t.pipeline) || {}).id || '');
+  : (pipelinesOf(t.project).find((x) => x.name === t.pipeline || x.file.replace(/\.ya?ml$/, '') === t.pipeline) || {}).id || '');
 /** Le workflow proposé pour lancer une tâche du projet: celui des réglages du projet, sinon le premier. */
 function defaultWf(project) {
   const pipes = pipelinesOf(project); const w = confOf(project).workflow;
