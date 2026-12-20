@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Crée la VM OrbStack « syshub-qa » (Ubuntu 24.04, systemd, vrai sshd sur le port 22) pour servir de machine QA.
+# Usage: create-qa-vm.sh [nom de la VM, défaut syshub-qa] — ex. syshub-dev-2 pour un 2e serveur de dev.
 # Comme node-dev: pas de git/jq/claude/utilisateur agent; l'assistant du hub les installe.
 set -euo pipefail
 LAB="$(cd "$(dirname "$0")/.." && pwd)"
-VM=syshub-qa
+VM="${1:-syshub-qa}"
+[[ "$VM" =~ ^syshub-[a-z0-9-]{1,40}$ ]] || { echo "nom de VM invalide: $VM (attendu syshub-…)" >&2; exit 2; }
 PUB="$LAB/.state/keys/admin.pub"
 [[ -f "$PUB" ]] || { echo "clé admin absente: lance d'abord lab/up.sh" >&2; exit 1; }
 orb list 2>/dev/null | awk '{print $1}' | grep -qx "$VM" || orb create ubuntu:noble "$VM"

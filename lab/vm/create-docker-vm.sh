@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Crée la VM OrbStack « syshub-docker » (Ubuntu 24.04, systemd, vrai sshd) : la VM Docker partagée des agents.
+# Usage: create-docker-vm.sh [nom de la VM, défaut syshub-docker] — ex. syshub-host pour un serveur d'hébergement.
 # Comme syshub-qa : seulement sshd et un compte admin. L'assistant du hub installe le reste (utilisateur agent, clé
 # restreinte, Docker Engine + compose, minuteur du nettoyeur). Ajoute-la dans le hub avec la capacité « docker » seule.
 set -euo pipefail
 LAB="$(cd "$(dirname "$0")/.." && pwd)"
-VM=syshub-docker
+VM="${1:-syshub-docker}"
+[[ "$VM" =~ ^syshub-[a-z0-9-]{1,40}$ ]] || { echo "nom de VM invalide: $VM (attendu syshub-…)" >&2; exit 2; }
 PUB="$LAB/.state/keys/admin.pub"
 [[ -f "$PUB" ]] || { echo "clé admin absente: lance d'abord lab/up.sh" >&2; exit 1; }
 orb list 2>/dev/null | awk '{print $1}' | grep -qx "$VM" || orb create ubuntu:noble "$VM"
