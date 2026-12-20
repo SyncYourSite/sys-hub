@@ -25,6 +25,8 @@ export interface ObserverOpts {
   db: Db; data: string; runs: RunManager; nodes: () => NodeConf[];
   confOf: (project: string) => ProjectConf; tasks: () => TaskBoard;
   log: (m: string) => void;
+  /** Relais publiés sur l'adresse du hub (hub en conteneur): la page arrive par cette adresse, pas par 127.0.0.1. */
+  exposed?: () => boolean;
 }
 
 /** Script ajouté aux pages de l'application (lu sur le disque à chaque demande: jamais mis en cache). */
@@ -40,6 +42,9 @@ export const LIMITS = { events: 64 * 1024, batch: 100, shot: 3 * 1024 * 1024, re
 const OBS_RE = /^o_[0-9a-f]{12}$/;
 const GATE_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const HOST_RE = /^(127\.0\.0\.1|localhost|\[::1\]):\d{1,5}$/;
+/** Relais publiés: l'adresse du hub vue par ton navigateur (IP ou nom), avec le port du relais. Le relais a déjà exigé son
+ *  cookie (secret du lien du hub, propre à cette adresse): une page d'un autre site n'arrive pas jusqu'ici. */
+const HOST_ANY = /^(\[[0-9A-Fa-f:.]{2,45}\]|[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?):\d{1,5}$/;
 /** Demandées par le navigateur lui-même, pas par l'application (icônes, outils de développement ouverts, cartes de source):
  *  leur échec n'est pas un problème de la branche. */
 const BROWSER_NOISE = /^\/(favicon\.ico|apple-touch-icon(-precomposed)?(-\d+x\d+)?\.png|\.well-known\/appspecific\/com\.chrome\.devtools\.json)$|\.map$/;
@@ -242,9 +247,11 @@ export class Observer extends EventEmitter implements RelayObserver {
       }
       if (!['/__syshub/events', '/__syshub/shot', '/__syshub/report'].includes(path)) return reply(404, { error: 'inconnu' });
       if (m !== 'POST') return reply(405, { error: 'méthode refusée' });
-      // seulement la page servie par ce relais: même hôte local, même origine (une autre page web ne peut rien y écrire)
+      // seulement la page servie par ce relais: son hôte (local, ou l'adresse du hub quand les relais sont publiés), même
+      // origine (une autre page web ne peut rien y écrire)
       const host = String(req.headers.host ?? ''); const origin = req.headers.origin; const site = req.headers['sec-fetch-site'];
-      if (!HOST_RE.test(host) || (origin !== undefined && origin !== `http://${host}`) || (site !== undefined && site !== 'same-origin')) return reply(403, { error: 'origine refusée' });
+      const hostOk = HOST_RE.test(host) || (!!this.o.exposed?.() && HOST_ANY.test(host) && !host.includes('..'));
+      if (!hostOk || (origin !== undefined && origin !== `http://${host}`) || (site !== undefined && site !== 'same-origin')) return reply(403, { error: 'origine refusée' });
       const g = this.gate(gateId); if (!g) return reply(404, { error: 'relecture inconnue' });
       if (path === '/__syshub/events') {
         if (!this.allow(`${gateId}:ev`, 60, 10_000)) return reply(429, { error: 'trop d\'envois' });

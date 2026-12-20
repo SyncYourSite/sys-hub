@@ -459,10 +459,14 @@ export class PreviewService extends EventEmitter {
   /** Une étape qui change la branche (équipe de devs, étape avec push, script comme la fusion) a-t-elle démarré après ce
    *  test? Son id, sinon null. */
   private changedSince(prId: string, test: RunRow): string | null {
-    let steps: { id: string; type?: string; push?: boolean; script?: string }[] = [];
+    let steps: { id: string; type?: string; push?: boolean; script?: string; tools?: string[] }[] = [];
     try { steps = JSON.parse(this.o.db.get<{ spec: string }>('SELECT spec FROM pipeline_runs WHERE id=?', prId)?.spec ?? '{}').steps ?? []; } catch { return 'workflow illisible'; }
-    // une étape sans push garde ses changements dans son propre espace de travail: la branche ne bouge pas
-    const ids = steps.filter(s => s.type === 'team' || s.push || (s.type === 'script' && !['scan', 'preview'].includes(s.script ?? ''))).map(s => s.id);
+    // L'application de la branche (launchPreview) est construite dans une copie à part, depuis la branche POUSSÉE: seul ce
+    // qui est poussé après le test compte. Un commit local d'un agent sans push (même dans l'espace partagé du workflow)
+    // n'y entre pas plus que dans l'application du test; un agent qui peut pousser lui-même, si.
+    const pushes = (t: string) => /^Bash(\((\*|git \*|git push.*)\))?$/.test(t.trim());
+    const ids = steps.filter(s => s.type === 'team' || s.push || (s.type === 'script' && !['scan', 'preview'].includes(s.script ?? ''))
+      || (s.type !== 'gate' && (s.tools ?? []).some(pushes))).map(s => s.id);
     if (!ids.length) return null;
     const r = this.o.db.get<{ step_id: string }>(`SELECT step_id FROM runs WHERE pipeline_run_id=? AND created_at>? AND (purpose IS NULL OR purpose<>'preview')
       AND step_id IN (${ids.map(() => '?').join(',')}) ORDER BY created_at LIMIT 1`, prId, test.created_at, ...ids);

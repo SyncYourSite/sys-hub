@@ -19,7 +19,7 @@ const teamYml = (t: TestHub, body: string) => { const d = join(t.sb.brains, 'pro
 const gateOf = (t: TestHub, pr: string) => waitFor(() => t.hub.db.get<{ id: string; preview_run: string | null }>(`SELECT id, preview_run FROM gates WHERE pipeline_run_id=? AND state='pending'`, pr), 40_000, 'porte de relecture');
 /** build → test (le testeur laisse l'application en marche: « app » dans son guide) → audit (sans push) ou fix (push)
  *  → relecture → livraison */
-const flow = (name: string, app: string, fix = false) => {
+const flow = (name: string, app: string, fix = false, auditTools = '[Read]') => {
   const guide = JSON.stringify({ summary: 'Factures', open: '/dashboard', app }).replace(/"/g, '\\"');
   return `
 name: ${name}
@@ -29,7 +29,7 @@ steps:
   - { id: build, type: agent, role: build, node_cap: build, push: true, tools: [Edit], prompt: "STUB write index.html <h1>Factures</h1>\\nSTUB commit feat" }
   - { id: test, type: agent, role: qa, node_cap: qa, tools: [Write], prompt: "STUB write .hub/review.json ${guide}" }
 ${fix ? '  - { id: fix, type: agent, role: build, node_cap: build, push: true, tools: [Edit], prompt: "STUB write fix.txt corrige\\nSTUB commit fix" }\n'
-    : '  - { id: audit, type: agent, role: qa, node_cap: qa, tools: [Read], prompt: "STUB say Rien à signaler." }\n'}  - { id: review, type: gate }
+    : '  - { id: audit, type: agent, role: qa, node_cap: qa, tools: ' + auditTools + ', prompt: "STUB say Rien à signaler." }\n'}  - { id: review, type: gate }
   - { id: ship, type: command, command: ship }
 edges:
   - { id: e1, from: task, to: build, label: "Fais-le." }
@@ -72,6 +72,15 @@ describe('relecture: l\'application du test réutilisée', () => {
 
   it('une étape a changé le code depuis le test: l\'application de la branche est lancée comme avant', async () => {
     const pr = await t.hub.engine.start(flow('change', url, true), 'Factures corrigées');
+    const g = await gateOf(t, pr);
+    const run = await waitFor(() => t.hub.db.get<{ p: string | null }>('SELECT preview_run p FROM gates WHERE id=?', g.id)!.p, 20_000, 'application de la branche lancée');
+    assert.match(run, /^r_/);
+    assert.equal(t.hub.previews.info(g.id)!.reused, undefined, 'pas l\'application du test');
+    await t.hub.engine.cancel(pr).catch(() => {});
+  });
+
+  it('un agent sans push mais qui peut pousser lui-même (git push) après le test: l\'application de la branche est lancée', async () => {
+    const pr = await t.hub.engine.start(flow('pousse', url, false, '[Read, "Bash(git push*)"]'), 'Factures poussées');
     const g = await gateOf(t, pr);
     const run = await waitFor(() => t.hub.db.get<{ p: string | null }>('SELECT preview_run p FROM gates WHERE id=?', g.id)!.p, 20_000, 'application de la branche lancée');
     assert.match(run, /^r_/);

@@ -157,7 +157,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     reusePreview: (gateId): Promise<boolean> | null => previews.reuse(gateId),
   } });
   // l'observateur se branche sur le relais de l'aperçu: chaque page de l'application testée passe par lui (tasks: créé plus bas)
-  const observer = new Observer({ db, data: cfg.data, runs, nodes: () => nodes, confOf, tasks: () => tasks,
+  const observer = new Observer({ db, data: cfg.data, runs, nodes: () => nodes, confOf, tasks: () => tasks, exposed: () => relays.exposed,
     log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'review', text }); } });
   // un seul jeu de ports pour les trois relais (une plage publiée en conteneur, sinon 127.0.0.1)
   const relays = new Relays({ range: cfg.relayPorts ?? null, host: cfg.host });

@@ -32,12 +32,12 @@ async function freeRange(n: number): Promise<[number, number]> {
   throw new Error('aucune plage libre');
 }
 /** GET avec un en-tête Host choisi (fetch ne le permet pas). */
-function get(port: number, path: string, headers: Record<string, string> = {}): Promise<{ status: number; headers: IncomingHttpHeaders; body: string }> {
+function get(port: number, path: string, headers: Record<string, string> = {}, body?: string): Promise<{ status: number; headers: IncomingHttpHeaders; body: string }> {
   return new Promise((ok, ko) => {
-    const r = request({ host: '127.0.0.1', port, path, headers }, (res) => {
+    const r = request({ host: '127.0.0.1', port, path, headers, ...(body !== undefined ? { method: 'POST' } : {}) }, (res) => {
       let b = ''; res.setEncoding('utf8'); res.on('data', (d) => { b += d; }); res.on('end', () => ok({ status: res.statusCode ?? 0, headers: res.headers, body: b }));
     });
-    r.on('error', ko); r.end();
+    r.on('error', ko); r.end(body);
   });
 }
 /** Faux « vscode-pipe » / « docker-browser-pipe »: un processus qui relie son stdin/stdout au port local donné. */
@@ -165,6 +165,13 @@ edges:
       assert.match(cookie, new RegExp(`^syshub_pv_${hi}=${key}; Path=/; HttpOnly; SameSite=Lax$`));
       const page = await get(hi, '/index.html', { ...H, cookie: `autre=1; syshub_pv_${hi}=${key}` });
       assert.equal(page.status, 200); assert.match(page.body, /Page de la branche/);
+      // l'observateur de la page répond à l'adresse du hub (avant: refusé, l'hôte n'était pas 127.0.0.1)
+      const rep = JSON.stringify({ text: 'le bouton ne répond pas', url: '/index.html' });
+      const J = { ...H, 'content-type': 'application/json', origin: `http://10.0.0.5:${hi}`, 'sec-fetch-site': 'same-origin' };
+      const sent = await get(hi, '/__syshub/report', { ...J, cookie: `syshub_pv_${hi}=${key}` }, rep);
+      assert.equal(sent.status, 200, sent.body); assert.equal(JSON.parse(sent.body).ok, true);
+      assert.equal((await get(hi, '/__syshub/report', { ...J, cookie: `syshub_pv_${hi}=${key}`, origin: 'http://evil.example' }, rep)).status, 403, 'autre site');
+      assert.equal((await get(hi, '/__syshub/report', J, rep)).status, 403, 'sans le cookie du relais');
       // l'ancienne forme (sans hôte) reste 127.0.0.1, la page du hub autorise l'iframe à l'adresse du hub
       const csp = String((await get(hport, '/', { host: '10.0.0.5:8790' })).headers['content-security-policy']);
       assert.match(csp, /frame-src 'self' http:\/\/10\.0\.0\.5:\*/); assert.doesNotMatch(csp, /127\.0\.0\.1/);
