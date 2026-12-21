@@ -159,7 +159,7 @@ describe('VM Docker partagée: le nettoyeur supprime ce que plus aucun agent n\'
       // la machine de dev a reçu l'accès (ici sans SSH: on écrit ce que « config » aurait écrit)
       mkdirSync(join(nodeHub('dev'), 'docker'), { recursive: true });
       writeFileSync(join(nodeHub('dev'), 'docker', 'env'), 'DOCKER_HOST=ssh://syshub-docker\nHUB_DOCKER_ADDR=syshub-docker.orb.local\n');
-      const id = await t.hub.engine.start('name: d\nrepo: demo\nsteps:\n  - { id: task, type: input }\n  - { id: b, type: agent, role: build, node_cap: build, prompt: "STUB env DOCKER_HOST COMPOSE_PROJECT_NAME HUB_DOCKER_OWNER\\nSTUB sleep 2" }\nedges:\n  - { from: task, to: b }\n', 'Lance la pile');
+      const id = await t.hub.engine.start('name: d\nrepo: demo\nsteps:\n  - { id: task, type: input }\n  - { id: b, type: agent, role: build, node_cap: build, prompt: "STUB env DOCKER_HOST COMPOSE_PROJECT_NAME HUB_DOCKER_OWNER\\nSTUB bash for i in $(seq 300); do [ -e $STUB_STATE/fini ] && break; sleep 0.1; done" }\nedges:\n  - { from: task, to: b }\n', 'Lance la pile');
       const run = await waitFor(() => t.hub.db.get<{ id: string; state: string }>(`SELECT id, state FROM runs WHERE pipeline_run_id=? AND state='running'`, id), 20_000, 'agent au travail');
       // l'agent « lance » sa pile sur la VM (faux docker partagé par les deux machines du bac à sable)
       const st = join(t.sb.stubState, 'docker.json');
@@ -171,6 +171,7 @@ describe('VM Docker partagée: le nettoyeur supprime ce que plus aucun agent n\'
       const view = await t.hub.docker.stacks('dock');
       assert.equal(view.stacks[0]!.owner, id); assert.equal(view.stacks[0]!.kind, 'pipeline'); assert.equal(view.stacks[0]!.active, true);
       assert.match(view.stacks[0]!.label, /^d · Lance la pile/);
+      writeFileSync(join(t.sb.stubState, 'fini'), '');        // l'agent travaille jusqu'ici, même sur une machine très chargée
       await waitFor(() => t.hub.db.get<{ state: string }>('SELECT state FROM pipeline_runs WHERE id=?', id)!.state === 'done', 20_000, 'workflow fini');
       const env = readFileSync(join(t.sb.stubState, `env-${run.id}`), 'utf8');
       assert.match(env, /^DOCKER_HOST=ssh:\/\/syshub-docker$/m); assert.match(env, new RegExp(`^COMPOSE_PROJECT_NAME=hub-${id}$`, 'm')); assert.match(env, new RegExp(`^HUB_DOCKER_OWNER=${id}$`, 'm'));
