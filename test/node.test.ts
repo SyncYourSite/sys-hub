@@ -104,7 +104,8 @@ describe('scripts de nœud (entry.sh / run.sh / sync.sh / health.sh / clone.sh)'
     assert.deepEqual(work(a), { commits: 2, dirty: 0 });
     // une fois poussés, ses commits ne sont plus « à lui »: une reprise sans rien de neuf n'a rien fait
     assert.equal(ssh(`push ${a}`).code, 0); assert.deepEqual(JSON.parse(ssh(`status ${a}`).out).work, { commits: 0, dirty: 0 });
-    assert.deepEqual(work(go('workb', { branch: 'n/work2', prompt: 'STUB write a.txt 1\nSTUB commit un\nSTUB write oublie.txt x' })), { commits: 1, dirty: 1 });
+    // un autre contenu que le premier: les deux mêmes commits, dans la même seconde, auraient le même identifiant (donc déjà sur origin)
+    assert.deepEqual(work(go('workb', { branch: 'n/work2', prompt: 'STUB write autre.txt 3\nSTUB commit autre\nSTUB write oublie.txt x' })), { commits: 1, dirty: 1 });
     assert.deepEqual(work(go('workc', { branch: 'n/work3', prompt: 'rien' })), { commits: 0, dirty: 0 });
     assert.equal(work(go('workd', { branch: 'n/work', detach: true, prompt: 'STUB write c.txt 3' })), undefined, 'copie détachée (testeur)');
   });
