@@ -36,8 +36,8 @@ describe('VM Docker partagée: le nettoyeur supprime ce que plus aucun agent n\'
       ],
       networks: [{ name: 'hub-p_aaaaaa111111_default', labels: { [P]: 'hub-p_aaaaaa111111' } }, { name: 'a-la-main', labels: { 'syshub.owner': 'p_aaaaaa111111' } }, { name: 'autre', labels: {} }],
       volumes: [{ name: 'hub-p_aaaaaa111111_data', labels: { [P]: 'hub-p_aaaaaa111111' } }, { name: 'v-b', labels: { 'syshub.owner': 'p_bbbbbb222222' } }],
-      images: ['hub-p_aaaaaa111111-web:latest', 'outil-a:1', 'nginx:alpine', 'hub-p_bbbbbb222222-api:latest'],
-      imageLabels: { 'hub-p_aaaaaa111111-web:latest': { [P]: 'hub-p_aaaaaa111111' }, 'outil-a:1': { 'syshub.owner': 'p_aaaaaa111111' }, 'hub-p_bbbbbb222222-api:latest': { [P]: 'hub-p_bbbbbb222222' } },
+      images: ['hub-p_aaaaaa111111-web:latest', 'syshub-cache/demo-web:last', 'outil-a:1', 'nginx:alpine', 'hub-p_bbbbbb222222-api:latest'],
+      imageLabels: { 'hub-p_aaaaaa111111-web:latest': { [P]: 'hub-p_aaaaaa111111' }, 'syshub-cache/demo-web:last': { [P]: 'hub-p_aaaaaa111111', 'syshub.owner': 'p_aaaaaa111111' }, 'outil-a:1': { 'syshub.owner': 'p_aaaaaa111111' }, 'hub-p_bbbbbb222222-api:latest': { [P]: 'hub-p_bbbbbb222222' } },
     });
     try {
       const st = JSON.parse(b.run(['stacks']).stdout);
@@ -54,8 +54,8 @@ describe('VM Docker partagée: le nettoyeur supprime ce que plus aucun agent n\'
       assert.deepEqual(d.containers.map((c: any) => c.Name), ['/api', '/registry']);
       assert.deepEqual(d.networks.map((x: any) => x.name), ['autre'], 'réseaux de la pile et du propriétaire supprimés');
       assert.deepEqual(d.volumes.map((x: any) => x.name), ['v-b'], 'volume de la pile supprimé, celui du propriétaire actif gardé');
-      assert.deepEqual(d.images, ['nginx:alpine', 'hub-p_bbbbbb222222-api:latest'], 'images construites par la pile et par le propriétaire supprimées; image téléchargée et pile active gardées');
-      assert.match(readFileSync(join(b.root, 'stub', 'docker.calls'), 'utf8'), /^builder prune -f --filter until=24h$/m, 'vieux cache de construction purgé');
+      assert.deepEqual(d.images, ['syshub-cache/demo-web:last', 'nginx:alpine', 'hub-p_bbbbbb222222-api:latest'], 'images construites par la pile et par le propriétaire supprimées; image gardée pour la prochaine relecture, image téléchargée et pile active gardées');
+      assert.match(readFileSync(join(b.root, 'stub', 'docker.calls'), 'utf8'), /^builder prune -f --filter until=(24|168)h$/m, 'vieux cache de construction purgé');
       assert.deepEqual(JSON.parse(readFileSync(join(b.hub, 'docker', 'active.json'), 'utf8')).owners, ['p_bbbbbb222222'], 'propriétaires invalides ignorés');
       const log = readFileSync(join(b.hub, 'docker', 'reaper.log'), 'utf8');
       assert.match(log, /supprimé owner=p_aaaaaa111111 raison="plus aucun agent actif" conteneurs=hub-p_aaaaaa111111-web-1,hub-p_aaaaaa111111-db-db-1/);
@@ -64,6 +64,22 @@ describe('VM Docker partagée: le nettoyeur supprime ce que plus aucun agent n\'
       assert.deepEqual(s.removed[0].containers, ['api']);
       assert.equal(b.run(['stop', 'p_x; rm -rf /']).status, 1);
     } finally { b.done(); }
+  });
+
+  it('disque de la VM: de la place, le cache de construction sert 7 jours; presque plein, les images gardées et le cache partent', () => {
+    const st = { containers: [ctr('hub-p_eeeeee555555-web-1', { [P]: 'hub-p_eeeeee555555' }, 3600)], networks: [], volumes: [], images: ['syshub-cache/demo-web:last', 'nginx:alpine'], imageLabels: { 'syshub-cache/demo-web:last': { 'syshub.app': 'web' } } };
+    const calls = (b: ReturnType<typeof box>) => readFileSync(join(b.root, 'stub', 'docker.calls'), 'utf8');
+    const wide = box(st);
+    try {
+      assert.equal(wide.run(['active'], JSON.stringify({ owners: [] }), { HUB_FREE_GB: '60' }).status, 0);
+      assert.match(calls(wide), /^builder prune -f --filter until=168h$/m); assert.ok(wide.docker().images.includes('syshub-cache/demo-web:last'), 'gardée');
+    } finally { wide.done(); }
+    const full = box(st);
+    try {
+      const r = full.run(['active'], JSON.stringify({ owners: [] }), { HUB_FREE_GB: '4' }); assert.equal(r.status, 0, r.stderr); assert.ok(JSON.parse(r.stdout), 'la sortie reste lisible par le hub');
+      assert.match(calls(full), /^builder prune -f --filter until=1h$/m); assert.deepEqual(full.docker().images, ['nginx:alpine'], 'images gardées retirées, le reste non');
+      assert.match(readFileSync(join(full.hub, 'docker', 'reaper.log'), 'utf8'), /disque presque plein \(4 Go libres\)/);
+    } finally { full.done(); }
   });
 
   it('délai de grâce: un workflow tout juste fini garde ses conteneurs; hub muet: seuls les très vieux partent', () => {

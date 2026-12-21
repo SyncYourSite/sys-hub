@@ -24,7 +24,7 @@ const lock = () => {
     Atomics.wait(pause, 0, 0, 15);
   }
 };
-if (['compose', 'rm', 'network', 'volume', 'image', 'build', 'create', 'run', 'start', 'stop', 'restart', 'update', 'pull'].includes(process.argv[2])) process.on('exit', lock());
+if (['compose', 'rm', 'network', 'volume', 'image', 'build', 'tag', 'create', 'run', 'start', 'stop', 'restart', 'update', 'pull'].includes(process.argv[2])) process.on('exit', lock());
 const st = load();
 st.images ||= [];
 // écriture atomique: d'autres faux docker (et les processus des conteneurs) lisent l'état en même temps
@@ -35,7 +35,8 @@ appendFileSync(join(dir, 'docker.calls'), a.join(' ') + '\n');
 if (a[0] === '--host' || a[0] === '-H') a = a.slice(2);
 const out = (s) => process.stdout.write(s.endsWith('\n') || !s ? s : s + '\n');
 const filt = (args) => { const f = []; for (let i = 0; i < args.length; i++) if (args[i] === '--filter') f.push(args[++i]); return f; };
-const match = (labels, f) => f.every((x) => { const m = /^label=([^=]+)(?:=(.*))?$/.exec(x); if (!m) return true; return m[2] === undefined ? m[1] in labels : labels[m[1]] === m[2]; });
+const match = (labels, f, name = '') => f.every((x) => { const r = /^reference=(.*)$/.exec(x); if (r) return new RegExp(`^${r[1].replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*')}(:.*)?$`).test(name);
+  const m = /^label=([^=]+)(?:=(.*))?$/.exec(x); if (!m) return true; return m[2] === undefined ? m[1] in labels : labels[m[1]] === m[2]; });
 const find = (id) => st.containers.find((c) => c.Id.startsWith(id) || c.Name === `/${id}`);
 const newId = () => Array.from({ length: 64 }, () => '0123456789abcdef'[Math.floor(Math.random() * 16)]).join('');
 const freePort = () => new Promise((res) => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
@@ -106,6 +107,9 @@ switch (a[0]) {
         } else if (!st.images.includes(image)) st.images.push(image);
         // port publié sur la VM (recette de relecture): le petit serveur du conteneur écoute sur ce port-là
         const pub = (sv.ports ?? []).find((p) => typeof p === 'object' && p.published);
+        if (pub && (st.portTaken ?? []).includes(Number(pub.published))) {
+          save(); process.stderr.write(`Error response from daemon: failed to set up container networking: Bind for 0.0.0.0:${pub.published} failed: port is already allocated\n`); process.exit(1);
+        }
         const c = await previewCtr({ name, image, labels, env: Object.entries(sv.environment ?? {}).map(([k, v]) => `${k}=${v}`), cmd, dir: cwd, net, exposed: (sv.expose ?? []).map(Number), ...(pub ? { fixed: Number(pub.published) } : {}) });
         if (pub && c._port) c.NetworkSettings.Ports[`${pub.target}/tcp`] = [{ HostIp: '0.0.0.0', HostPort: String(c._port) }];
         c.State = { Status: 'running' }; st.containers.push(c); save();
@@ -118,7 +122,9 @@ switch (a[0]) {
   }
   case 'ps': {
     const all = a.some((x) => /^-[a-zA-Z]*a/.test(x) || x === '--all'); const f = filt(a);
-    out(st.containers.filter((c) => (all || c.State.Status === 'running') && match(c.Config.Labels || {}, f)).map((c) => (a.includes('--no-trunc') ? c.Id : c.Id.slice(0, 12))).join('\n'));
+    const l = st.containers.filter((c) => (all || c.State.Status === 'running') && match(c.Config.Labels || {}, f));
+    if (a.includes('--format') && a[a.indexOf('--format') + 1] === '{{.Ports}}') { out(l.map((c) => Object.entries(c.NetworkSettings?.Ports ?? {}).flatMap(([k, v]) => (v ?? []).map((b) => `${b.HostIp}:${b.HostPort}->${k}`)).join(', ')).join('\n')); break; }
+    out(l.map((c) => (a.includes('--no-trunc') ? c.Id : c.Id.slice(0, 12))).join('\n'));
     break;
   }
   case 'inspect': {
@@ -155,10 +161,20 @@ switch (a[0]) {
       else out(JSON.stringify([{ RepoTags: [t] }]));
     }
     // étiquettes des images: st.imageLabels[tag]; une image du navigateur porte syshub.browser-image=1
-    else if (a[1] === 'ls') { const f = filt(a); out(st.images.filter((t) => match(st.imageLabels?.[t] ?? (t.startsWith('syshub/browser:') ? { 'syshub.browser-image': '1' } : {}), f)).join('\n')); }
+    else if (a[1] === 'ls') {
+      const f = filt(a); const fmt = a.includes('--format') ? a[a.indexOf('--format') + 1] : null;
+      const l = st.images.filter((t) => match(st.imageLabels?.[t] ?? (t.startsWith('syshub/browser:') ? { 'syshub.browser-image': '1' } : {}), f, t));
+      out(l.map((t) => (fmt ? fmt.replace('{{.ID}}', t).replace('{{.Repository}}:{{.Tag}}', t) : t)).join('\n'));
+    }
     else if (a[1] === 'rm') { const rm = a.slice(2).filter((x) => !x.startsWith('-')); st.images = st.images.filter((x) => !rm.includes(x)); save(); }
     else if (a[1] === 'prune') out('Total reclaimed space: 0B');
     break;
+  }
+  case 'tag': {
+    const [from, to] = a.slice(1); if (!st.images.includes(from)) { process.stderr.write(`Error response from daemon: No such image: ${from}\n`); process.exit(1); }
+    if (!st.images.includes(to)) st.images.push(to);
+    for (const k of ['imageLabels', 'imageExpose', 'imageCtx']) if (st[k]?.[from] !== undefined) (st[k] ||= {})[to] = st[k][from];
+    save(); break;
   }
   case 'builder': out('Total: 0B'); break;
   // image téléchargée (la VM a internet), sauf si st.nopull

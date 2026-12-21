@@ -70,6 +70,17 @@ containers() {
 
 fresh() { [[ -f "$ACTIVE" ]] && (( now - $(jq -r '.ts // 0' "$ACTIVE" 2>/dev/null || echo 0) < STALE )); }
 
+# Go libres sur le disque de Docker (vide: inconnu)
+free_gb() { [[ -n "${HUB_FREE_GB:-}" ]] && { echo "$HUB_FREE_GB"; return; }; df -Pk /var/lib/docker 2>/dev/null | awk 'NR==2 {print int($4 / 1048576)}'; }
+# images d'une pile (étiquette $1): leurs noms retirés, sauf celui gardé en cache pour la prochaine relecture (syshub-cache/…,
+# mis par node/scripts/preview.sh): sans lui, chaque relecture dépaquetait à nouveau toute l'image (plus d'une minute)
+drop_images() {
+  local x n
+  docker image ls --filter "$1" --format '{{.ID}} {{.Repository}}:{{.Tag}}' 2>/dev/null | sort -u | while read -r x n; do
+    case "$n" in ''|syshub-cache/*) ;; '<none>:<none>') docker image rm "$x" >/dev/null 2>&1 ;; *) docker image rm "$n" >/dev/null 2>&1 ;; esac
+  done
+}
+
 remove_group() {  # $1 = propriétaire (ou « - » pour un orphelin), $2 = raison, stdin: ids
   local owner="$1" why="$2" ids names projects p
   ids=$(cat); [[ -z "$ids" ]] && return 0
@@ -84,15 +95,16 @@ remove_group() {  # $1 = propriétaire (ou « - » pour un orphelin), $2 = raiso
     docker network ls -q --filter "label=com.docker.compose.project=$p" | while read -r x; do docker network rm "$x" >/dev/null 2>&1; done
     docker volume ls -q --filter "label=com.docker.compose.project=$p" | while read -r x; do docker volume rm -f "$x" >/dev/null 2>&1; done
     # images construites par la pile (compose build les étiquette); les images téléchargées (nginx…) restent en cache
-    docker image ls -q --filter "label=com.docker.compose.project=$p" | sort -u | while read -r x; do docker image rm "$x" >/dev/null 2>&1; done
+    drop_images "label=com.docker.compose.project=$p"
   done <<<"$projects"
   if [[ "$owner" =~ $OWNER_RE ]]; then                     # réseaux et volumes créés à la main avec l'étiquette du propriétaire
     docker network ls -q --filter "label=syshub.owner=$owner" | while read -r x; do docker network rm "$x" >/dev/null 2>&1; done
     docker volume ls -q --filter "label=syshub.owner=$owner" | while read -r x; do docker volume rm -f "$x" >/dev/null 2>&1; done
-    docker image ls -q --filter "label=syshub.owner=$owner" | sort -u | while read -r x; do docker image rm "$x" >/dev/null 2>&1; done
+    drop_images "label=syshub.owner=$owner"
   fi
   docker image prune -f >/dev/null 2>&1                        # couches orphelines laissées par les reconstructions
-  docker builder prune -f --filter until=24h >/dev/null 2>&1   # cache de construction de plus d'un jour
+  # cache de construction: 7 jours tant qu'il y a de la place (une relecture du lundi garde celui du vendredi), sinon un jour
+  local g; g=$(free_gb); docker builder prune -f --filter "until=$([[ -n "$g" ]] && (( g >= 30 )) && echo 168h || echo 24h)" >/dev/null 2>&1
   local nm; for nm in ${names//,/ }; do [[ "$nm" == syshub-browser-* ]] && rm -f "$BDIR/${nm#syshub-browser-}.token"; done
   if [[ ",$names" == *",syshub-browser-"* ]]; then             # anciennes images du navigateur, une fois plus aucun conteneur dessus
     local cur; cur=$(browser_tag 2>/dev/null) || cur=""
@@ -128,6 +140,13 @@ reap() {
     r=$(jq -r '.ids[]' <<<"$g" | remove_group "$(jq -r .owner <<<"$g")" "$(jq -r .reason <<<"$g")")
     [[ -n "$r" ]] && out=$(jq -c --argjson r "$r" '. + [$r]' <<<"$out")
   done
+  # disque presque plein: les images gardées en cache et le cache de construction partent (la prochaine relecture les refait)
+  g=$(free_gb)
+  if [[ -n "$g" ]] && (( g < 10 )) && [[ -n "$(docker image ls -q --filter 'reference=syshub-cache/*' 2>/dev/null)" ]]; then
+    docker image ls --filter 'reference=syshub-cache/*' --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | while read -r x; do [[ "$x" == syshub-cache/* ]] && docker image rm "$x" >/dev/null 2>&1; done
+    docker image prune -f >/dev/null 2>&1; docker builder prune -f --filter until=1h >/dev/null 2>&1
+    log "disque presque plein ($g Go libres) : images gardées pour les relectures et cache de construction retirés"
+  fi
   # les propriétaires oubliés depuis longtemps sortent de la mémoire
   jq -c --argjson now "$now" 'with_entries(select(($now - .value) < 86400))' <<<"$seen" >"$SEEN.tmp" && mv "$SEEN.tmp" "$SEEN"
   jq -nc --argjson removed "$out" --argjson fresh "$isfresh" --argjson total "$(jq length <<<"$all")" '{removed:$removed, fresh:$fresh, containers:$total}'

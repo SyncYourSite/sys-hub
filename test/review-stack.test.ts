@@ -84,6 +84,46 @@ services:
     } finally { await t.close(); rmSync(api, { recursive: true, force: true }); }
   });
 
+  it('construire vite: mêmes ports d\'une relecture à l\'autre du projet (le front garde sa construction), un autre lot si un port est pris; .hub et .git hors de l\'image; dernière image gardée', async () => {
+    const t = makeHub({ nodes: NODES });
+    const api = mkdtempSync(join(tmpdir(), 'syshub-api-')); writeFileSync(join(api, 'index.html'), '<p>API</p>');
+    const port = (svc: string, k: number) => 20000 + Number(execFileSync('cksum', { input: `demo/${svc}/${k}` }).toString().split(' ')[0]) % 10000;
+    const lot = (k: number) => ({ front: port('front', k), api: port('api', k) });
+    const review = async (what: string) => {
+      const pr = await t.hub.engine.start(flow, what);
+      const g = await waitFor(() => t.hub.db.get<{ id: string; preview_run: string | null }>(`SELECT id, preview_run FROM gates WHERE pipeline_run_id=? AND state='pending'`, pr), 40_000, 'porte de relecture');
+      await waitFor(() => { const i = t.hub.previews.info(g.id); return i?.state === 'ready' && i; }, 90_000, 'application prête');
+      const by = (s: string) => dockerState(t).containers.find((c: any) => c.Config.Labels['syshub.owner'] === g.preview_run && c.Config.Labels['com.docker.compose.service'] === s);
+      return { g, front: by('front'), ports: { front: Number(by('front').NetworkSettings.Ports['3000/tcp'][0].HostPort), api: Number(by('api').NetworkSettings.Ports['4000/tcp'][0].HostPort) } };
+    };
+    const decide = async (x: { g: { id: string; preview_run: string | null } }) => {
+      await t.hub.engine.decideGate(x.g.id, 'ok', '');
+      await waitFor(() => !dockerState(t).containers.some((c: any) => c.Config.Labels['syshub.owner'] === x.g.preview_run), 30_000, 'pile supprimée');
+      await waitFor(() => !dockerState(t).images.some((i: string) => i.startsWith(`hub-${x.g.preview_run}-`)), 30_000, 'ses noms d\'images aussi');
+    };
+    try {
+      grantDocker(t, 'qa1');
+      const p = join(t.sb.brains, 'projects', 'demo'); mkdirSync(p, { recursive: true });
+      writeFileSync(join(p, 'team.yml'), 'hosts: [{ node: vm, mode: test-host }]\n'); t.hub.forgetConf('demo');
+      writeFileSync(join(p, 'review.compose.yaml'), `x-hub-open: front\nservices:\n  api: { build: { context: ${JSON.stringify(api)} }, ports: ["4000"] }\n  front: { build: { context: "\${HUB_REPO_DEMO}", args: { API: "http://\${HUB_DOCKER_ADDR}:\${HUB_PORT_API}" } }, ports: ["3000"] }\n`);
+      const a = await review('Relecture A');
+      assert.deepEqual(a.ports, lot(0), '1er lot de ports du projet');
+      const ign = readFileSync(join(a.front._dir, '.dockerignore'), 'utf8');
+      assert.match(ign, /^\.hub$/m, 'fichiers du hub (secret, ports, journaux) hors de l\'image'); assert.match(ign, /^\.git$/m);
+      assert.ok(!existsSync(join(api, '.dockerignore')), 'un dossier hors de nos copies de travail n\'est pas touché');
+      // en même temps que A: le lot suivant
+      const b = await review('Relecture B'); assert.deepEqual(b.ports, lot(1), 'lot 0 pris par A');
+      await decide(a); await decide(b);
+      const imgs: string[] = dockerState(t).images;
+      assert.ok(imgs.includes('syshub-cache/demo-front:last') && imgs.includes('syshub-cache/demo-api:last'), `dernière image de chaque service gardée : ${imgs.join(', ')}`);
+      // lot 0 libre d'après docker ps, mais pris entre-temps par autre chose: nouvel essai avec le lot 1
+      const st = dockerState(t); st.portTaken = [lot(0).front]; writeFileSync(join(t.sb.stubState, 'docker.json'), JSON.stringify(st));
+      const c = await review('Relecture C'); assert.deepEqual(c.ports, lot(1), 'port pris au démarrage: lot suivant');
+      assert.ok(t.hub.runs.feed(c.g.preview_run!, 0).some((e: any) => JSON.stringify(e).includes('nouvel essai avec d\'autres ports')), 'dit dans la console');
+      await decide(c);
+    } finally { await t.close(); rmSync(api, { recursive: true, force: true }); }
+  });
+
   it('Réglages du projet: la recette est vérifiée, publiée dans les Brains (commit + push), relue, et retirée quand elle est vide', async () => {
     const t = makeHub({ nodes: NODES });
     // Brains sous Git avec un dépôt distant, comme sur un vrai hub: la publication doit aller jusqu'au push

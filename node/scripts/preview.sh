@@ -7,6 +7,8 @@
 #    sur la VM: le hub joint le conteneur par son adresse sur le réseau Docker (commande docker-http de la VM).
 #      0. recette de relecture du projet dans les Brains (projects/<projet>/review.compose.yaml) → l'application COMPLÈTE
 #         (front, API des dépôts liés, base), ses services publiés sur l'adresse de la VM (voir docker_stack)
+#    Construit vite: rien de ce qui change à chaque relecture n'entre dans les images (ignore_hub), mêmes ports d'une
+#    relecture à l'autre (pick_ports), dernière image de chaque service gardée sur la VM (cache_images).
 #      1. fichier compose → docker compose up -d --build (projet $COMPOSE_PROJECT_NAME; ports publiés et noms fixes retirés)
 #      2. Dockerfile      → docker build, puis le conteneur
 #      3. sinon           → conteneur générique node:22-alpine (mêmes règles que ci-dessous), écoute 0.0.0.0:8080
@@ -76,9 +78,76 @@ docker_down() {
   [[ -n "$ids" ]] && to 60 docker rm -f -v $ids >/dev/null 2>&1
   for x in $(to 30 docker network ls -q --filter "label=com.docker.compose.project=$project" 2>/dev/null); do to 30 docker network rm "$x" >/dev/null 2>&1; done
   for x in $(to 30 docker volume ls -q --filter "label=com.docker.compose.project=$project" 2>/dev/null); do to 30 docker volume rm -f "$x" >/dev/null 2>&1; done
-  for x in $( { to 30 docker image ls -q --filter "label=syshub.owner=$owner"; to 30 docker image ls -q --filter "label=com.docker.compose.project=$project"; } 2>/dev/null | sort -u); do
-    to 60 docker image rm -f "$x" >/dev/null 2>&1; done
+  local n
+  while read -r x n; do                                    # l'image gardée en cache (syshub-cache/…) reste, pas les noms de cette pile
+    case "$n" in ''|syshub-cache/*) ;; '<none>:<none>') to 60 docker image rm -f "$x" >/dev/null 2>&1 ;; *) to 60 docker image rm -f "$n" >/dev/null 2>&1 ;; esac
+  done < <( { to 30 docker image ls --filter "label=syshub.owner=$owner" --format '{{.ID}} {{.Repository}}:{{.Tag}}'
+              to 30 docker image ls --filter "label=com.docker.compose.project=$project" --format '{{.ID}} {{.Repository}}:{{.Tag}}'; } 2>/dev/null | sort -u)
+  to 60 docker image prune -f --filter "label=syshub.app" >/dev/null 2>&1   # l'image en cache d'avant, remplacée par celle-ci
   return 0
+}
+
+# ───── construire vite: réutiliser d'une relecture à l'autre ce qui n'a pas changé ─────
+slug() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-' | sed 's/^-*//; s/-*$//' | cut -c1-80; }
+
+# Dossiers du hub et lien .git de la copie de travail: jamais dans une image. Ils changent à chaque relecture (journaux,
+# ports, secret), et le moindre « COPY . . » refaisait alors toute la construction du front, même à code identique (et y
+# laissait le secret de la relecture). Ajoutés au .dockerignore de cette copie, jetée ensuite; celui propre au Dockerfile
+# l'emporte s'il existe. Seulement pour nos copies de travail (ce dépôt, les dépôts liés).
+ours() { local v; [[ "$1" == "$(pwd -P)" ]] && return 0; for v in "${!HUB_REPO_@}"; do [[ -n "${!v}" && "$(cd "${!v}" 2>/dev/null && pwd -P)" == "$1" ]] && return 0; done; return 1; }
+ignore_in() {   # $1 = contexte de construction, $2 = Dockerfile
+  local ctx df f x
+  ctx=$(cd "$1" 2>/dev/null && pwd -P) || return 0; ours "$ctx" || return 0
+  df="$2"; [[ "$df" == /* ]] || df="$ctx/$df"
+  f="$ctx/.dockerignore"; [[ -f "$df.dockerignore" ]] && f="$df.dockerignore"
+  [[ -f "$f" && -n "$(tail -c 1 "$f")" ]] && printf '\n' >>"$f"
+  for x in .hub .git; do grep -qxF -- "$x" "$f" 2>/dev/null || printf '%s\n' "$x" >>"$f"; done
+}
+ignore_hub() {  # $1 = fichier compose (JSON): chaque service construit
+  local ctx df
+  while IFS=$'\t' read -r ctx df; do ignore_in "$ctx" "$df"; done \
+    < <(jq -r '(.services // {})[] | .build | select(. != null) | if type == "string" then {context: .} else . end | [(.context // "."), (.dockerfile // "Dockerfile")] | @tsv' "$1" 2>/dev/null)
+}
+
+# Dernière image construite de chaque service, gardée sous un nom fixe (syshub-cache/<projet>-<service>:last): ses couches
+# restent dépaquetées sur la VM, et la prochaine construction du même code ne les dépaquète pas à nouveau (plus d'une minute
+# pour une grosse image). Remplacée à chaque construction; le nettoyeur de la VM les retire si son disque se remplit.
+cache_images() {
+  local n svc
+  while IFS= read -r n; do
+    [[ "$n" == "hub-$owner-"* ]] || continue               # hub-<run>-<service>:latest (compose), hub-<run>-<app>:preview (Dockerfile)
+    svc=${n#"hub-$owner-"}; svc=${svc%:*}; to 60 docker tag "$n" "syshub-cache/$(slug "${HUB_PROJECT:-projet}-$svc"):last" >/dev/null 2>&1
+  done < <(to 60 docker image ls --filter "label=syshub.owner=$owner" --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | sort -u)
+}
+
+# Ports publiés sur la VM: les mêmes d'une relecture à l'autre du projet. Un front contient souvent l'adresse de l'API (port
+# compris): avec un port au hasard, il se reconstruisait à chaque relecture, même sans changement de code. Lot k: pour chaque
+# service, un port tiré du nom du projet, du service et de k (20000 à 29999). Le 1er lot dont tous les ports sont libres
+# sert, réservé tant que cette application tourne (deux relectures lancées en même temps d'ici ont chacune le leur).
+slot=-1; pmap='{}'
+pick_ports() {
+  local used k p svc ok m f="${HUB_HOME:-$HOME/hub}/docker/ports"
+  used=$(to 60 docker ps --format '{{.Ports}}' 2>/dev/null | grep -oE ':[0-9]+->' | tr -dc '0-9\n'); mkdir -p "$f" 2>/dev/null
+  for (( k = slot + 1; k < 50; k++ )); do
+    ok=1; m='{}'
+    while IFS= read -r svc; do
+      p=$(( 20000 + $(printf '%s/%s/%s' "${HUB_PROJECT:-}" "$svc" "$k" | cksum | cut -d' ' -f1) % 10000 ))
+      grep -qx "$p" <<<"$used" && { ok=0; break; }
+      used+=$'\n'"$p"; m=$(jq -c --arg s "$svc" --argjson p "$p" '. + {($s): $p}' <<<"$m")
+    done < <(jq -r '.[]' <<<"$PUB")
+    (( ok )) || continue
+    if command -v flock >/dev/null 2>&1; then
+      { : >>"$f/$(slug "${HUB_PROJECT:-projet}")-$k.lock"; } 2>/dev/null || continue
+      exec 8>>"$f/$(slug "${HUB_PROJECT:-projet}")-$k.lock"; flock -n 8 || continue
+    fi
+    slot=$k; pmap=$m; return 0
+  done
+  # aucun lot libre: des ports au hasard, dans la plage de Docker
+  m='{}'; for svc in $(jq -r '.[]' <<<"$PUB"); do
+    for _ in 1 2 3 4 5 6 7 8 9 10; do p=$(( 32768 + (RANDOM * 32768 + RANDOM) % 28000 )); grep -qx "$p" <<<"$used" || break; done
+    used+=$'\n'"$p"; m=$(jq -c --arg s "$svc" --argjson p "$p" '. + {($s): $p}' <<<"$m")
+  done
+  slot=50; pmap=$m
 }
 
 # Où joindre l'application: chaque port TCP exposé des conteneurs donnés, le plus probable d'abord (service dont le compose
@@ -115,8 +184,10 @@ docker_image() {
   local image="hub-$owner-$app:preview" exp env=()
   how="Dockerfile"
   step "Construction de l'image (Dockerfile) sur la VM Docker… cela peut prendre quelques minutes"
+  ignore_in "$PWD" Dockerfile
   to 1800 docker build -t "$image" --label "syshub.owner=$owner" --label "syshub.app=$app" . >.hub/preview-docker.log 2>&1 \
     || fail "construction de l'image impossible : $(last .hub/preview-docker.log)"
+  cache_images
   exp=$(to 60 docker image inspect -f '{{json .Config.ExposedPorts}}' "$image" 2>/dev/null)
   [[ -z "$exp" || "$exp" == null || "$exp" == '{}' ]] && env=(-e PORT=8080 --expose 8080)     # rien d'exposé: 8080, annoncé par $PORT
   step "Démarrage du conteneur…"
@@ -148,8 +219,10 @@ docker_compose() {
   jq --arg o "$owner" --arg a "$app" --arg b "${HUB_BRANCH:-oui}" "$COMPOSE_CLEAN" \
     .hub/preview-compose.src.json >.hub/preview-compose.json 2>>.hub/preview-docker.log || fail "fichier $cf : adaptation impossible pour la VM partagée"
   step "Construction et démarrage des services (docker compose) sur la VM Docker… cela peut prendre quelques minutes"
+  ignore_hub .hub/preview-compose.json
   to 1800 docker compose -p "$project" -f .hub/preview-compose.json --project-directory "$PWD" up -d --build >>.hub/preview-docker.log 2>&1 \
-    || fail "docker compose up a échoué : $(last .hub/preview-docker.log)"
+    || { cache_images; fail "docker compose up a échoué : $(last .hub/preview-docker.log)"; }
+  cache_images
   ids=$(to 60 docker ps -q --filter "label=com.docker.compose.project=$project" 2>/dev/null)
   [[ -n "$ids" ]] || fail "docker compose n'a démarré aucun service"
   # shellcheck disable=SC2086
@@ -165,7 +238,7 @@ docker_compose() {
 upname() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9' '_'; }
 STACK_URL=""
 docker_stack() {
-  local rf="$1" ids used p svc pmap='{}' open
+  local rf="$1" ids p svc open
   how="recette de relecture du projet (Brains)"
   [[ "${HUB_DOCKER_ADDR:-}" =~ ^[A-Za-z0-9.-]{1,253}$ ]] || fail "adresse de la VM Docker inconnue sur cette machine : redonne-lui l'accès (Infrastructure → VM Docker)"
   step "Lecture de la recette de relecture du projet (Brains)…"
@@ -178,21 +251,26 @@ docker_stack() {
     || fail "recette de relecture illisible : $(last .hub/preview-docker.log)"
   PUB=$(jq -c '[(.services // {}) | to_entries[] | select((.value.ports // []) | length > 0) | .key]' .hub/preview-stack.json 2>/dev/null || echo '[]')
   [[ "$PUB" != '[]' ]] || fail "la recette de relecture ne publie aucun service : ajoute « ports » au front et à l'API"
-  # un port libre de la VM par service publié (ceux déjà publiés par d'autres piles évités), dans la plage de Docker
-  used=$(to 60 docker ps --format '{{.Ports}}' 2>/dev/null | grep -oE ':[0-9]+->' | tr -dc '0-9\n')
-  for svc in $(jq -r '.[]' <<<"$PUB"); do
-    for _ in 1 2 3 4 5 6 7 8 9 10; do p=$(( 32768 + (RANDOM * 32768 + RANDOM) % 28000 )); grep -qx "$p" <<<"$used" || break; done
-    used+=$'\n'"$p"; export "HUB_PORT_$(upname "$svc")=$p"; pmap=$(jq -c --arg s "$svc" --argjson p "$p" '. + {($s): $p}' <<<"$pmap")
+  local try k
+  for try in 1 2 3; do
+    pick_ports
+    while IFS=$'\t' read -r svc p; do export "HUB_PORT_$(upname "$svc")=$p"; done < <(jq -r 'to_entries[] | "\(.key)\t\(.value)"' <<<"$pmap")
+    to 120 docker compose -f "$rf" --project-directory "$PWD" config --format json >.hub/preview-compose.src.json 2>>.hub/preview-docker.log \
+      || fail "recette de relecture : $(last .hub/preview-docker.log)"
+    # mêmes règles que pour un fichier compose (VM partagée), puis le premier port de chaque service publié sur son port
+    jq --arg o "$owner" --arg a "$app" --arg b "${HUB_BRANCH:-oui}" --argjson P "$pmap" --slurpfile src .hub/preview-compose.src.json "$COMPOSE_CLEAN"'
+      | .services |= with_entries(if $P[.key] then .value.ports = [{mode: "ingress", target: ($src[0].services[.key].ports[0].target), published: ($P[.key] | tostring), protocol: "tcp"}] else . end)' \
+      .hub/preview-compose.src.json >.hub/preview-compose.json 2>>.hub/preview-docker.log || fail "recette de relecture : adaptation impossible pour la VM partagée"
+    ignore_hub .hub/preview-compose.json
+    (( try == 1 )) && step "Construction et démarrage de l'application complète (recette de relecture) sur la VM Docker… cela peut prendre plusieurs minutes"
+    if to 1800 docker compose -p "$project" -f .hub/preview-compose.json --project-directory "$PWD" up -d --build >>.hub/preview-docker.log 2>&1; then cache_images; break; fi
+    cache_images
+    # port pris entre le choix et le démarrage (autre machine, conteneur d'un agent): un autre lot, sans reconstruire l'API
+    if (( try < 3 )) && tail -n 40 .hub/preview-docker.log | grep -qE 'port is already allocated|address already in use'; then
+      say "Un port choisi vient d'être pris sur la VM : nouvel essai avec d'autres ports."; continue
+    fi
+    fail "docker compose up a échoué : $(last .hub/preview-docker.log)"
   done
-  to 120 docker compose -f "$rf" --project-directory "$PWD" config --format json >.hub/preview-compose.src.json 2>.hub/preview-docker.log \
-    || fail "recette de relecture : $(last .hub/preview-docker.log)"
-  # mêmes règles que pour un fichier compose (VM partagée), puis le premier port de chaque service publié sur son port
-  jq --arg o "$owner" --arg a "$app" --arg b "${HUB_BRANCH:-oui}" --argjson P "$pmap" --slurpfile src .hub/preview-compose.src.json "$COMPOSE_CLEAN"'
-    | .services |= with_entries(if $P[.key] then .value.ports = [{mode: "ingress", target: ($src[0].services[.key].ports[0].target), published: ($P[.key] | tostring), protocol: "tcp"}] else . end)' \
-    .hub/preview-compose.src.json >.hub/preview-compose.json 2>>.hub/preview-docker.log || fail "recette de relecture : adaptation impossible pour la VM partagée"
-  step "Construction et démarrage de l'application complète (recette de relecture) sur la VM Docker… cela peut prendre plusieurs minutes"
-  to 1800 docker compose -p "$project" -f .hub/preview-compose.json --project-directory "$PWD" up -d --build >>.hub/preview-docker.log 2>&1 \
-    || fail "docker compose up a échoué : $(last .hub/preview-docker.log)"
   ids=$(to 60 docker ps -q --filter "label=com.docker.compose.project=$project" 2>/dev/null)
   [[ -n "$ids" ]] || fail "la recette de relecture n'a démarré aucun service"
   # shellcheck disable=SC2086

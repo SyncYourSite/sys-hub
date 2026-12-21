@@ -132,12 +132,15 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
   reste lisible.
 - **Recette de relecture d'un projet** : le fichier `projects/<projet>/review.compose.yaml` des Brains décrit l'application
   complète (front, API des dépôts liés, base, données de démo). Quand le hub lance l'application de la branche pour une
-  relecture, il s'en sert : chaque service qui a `ports` est publié sur l'adresse de la VM Docker, sur un port choisi pour
-  cette relecture, et le fichier reçoit `HUB_DOCKER_ADDR`, `HUB_PORT_<SERVICE>`, `HUB_REPO_<DÉPÔT>` (dépôts liés compris)
+  relecture, il s'en sert : chaque service qui a `ports` est publié sur l'adresse de la VM Docker, sur un port qui reste
+  le même d'une relecture à l'autre du projet, et le fichier reçoit `HUB_DOCKER_ADDR`, `HUB_PORT_<SERVICE>`, `HUB_REPO_<DÉPÔT>` (dépôts liés compris)
   et `HUB_SECRET`, par exemple `NEXT_PUBLIC_API_BASE_URL: http://${HUB_DOCKER_ADDR}:${HUB_PORT_API}/api`.
   `x-hub-open: <service>` dit quel service ouvrir. Tout est supprimé de la VM quand la relecture est décidée.
   Jamais `HUB_SECRET` dans `build.args` : il change à chaque relecture, et Docker reconstruirait toute l'image à chaque
   fois (une valeur fixe là, la vraie dans `environment`). Le hub prévient quand une recette enregistrée le fait.
+  Ce qui n'a pas changé n'est pas reconstruit d'une relecture à l'autre (ports stables, dernière image de chaque service
+  gardée sur la VM, cache de construction gardé 7 jours tant que le disque a de la place) : un front ne se reconstruit
+  que si son code change.
 - **Ton Mac comme serveur iOS** : un guide en 5 étapes ajoute ton Mac avec les capacités `build` et `ios`, pour que les
   agents compilent avec Xcode et pilotent le Simulateur iOS.
 

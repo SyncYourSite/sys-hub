@@ -127,12 +127,14 @@ forced command carries the orders, and a single journal records everything.
   (docker compose), refreshed every 3 s. After a failure it stays readable.
 - **A project's review recipe**: the Brains file `projects/<project>/review.compose.yaml` describes the whole application
   (front end, API from linked repositories, database, demo data). When the hub starts the branch's application for a
-  review, it uses it: every service with `ports` is published on the Docker VM's address, on a port picked for that
-  review, and the file gets `HUB_DOCKER_ADDR`, `HUB_PORT_<SERVICE>`, `HUB_REPO_<REPOSITORY>` (linked ones included) and
+  review, it uses it: every service with `ports` is published on the Docker VM's address, on a port that stays the same
+  from one review of the project to the next, and the file gets `HUB_DOCKER_ADDR`, `HUB_PORT_<SERVICE>`, `HUB_REPO_<REPOSITORY>` (linked ones included) and
   `HUB_SECRET`, for example `NEXT_PUBLIC_API_BASE_URL: http://${HUB_DOCKER_ADDR}:${HUB_PORT_API}/api`.
   `x-hub-open: <service>` says which service to open. Everything is removed from the VM once the review is decided.
   Keep `HUB_SECRET` out of `build.args`: it changes at every review, so Docker would rebuild the whole image each time
   (use a fixed value there, the real one in `environment`). The hub warns when a saved recipe does it.
+  Unchanged parts are not rebuilt from one review to the next (stable ports, last image of each service kept on the VM,
+  build cache kept 7 days while the disk has room); a front end needs a rebuild only when its own code changes.
 - **Your Mac as an iOS worker**: a 5-step guide adds your Mac with the `build` and `ios` capabilities, so agents can build
   with Xcode and drive the iOS Simulator.
 
