@@ -118,6 +118,8 @@ forced command carries the orders, and a single journal records everything.
   end, API, database…) and gives its address in `.hub/review.json` (`"app": "http://<VM>:<port>"`), the review opens
   that one, rebuilding nothing, as long as the code has not changed since the test and it answers. Otherwise the hub
   starts the branch's application as before.
+- **Live build log**: the review app's console and the review's « Application à tester » card show its build output
+  (docker compose), refreshed every 3 s. After a failure it stays readable.
 - **A project's review recipe**: the Brains file `projects/<project>/review.compose.yaml` describes the whole application
   (front end, API from linked repositories, database, demo data). When the hub starts the branch's application for a
   review, it uses it: every service with `ports` is published on the Docker VM's address, on a port picked for that

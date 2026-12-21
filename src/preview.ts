@@ -139,6 +139,9 @@ function withKey(open: string, key: string): string {
   return `${path}${path.includes('?') ? '&' : '?'}${KEY_PARAM}=${key}${hash}`;
 }
 
+/** Les journaux qu'écrit le script de l'application: construction Docker, ou installation puis application (machine). */
+const LOG_FILES = ['preview-docker.log', 'preview-install.log', 'preview.log'];
+
 export class PreviewService extends EventEmitter {
   private live = new Map<string, Live>();
   private guides = new Map<string, ReviewGuide | null>();
@@ -146,6 +149,9 @@ export class PreviewService extends EventEmitter {
   private guideRuns = new Map<string, string>();
   /** Par workflow: la dernière application laissée en marche par un agent (guide « app »), notée dès la fin de son run. */
   private apps = new Map<string, { runId: string; app: string; from?: string }>();
+  /** Journaux de construction des applications arrêtées, lus juste avant le nettoyage de leur espace de travail (qui les
+   *  efface): « run/fichier » → texte. Les derniers seulement, en mémoire. */
+  private ended = new Map<string, string>();
   /** Application d'un run « preview » qui tourne dans un conteneur de la VM Docker: les requêtes y vont par docker-http. */
   private dock = new Map<string, DockTarget>();
   private o: { db: Db; runs: RunManager; openBrowser: boolean; log: (m: string) => void; observer?: RelayObserver; dockerHttp?: DockerHttp; plan?: PlanOf; relays?: Relays;
@@ -189,7 +195,7 @@ export class PreviewService extends EventEmitter {
     if ((!g || g.state !== 'pending') && ACTIVE.includes(r.state)) { if (r.state === 'running') void this.o.runs.cancel(r.id).catch(() => {}); return; }
     if (!g) {                                                    // relancée depuis, et finie: son relais et son espace de travail sont rangés
       for (const c of this.live.values()) if (c.info.runId === r.id) { c.server?.close(); c.server = undefined; }
-      this.dock.delete(r.id); void this.o.runs.cleanup(r.id).catch(() => {});
+      this.dock.delete(r.id); void this.keepLogs(r.id).then(() => this.o.runs.cleanup(r.id)).catch(() => {});
       return;
     }
     let cur = this.live.get(g.id);
@@ -205,7 +211,7 @@ export class PreviewService extends EventEmitter {
       cur.server?.close(); cur.server = undefined; this.dock.delete(r.id);
       cur.info = { ...cur.info, state: endState(g.state === 'pending', r), url: undefined, step: undefined, note: plainNote(r.note ?? r.result_text) ?? (r.state === 'done' ? undefined : 'voir le journal de la machine (Activité)') };
       this.emit('change', g.id);
-      void this.o.runs.cleanup(r.id).catch(() => {});
+      void this.keepLogs(r.id).then(() => this.o.runs.cleanup(r.id)).catch(() => {});
     }
   }
 
@@ -526,6 +532,19 @@ export class PreviewService extends EventEmitter {
     return { gateId, runId: g.preview_run, state: r && ACTIVE.includes(r.state) ? 'starting' : endState(g.state === 'pending', r), note: plainNote(r?.note) ?? undefined,
       ...(r ? this.placeOf(r) : {}), ...(r?.state === 'pending' ? { step: waiting(r) } : {}) };
   }
+
+  /** Les journaux de construction d'une application qui s'arrête, gardés avant que son espace de travail soit nettoyé: la
+   *  raison d'un échec reste lisible dans la relecture et la console. */
+  private async keepLogs(runId: string) {
+    for (const f of LOG_FILES) {
+      const t = await this.o.runs.artifact(runId, f).catch(() => null);
+      if (t === null) continue;
+      this.ended.set(`${runId}/${f}`, t);
+      while (this.ended.size > 40) this.ended.delete(this.ended.keys().next().value!);
+    }
+  }
+  /** Le journal gardé d'une application arrêtée (null: aucun). */
+  endedLog(runId: string, file: string): string | null { return this.ended.get(`${runId}/${file}`) ?? null; }
 
   /** Après un redémarrage du hub: les aperçus encore en marche retrouvent leur relais. */
   recover() {

@@ -3,6 +3,7 @@
 // Tout est construit avec h() (textContent): rien de ce que dit un agent n'est interprété comme du HTML.
 import { S, h, fill, api, toast, draft, imagePicker, thumbs, pasteHint, pendingImages } from './core.js';
 import { feedOf, imagesReady, sendOnce, isSending, lockWhileSending } from './blocks.js';
+import { buildLog, isAppRun } from './buildlog.js';
 
 const ACTIVE = ['running', 'starting', 'pending'];
 const NAMES = { Edit: 'Update', MultiEdit: 'Update', Write: 'Write', Read: 'Read', Bash: 'Bash', Grep: 'Search', Glob: 'Search', TodoWrite: 'Update Todos', WebFetch: 'Fetch', WebSearch: 'Web Search', NotebookEdit: 'Update', LS: 'List' };
@@ -252,7 +253,9 @@ export function renderConsole(el, chain, opts = {}) {
   } else ctx.from = undefined;
   const body = nodes.length ? nodes.map((n) => (focus && n.t === 'turn' ? h('div', { class: 'cc-turn' }, h('div', { class: 'cc-who', text: `Sous-agent ${agentLabel(focus)} : sa mission` }), h('div', { class: 'cc-prompt' }, h('span', { class: 'cc-gt', text: '>' }), h('div', { text: n.run.prompt }))) : nodeEl(n, ctx)))
     : h('div', { class: 'hint', text: 'en attente de la première sortie…' });
-  fill(el, body);
+  // l'application de test d'une relecture: son journal de construction, en direct, sous ses étapes
+  const app = !focus && chain.find((r) => r.preview || isAppRun(r.id));
+  fill(el, body, app ? buildLog(app.id, { max: ctx.compact ? 14 : 400 }) : null);
   if (ctx.pinned && !ctx.keep) el.scrollTop = el.scrollHeight;
   return tree;
 }

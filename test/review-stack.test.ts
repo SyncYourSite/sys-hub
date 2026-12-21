@@ -119,6 +119,32 @@ services:
     } finally { server.closeAllConnections(); await new Promise(r => server.close(r)); await t.close(); }
   });
 
+  it('construction en échec: son journal reste lisible (relecture, console) après le nettoyage de son espace de travail', async () => {
+    const t = makeHub({ nodes: NODES });
+    const server = createServerFor(t.hub); await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      grantDocker(t, 'qa1');
+      const p = join(t.sb.brains, 'projects', 'demo'); mkdirSync(p, { recursive: true });
+      writeFileSync(join(p, 'team.yml'), 'hosts: [{ node: vm, mode: test-host }]\n'); t.hub.forgetConf('demo');
+      writeFileSync(join(p, 'review.compose.yaml'), 'services:\n  front:\n    build: { context: "${HUB_REPO_DEMO}" }\n    ports: ["3000"]\n');
+      mkdirSync(t.sb.stubState, { recursive: true });
+      writeFileSync(join(t.sb.stubState, 'docker.json'), JSON.stringify({ ...dockerState(t), composeFail: true }));
+      const pr = await t.hub.engine.start(flow, 'Page des factures');
+      const g = await waitFor(() => t.hub.db.get<{ id: string; preview_run: string | null }>(`SELECT id, preview_run FROM gates WHERE pipeline_run_id=? AND state='pending'`, pr), 40_000, 'porte de relecture');
+      const info = await waitFor(() => { const i = t.hub.previews.info(g.id); return i?.state === 'failed' && i; }, 60_000, 'échec de la construction');
+      assert.match(info.note ?? '', /docker compose up a échoué/);
+      const run = info.runId; assert.ok(run, 'le run de l\'application');
+      // son espace de travail est nettoyé (le journal n'y est plus)...
+      await waitFor(async () => (await t.hub.runs.artifact(run, 'preview-docker.log')) === null || null, 20_000, 'espace de travail nettoyé');
+      // ...mais la page le lit encore: gardé par le hub juste avant le nettoyage
+      const r = await fetch(`${base}/api/runs/${run}/artifacts/preview-docker.log`);
+      assert.equal(r.status, 200);
+      assert.match(((await r.json()) as { text: string }).text, /compose up: échec simulé/);
+      await t.hub.engine.cancel(pr).catch(() => {});
+    } finally { server.closeAllConnections(); await new Promise((r) => server.close(r)); await t.close(); }
+  });
+
   it('recette qui ne publie rien: la relecture dit quoi corriger', async () => {
     const t = makeHub({ nodes: NODES });
     try {

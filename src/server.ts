@@ -26,7 +26,7 @@ import { OBS_PREFIX } from './obsidian.ts';
 
 const WEB = join(fileURLToPath(new URL('..', import.meta.url)), 'web');
 const STATIC: Record<string, string> = { '/': 'index.html', '/index.html': 'index.html', '/style.css': 'style.css', '/ui.css': 'ui.css', '/cockpit.css': 'cockpit.css' };
-for (const m of ['app', 'core', 'blocks', 'canvas', 'drawer', 'pages', 'console', 'notify', 'flow', 'story', 'infra', 'agents', 'projects', 'workflows', 'claude', 'vsweb', 'github', 'bot', 'brains', 'plane', 'docker', 'shell', 'team', 'cockpit', 'tasks', 'gitview', 'settings', 'preview', 'observer', 'apps', 'containers', 'nodeedit']) STATIC[`/${m}.js`] = `${m}.js`;
+for (const m of ['app', 'core', 'blocks', 'canvas', 'drawer', 'pages', 'console', 'buildlog', 'notify', 'flow', 'story', 'infra', 'agents', 'projects', 'workflows', 'claude', 'vsweb', 'github', 'bot', 'brains', 'plane', 'docker', 'shell', 'team', 'cockpit', 'tasks', 'gitview', 'settings', 'preview', 'observer', 'apps', 'containers', 'nodeedit']) STATIC[`/${m}.js`] = `${m}.js`;
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
 const SEC = {
   'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
@@ -251,7 +251,7 @@ export function createServerFor(hub: Hub): Server {
         if (m === 'GET' && !c) return send(res, 200, detail(r));
         if (m === 'GET' && c === 'feed') return send(res, 200, runs.feed(b, Number(url.searchParams.get('after') ?? 0)));
         if (m === 'GET' && c === 'chain') return send(res, 200, runs.chain(b).map(id => chainEntry(runs.get(id)!)));
-        if (m === 'GET' && c === 'artifacts' && d) { if (!/^[a-z0-9][a-z0-9._-]*$/.test(d)) throw bad('nom invalide'); const t = await runs.artifact(b, d); if (t === null) throw new HttpError(404, 'artefact absent'); return send(res, 200, { name: d, text: t }); }
+        if (m === 'GET' && c === 'artifacts' && d) { if (!/^[a-z0-9][a-z0-9._-]*$/.test(d)) throw bad('nom invalide'); const t = await runs.artifact(b, d) ?? hub.previews.endedLog(b, d); if (t === null) throw new HttpError(404, 'artefact absent'); return send(res, 200, { name: d, text: t }); }
         if (c === 'browser' && m === 'POST') return send(res, 200, await hub.browsers.open(b, req.headers.host));   // visionneuse en direct (port relayé)
         if (c === 'browser' && m === 'DELETE') { await hub.browsers.stopBrowser(b); return send(res, 200, { ok: true }); }
         if (m === 'POST') {

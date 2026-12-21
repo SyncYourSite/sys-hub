@@ -3,6 +3,7 @@
 // là et dit où elle en est: rien à lancer (et quoi régler), démarrage (étape en cours), prête (son lien), échec (la raison).
 import { h, act, api, S, copyText, reducedMotion } from './core.js';
 import { icon } from './flow.js';
+import { buildLog } from './buildlog.js';
 
 // pourquoi il n'y a pas d'application, en mots simples; ask: un réglage du projet manque (bouton vers les réglages)
 const NONE = {
@@ -73,10 +74,11 @@ export function previewBlock(g, rerender) {
   } else if (st === 'starting') {
     body.append(h('p', { class: 'rva-step' }, h('span', { class: 'rva-spin', 'aria-hidden': 'true' }), pv.step || 'L\'application de la branche démarre…'),
       whereLine(pv),
-      h('p', { class: 'hint', text: pv.where === 'docker' ? 'Le lien apparaît ici dès qu\'elle répond. Construire une image peut prendre quelques minutes.' : 'Le lien apparaît ici dès qu\'elle répond.' }));
+      h('p', { class: 'hint', text: pv.where === 'docker' ? 'Le lien apparaît ici dès qu\'elle répond. Construire une image peut prendre quelques minutes.' : 'Le lien apparaît ici dès qu\'elle répond.' }),
+      pv.runId ? buildLog(pv.runId, { max: 60, open: false, where: 'review' }) : null);
   } else if (st === 'failed') {
     body.append(h('p', { class: 'rva-why' }, h('b', { text: 'Échec : ' }), pv.note || 'raison inconnue (voir le journal de la machine, page Activité).'),
-      whereLine(pv), h('div', { class: 'rva-acts' }, restart(g, rerender, 'Relancer l\'application')));
+      whereLine(pv), pv.runId ? buildLog(pv.runId, { max: 60, open: true, where: 'review' }) : null, h('div', { class: 'rva-acts' }, restart(g, rerender, 'Relancer l\'application')));
   } else if (st === 'stopped') {
     body.append(h('p', { class: 'muted', text: open ? 'L\'application est arrêtée.' : 'Application arrêtée : la relecture est décidée.' }));
     if (open) body.append(h('div', { class: 'rva-acts' }, restart(g, rerender, 'Relancer l\'application')));

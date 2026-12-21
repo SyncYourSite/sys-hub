@@ -122,6 +122,9 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
   (front, API, base…) et donne son adresse dans `.hub/review.json` (`"app": "http://<VM>:<port>"`), la relecture ouvre
   celle-là, sans rien reconstruire, si le code n'a pas changé depuis le test et si elle répond. Sinon le hub lance
   l'application de la branche comme avant.
+- **Journal de construction en direct** : la console de l'application de test et la carte « Application à tester » de
+  la relecture montrent la sortie de sa construction (docker compose), à jour toutes les 3 s. Après un échec, elle
+  reste lisible.
 - **Recette de relecture d'un projet** : le fichier `projects/<projet>/review.compose.yaml` des Brains décrit l'application
   complète (front, API des dépôts liés, base, données de démo). Quand le hub lance l'application de la branche pour une
   relecture, il s'en sert : chaque service qui a `ports` est publié sur l'adresse de la VM Docker, sur un port choisi pour
