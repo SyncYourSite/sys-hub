@@ -76,6 +76,7 @@ async function show(targetId) {
     await send('Page.enable', {}, sessionId);
     if (clients.size) await startCast();
     broadcast('page', info());
+    await retitle(null, sessionId);            // page déjà chargée avant l'attache: aucun événement de chargement ne viendra
   } catch (e) { log('attache impossible', e.message); }
 }
 const startCast = () => cur && send('Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: W, maxHeight: H, everyNthFrame: 1 }, cur.sessionId).catch(() => {});

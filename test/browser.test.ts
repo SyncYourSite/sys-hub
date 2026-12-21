@@ -195,18 +195,22 @@ describe('navigateur de test (VM Docker, faux docker)', () => {
       assert.equal((await fetch(`${base}/?t=${'00'.repeat(24)}`)).status, 403, 'mauvais jeton');
       assert.equal((await fetch(`${base}/input?t=${tok}`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: '{}' })).status, 415);
       const page = await (await fetch(`${base}/?t=${tok}`)).text(); assert.match(page, /Navigateur de test/);
-      // l'« agent » ouvre une page (comme Playwright MCP) → une image arrive dans le flux de la visionneuse
+      // le flux est lu en continu, à côté: une lecture attendrait sinon le prochain événement (page fixe: plus aucun)
       const ac = new AbortController(); const res = await fetch(`${base}/events?t=${tok}`, { signal: ac.signal });
       const rd = res.body!.getReader(); let buf = '';
+      void (async () => { for (;;) { const { value, done } = await rd.read(); if (done) return; buf += Buffer.from(value!).toString(); } })().catch(() => {});
+      const frames = () => [...buf.matchAll(/event: frame\ndata: \{"d":"(\/9j\/[^"]*)"/g)].map(m => m[1]!);
       await fetch(`${base}/input?t=${tok}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ t: 'nav', url: 'about:blank' }) });
+      await waitFor(() => frames().length > 0, 30_000, 'première image (page vide)');
+      const blank = new Set(frames());
+      // l'« agent » ouvre une page (comme Playwright MCP) → son adresse et son image arrivent dans le flux de la visionneuse,
+      // dans l'ordre que Chromium choisit (une page chargée vite peut être dessinée avant que son adresse ne soit annoncée)
       const ws = (await (await fetch(`http://127.0.0.1:${cdp}/json/version`)).json()).webSocketDebuggerUrl as string;
       const sock = new WebSocket(ws); await new Promise(r => { sock.onopen = r; });
       sock.send(JSON.stringify({ id: 1, method: 'Target.createTarget', params: { url: 'data:text/html,<title>Page de test</title><h1 style="font-size:80px">Bonjour</h1>' } }));
-      const deadline = Date.now() + 15_000;
-      const seen = () => { const i = buf.indexOf('event: page\ndata: {"url":"data:text/html'); return i >= 0 && buf.indexOf('event: frame\ndata: {"d":"/9j/', i) > i; };
-      while (!seen() && Date.now() < deadline) { const { value, done } = await rd.read(); if (done) break; buf += Buffer.from(value!).toString(); }
+      await waitFor(() => buf.includes('event: page\ndata: {"url":"data:text/html'), 30_000, 'la visionneuse suit le nouvel onglet');
+      await waitFor(() => frames().some(f => !blank.has(f)), 30_000, 'et envoie son image (JPEG)');
       sock.close(); ac.abort();
-      assert.ok(seen(), 'la visionneuse suit le nouvel onglet et envoie son image (JPEG)');
       await waitFor(async () => (await (await fetch(`${base}/state?t=${tok}`)).json()).title === 'Page de test', 10_000, 'titre de la page relu au chargement');
     } finally { v.kill('SIGTERM'); await sleep(300); }
   });
