@@ -383,6 +383,7 @@ Le hub construit et lance lui-même l'application de la branche : c'est la pile 
 - Son adresse, la même que pour la personne : \`docker compose -p ${k} port <service> <port>\` donne le port publié sur la VM ($HUB_DOCKER_ADDR). Ou relie ton navigateur au réseau de la pile (\`docker network connect ${k}_default <ton navigateur>\`) et ouvre \`http://<service>:<port>\`.
 - Ne l'arrête pas, ne la reconstruis pas, ne la modifie pas : le hub l'arrête quand la relecture est décidée.
 - Ne mets pas son adresse dans « app » de \`.hub/review.json\` : le hub la connaît déjà (« summary » et « open » restent utiles).
+- Une autre pile de l'application qui tourne encore (celle d'un test précédent, par exemple) n'a pas le dernier code : ne la répare pas et n'y applique pas de correctif à la main (de longues minutes pour rien), teste celle du hub.
 - Si elle ne démarre pas, dis-le dans ton résultat avec la fin de \`docker compose -p ${k} logs\` : c'est un défaut à corriger.`;
 }
 const PREVIEW_WHY = {

@@ -112,7 +112,16 @@ services:
       assert.equal(onRemote(), readFileSync(f, 'utf8').trim(), 'sur le dépôt des Brains, où les machines la prennent');
       assert.match(g(remote, 'log', '-1', '--format=%s', 'main'), /recette de relecture du projet demo/);
       assert.equal((await (await fetch(base)).json() as any).text, readFileSync(f, 'utf8'));
+      assert.deepEqual(saved.b.warnings, [], 'rien à signaler');
       const again = await put(good); assert.equal(again.s, 200); assert.equal(again.b.changed, false, 'même texte: rien à publier'); assert.equal(again.b.publish.error, undefined);
+      // HUB_SECRET dans « args »: enregistrée quand même, mais le hub dit que chaque relecture reconstruira toute l'image
+      const slow = 'x-hub-open: front\nservices:\n  api:\n    build: { context: ., args: { DATABASE_URL: "mysql://app:${HUB_SECRET}@db/x" } }\n'
+        + '    environment: { DATABASE_URL: "mysql://app:${HUB_SECRET}@db/x" }\n  front:\n    build: { context: ., args: ["API=http://${HUB_DOCKER_ADDR}:${HUB_PORT_API}"] }\n    ports: ["80"]';
+      const warned = await put(slow); assert.equal(warned.s, 200); assert.equal(warned.b.changed, true);
+      assert.equal(warned.b.warnings.length, 1, 'seule l\'API (le port du front n\'est pas un secret)'); assert.match(warned.b.warnings[0], /« api » : HUB_SECRET dans « args »/);
+      const listed = await put(slow.replace('args: { DATABASE_URL: "mysql://app:${HUB_SECRET}@db/x" }', 'args: ["DATABASE_URL=mysql://app:$HUB_SECRET@db/x"]'));
+      assert.equal(listed.b.warnings.length, 1, 'aussi en liste « CLÉ=valeur », sans accolades');
+      const fixed = await put(slow.replace('${HUB_SECRET}@db/x" } }', 'build@db/x" } }')); assert.deepEqual(fixed.b.warnings, [], 'valeur fixe: plus rien');
       const gone = await put('  \n'); assert.equal(gone.s, 200); assert.ok(!existsSync(f), 'vide: retirée');
       assert.equal(gone.b.publish.pushed, true); assert.equal(onRemote(), null, 'retirée du dépôt des Brains aussi');
       const none = await put(''); assert.equal(none.s, 200); assert.equal(none.b.changed, false, 'déjà absente: rien à publier'); assert.equal(none.b.publish.error, undefined);

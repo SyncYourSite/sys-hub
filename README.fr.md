@@ -136,6 +136,8 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
   cette relecture, et le fichier reçoit `HUB_DOCKER_ADDR`, `HUB_PORT_<SERVICE>`, `HUB_REPO_<DÉPÔT>` (dépôts liés compris)
   et `HUB_SECRET`, par exemple `NEXT_PUBLIC_API_BASE_URL: http://${HUB_DOCKER_ADDR}:${HUB_PORT_API}/api`.
   `x-hub-open: <service>` dit quel service ouvrir. Tout est supprimé de la VM quand la relecture est décidée.
+  Jamais `HUB_SECRET` dans `build.args` : il change à chaque relecture, et Docker reconstruirait toute l'image à chaque
+  fois (une valeur fixe là, la vraie dans `environment`). Le hub prévient quand une recette enregistrée le fait.
 - **Ton Mac comme serveur iOS** : un guide en 5 étapes ajoute ton Mac avec les capacités `build` et `ios`, pour que les
   agents compilent avec Xcode et pilotent le Simulateur iOS.
 

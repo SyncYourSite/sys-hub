@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
 import { parse as parseYaml } from 'yaml';
 import { validateMcp, MCP_CATALOG } from './mcp.ts';
-import { validateProjectConf, writeProjectConf, writeProjectLinks, validateLinks, PROJECT_RE, PIPE_RE, brainsAlias, aliasError, COMMON, isCommonPipe, baseOfRepo, reviewRecipeFile, checkReviewRecipe, writeReviewRecipe } from './projectconf.ts';
+import { validateProjectConf, writeProjectConf, writeProjectLinks, validateLinks, PROJECT_RE, PIPE_RE, brainsAlias, aliasError, COMMON, isCommonPipe, baseOfRepo, reviewRecipeFile, checkReviewRecipe, reviewRecipeWarnings, writeReviewRecipe } from './projectconf.ts';
 import { keyPrefix } from './tasks.ts';
 import { readdirSync } from 'node:fs';
 import { STEPS, dockerOnly, adminCredOf } from './setup.ts';
@@ -496,7 +496,7 @@ export function createServerFor(hub: Hub): Server {
           const synced = pub.pushed ? await syncNodes() : {};
           hub.logs.add({ source: 'hub', node: null, level: pub.error ? 'warn' : 'info', kind: 'brains', text: `recette de relecture du projet ${p} ${text.trim() ? 'enregistrée' : 'retirée'}${pub.error ? ` (${pub.error})` : pub.pushed ? ' et publiée' : changed ? '' : ' (inchangée)'}` });
           bus.emit('push', { type: 'project', data: p });
-          return send(res, 200, { ok: true, changed, publish: pub, synced });
+          return send(res, 200, { ok: true, changed, publish: pub, synced, warnings: reviewRecipeWarnings(text) });
         }
         // branche de base: les branches d'origin du dépôt du projet et de chacun de ses dépôts liés, leur branche par défaut et
         // celle réglée (lues sur un serveur qui a le dépôt; un dépôt illisible dit pourquoi, les autres sont donnés)

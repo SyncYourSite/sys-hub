@@ -312,6 +312,22 @@ export function checkReviewRecipe(text: string): string | null {
   return null;
 }
 
+/** Ce qui ralentit chaque relecture sans être une erreur: HUB_SECRET dans les « args » de construction d'un service. Il
+ *  change à chaque relecture, et Docker reconstruit alors l'image entière (pour une API, plusieurs minutes à chaque fois). */
+export function reviewRecipeWarnings(text: string): string[] {
+  let y: any; try { y = parseYaml(text); } catch { return []; }
+  const services = y && typeof y === 'object' && !Array.isArray(y) && y.services && typeof y.services === 'object' ? y.services : {};
+  const out: string[] = [];
+  for (const [name, s] of Object.entries(services) as [string, any][]) {
+    const args = s?.build && typeof s.build === 'object' ? s.build.args : undefined;
+    const values = Array.isArray(args) ? args.map(String) : args && typeof args === 'object' ? Object.values(args).map(String) : [];
+    if (values.some(v => /\$\{?HUB_SECRET\b/.test(v))) {
+      out.push(`« ${name.slice(0, 40)} » : HUB_SECRET dans « args » change à chaque relecture, et Docker reconstruit toute son image à chaque fois. Mets une valeur fixe dans « args » (par exemple pour prisma generate), la vraie dans « environment ».`);
+    }
+  }
+  return out;
+}
+
 /** Enregistre la recette (vide: la retire). Son chemin dans les Brains (projects/<projet>/…), pour leur publication. */
 export function writeReviewRecipe(brains: string, project: string, text: string): string {
   const other = brainsAlias(brains, project); if (other) throw new Error(aliasError(project, other));

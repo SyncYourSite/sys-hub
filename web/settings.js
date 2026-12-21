@@ -287,7 +287,8 @@ function macCard(p) {
 
 // ---------- recette de relecture: l'application complète (front, API, base) que le hub lance pour chaque relecture ----------
 const RECIPE_VARS = 'Le hub donne : ${HUB_DOCKER_ADDR} (adresse de la VM), ${HUB_PORT_<SERVICE>} (port publié de chaque service qui a « ports »), '
-  + '${HUB_REPO_<DÉPÔT>} (dossier de chaque dépôt, liés compris), ${HUB_SECRET} (secret de la relecture). « x-hub-open: <service> » : le service que tu ouvres.';
+  + '${HUB_REPO_<DÉPÔT>} (dossier de chaque dépôt, liés compris), ${HUB_SECRET} (secret de la relecture). « x-hub-open: <service> » : le service que tu ouvres. '
+  + 'Pour aller vite : jamais ${HUB_SECRET} dans « args » (il change à chaque relecture, Docker reconstruirait toute l\'image) ; mets-le dans « environment ».';
 const RECIPE_EX = 'x-hub-open: front\nservices:\n  db:\n    image: mysql:8.0\n    environment: { MYSQL_ROOT_PASSWORD: "${HUB_SECRET}" }\n  api:\n    build: { context: "${HUB_REPO_MON_API}" }\n'
   + '    ports: ["4000"]\n    environment: { FRONTEND_URL: "http://${HUB_DOCKER_ADDR}:${HUB_PORT_FRONT}" }\n  front:\n    build:\n      context: "${HUB_REPO_MON_FRONT}"\n'
   + '      args: { API_URL: "http://${HUB_DOCKER_ADDR}:${HUB_PORT_API}/api" }\n    ports: ["3000"]';
@@ -302,9 +303,10 @@ function recipeCard(p) {
         const gone = !ta.value.trim();
         const r = await api(`/api/projects/${encodeURIComponent(p)}/review-recipe`, 'PUT', { text: ta.value }); delete S.drafts[`recipe:${p}`];
         // publiée (les machines la reçoivent), inchangée, ou gardée sur le hub seulement: dit tel quel
-        toast(r.publish?.error ? `${gone ? 'Recette retirée' : 'Recette enregistrée'} sur le hub, mais pas publiée : ${r.publish.error}`
+        const warn = r.warnings?.length ? ` Attention, ${r.warnings.join(' ')}` : '';
+        toast((r.publish?.error ? `${gone ? 'Recette retirée' : 'Recette enregistrée'} sur le hub, mais pas publiée : ${r.publish.error}`
           : !r.changed ? 'Recette déjà à jour.'
-          : gone ? 'Recette retirée : la relecture lance l\'application du dépôt seule.' : 'Recette publiée dans les Brains : les machines la reçoivent.');
+          : gone ? 'Recette retirée : la relecture lance l\'application du dépôt seule.' : 'Recette publiée dans les Brains : les machines la reçoivent.') + warn);
       }) }, 'Enregistrer la recette')));
   }).catch((e) => fill(box, h('div', { class: 'banner', text: e.message })));
   return h('section', { class: 'card sc wide', 'data-recipe': '' },
