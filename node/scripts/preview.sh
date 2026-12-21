@@ -199,9 +199,19 @@ cache_images() {
 # compris): avec un port au hasard, il se reconstruisait à chaque relecture, même sans changement de code. Lot k: pour chaque
 # service, un port tiré du nom du projet, du service et de k (20000 à 29999). Le 1er lot dont tous les ports sont libres
 # sert, réservé tant que cette application tourne (deux relectures lancées en même temps d'ici ont chacune le leur).
+# « Relancer l'application »: le hub lance celle-ci puis arrête l'ancienne (même branche). On attend qu'elle ait rendu ses
+# ports, 45 s au plus, pour les reprendre: sans cela, chaque relance reconstruisait le front.
 slot=-1; pmap='{}'
 pick_ports() {
-  local used k p svc ok m f="${HUB_HOME:-$HOME/hub}/docker/ports"
+  local used k p svc ok m i lock=(-n) f="${HUB_HOME:-$HOME/hub}/docker/ports"
+  if (( slot < 0 )) && [[ -n "${HUB_BRANCH:-}" ]]; then
+    lock=(-w 10)                                           # ses conteneurs partis, l'ancienne garde encore ses ports le temps de finir son ménage
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+      [[ -n "$(to 60 docker ps -q --filter "label=syshub.preview=$HUB_BRANCH" 2>/dev/null)" ]] || break
+      (( i == 1 )) && step "Arrêt de l'application précédente, pour reprendre ses ports…"
+      lock=(-w 30); sleep 3 & wait $!
+    done
+  fi
   used=$(to 60 docker ps --format '{{.Ports}}' 2>/dev/null | grep -oE ':[0-9]+->' | tr -dc '0-9\n'); mkdir -p "$f" 2>/dev/null
   for (( k = slot + 1; k < 50; k++ )); do
     ok=1; m='{}'
@@ -213,7 +223,8 @@ pick_ports() {
     (( ok )) || continue
     if command -v flock >/dev/null 2>&1; then
       { : >>"$f/$(slug "${HUB_PROJECT:-projet}")-$k.lock"; } 2>/dev/null || continue
-      exec 8>>"$f/$(slug "${HUB_PROJECT:-projet}")-$k.lock"; flock -n 8 || continue
+      exec 8>>"$f/$(slug "${HUB_PROJECT:-projet}")-$k.lock"; flock "${lock[@]}" 8 || continue
+      lock=(-n)
     fi
     slot=$k; pmap=$m; return 0
   done
@@ -371,7 +382,9 @@ watch_docker() {
   local names out miss=0 first lg
   names=$(jq -r '[.[].container] | unique | .[]' <<<"$targets"); first=$(head -1 <<<"$names")
   while :; do
-    sleep 5 & wait $!                                     # wait: l'arrêt (SIGINT) est traité tout de suite
+    # wait: l'arrêt (SIGINT) est traité tout de suite. 8>&-: ce sleep survit quelques secondes à l'arrêt; il gardait la
+    # réservation des ports (pick_ports), et « Relancer » en prenait d'autres: tout le front était reconstruit
+    sleep 5 8>&- & wait $!
     if gone; then docker_down; exit 0; fi
     # shellcheck disable=SC2086
     if out=$(to 30 docker inspect -f '{{.State.Status}}' $names 2>.hub/preview-watch.log); then

@@ -91,8 +91,10 @@ services:
     const lot = (k: number) => ({ front: port('front', k), api: port('api', k) });
     const review = async (what: string) => {
       const pr = await t.hub.engine.start(flow, what);
-      const g = await waitFor(() => t.hub.db.get<{ id: string; preview_run: string | null }>(`SELECT id, preview_run FROM gates WHERE pipeline_run_id=? AND state='pending'`, pr), 40_000, 'porte de relecture');
-      await waitFor(() => { const i = t.hub.previews.info(g.id); return i?.state === 'ready' && i; }, 90_000, 'application prête');
+      return look(await waitFor(() => t.hub.db.get<{ id: string; preview_run: string | null }>(`SELECT id, preview_run FROM gates WHERE pipeline_run_id=? AND state='pending'`, pr), 40_000, 'porte de relecture'));
+    };
+    const look = async (g: { id: string; preview_run: string | null }) => {
+      await waitFor(() => { const i = t.hub.previews.info(g.id); return i?.runId === g.preview_run && i?.state === 'ready' && i; }, 90_000, 'application prête');
       const by = (s: string) => dockerState(t).containers.find((c: any) => c.Config.Labels['syshub.owner'] === g.preview_run && c.Config.Labels['com.docker.compose.service'] === s);
       return { g, front: by('front'), ports: { front: Number(by('front').NetworkSettings.Ports['3000/tcp'][0].HostPort), api: Number(by('api').NetworkSettings.Ports['4000/tcp'][0].HostPort) } };
     };
@@ -106,8 +108,12 @@ services:
       const p = join(t.sb.brains, 'projects', 'demo'); mkdirSync(p, { recursive: true });
       writeFileSync(join(p, 'team.yml'), 'hosts: [{ node: vm, mode: test-host }]\n'); t.hub.forgetConf('demo');
       writeFileSync(join(p, 'review.compose.yaml'), `x-hub-open: front\nservices:\n  api: { build: { context: ${JSON.stringify(api)} }, ports: ["4000"] }\n  front: { build: { context: "\${HUB_REPO_DEMO}", args: { API: "http://\${HUB_DOCKER_ADDR}:\${HUB_PORT_API}" } }, ports: ["3000"] }\n`);
-      const a = await review('Relecture A');
-      assert.deepEqual(a.ports, lot(0), '1er lot de ports du projet');
+      const a0 = await review('Relecture A');
+      assert.deepEqual(a0.ports, lot(0), '1er lot de ports du projet');
+      // « Relancer l'application »: la nouvelle attend que l'ancienne rende ses ports et les reprend (front non reconstruit)
+      const a = await look({ id: a0.g.id, preview_run: await t.hub.engine.restartPreview(a0.g.id) });
+      assert.notEqual(a.g.preview_run, a0.g.preview_run); assert.deepEqual(a.ports, lot(0), 'mêmes ports après « Relancer »');
+      assert.ok(!dockerState(t).containers.some((c: any) => c.Config.Labels['syshub.owner'] === a0.g.preview_run), 'l\'ancienne est arrêtée');
       const ign = readFileSync(join(a.front._dir, '.dockerignore'), 'utf8');
       assert.match(ign, /^\.hub$/m, 'fichiers du hub (secret, ports, journaux) hors de l\'image'); assert.match(ign, /^\.git$/m);
       assert.ok(!existsSync(join(api, '.dockerignore')), 'un dossier hors de nos copies de travail n\'est pas touché');
