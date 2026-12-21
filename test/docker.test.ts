@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -171,6 +171,28 @@ describe('VM Docker partagée: le nettoyeur supprime ce que plus aucun agent n\'
     } finally { await t.close(); }
   });
 
+  // Le hub parti (connexion coupée, hub redémarré, page fermée), le flux de la VM doit s'arrêter seul. Avant: « kill -0 %1 »,
+  // qui en bash 5.2 tourne sans fin à 100 % de CPU quand le jq d'un tube est mort et pas docker events (flux orphelins
+  // sur la VM, un par coupure); et sans conteneur, rien ne s'écrivait: la coupure ne se voyait jamais.
+  for (const [what, events] of [['jq des événements tué par la coupure', 2], ['rien à écrire (aucun conteneur, aucun événement)', 0]] as const) {
+    it(`direct: le hub parti, le flux de la VM s'arrête seul et ne laisse rien (${what})`, async () => {
+      const ev = Array.from({ length: events }, (_, i) => ({ Type: 'container', Action: 'start', Actor: { ID: `abcdef12345${i}`, Attributes: { name: `web-${i}` } }, time: 1797000000 + i }));
+      const b = box({ containers: [], networks: [], volumes: [], events: ev, stats: [] });
+      const st = join(b.root, 'stub');
+      const mine = () => spawnSync('pgrep', ['-f', 'test/stub/docker (events|stats)'], { encoding: 'utf8' }).stdout.trim().split('\n').filter(Boolean)
+        .filter(pid => spawnSync('ps', ['eww', '-o', 'command=', '-p', pid], { encoding: 'utf8' }).stdout.includes(`STUB_STATE=${st}`));
+      const w = spawn('bash', [join(PKG_ROOT, 'node', 'docker-host.sh'), 'watch'], { stdio: ['ignore', 'pipe', 'ignore'],
+        env: { ...process.env, PATH: `${STUB}:${process.env.PATH}`, HUB_HOME: b.hub, HOME: b.home, STUB_STATE: st, HUB_DOCKER_BEAT: '1' } });
+      try {
+        const exited = new Promise<number | null>((r) => w.on('exit', (code) => r(code)));
+        await waitFor(() => mine().length >= 2 || null, 10_000, 'flux démarré (faux docker events + stats)');
+        w.stdout!.destroy();                                       // le hub ne lit plus: comme une connexion coupée
+        const code = await Promise.race([exited, new Promise<'bloqué'>((r) => setTimeout(() => r('bloqué'), 8000))]);
+        assert.notEqual(code, 'bloqué', 'le flux doit s\'arrêter seul (avant: bloqué, 100 % de CPU sous bash 5.2)');
+        await waitFor(() => mine().length === 0 || null, 5000, 'docker events et stats arrêtés avec lui');
+      } finally { if (w.exitCode === null) w.kill('SIGKILL'); for (const pid of mine()) spawnSync('kill', ['-9', pid]); b.done(); }
+    });
+  }
   it('direct: tant que l\'interface regarde, un flux « docker-watch » donne les changements de conteneurs et les mesures; fermé ensuite', async () => {
     const t: TestHub = makeHub({ nodes: [{ id: 'dev', caps: ['build'] }, { id: 'dock', caps: ['docker'] }] });
     const WEB = 'hub-p_aaaaaa111111-web-1';

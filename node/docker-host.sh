@@ -298,19 +298,30 @@ case "$cmd" in
         docker logs --tail "$n" --timestamps "$c" 2>&1 | tail -c 200000 ;;
     esac ;;
   watch)
-    trap 'pkill -P $$ 2>/dev/null; exit 0' TERM HUP INT           # le hub arrête le flux: rien ne reste derrière
+    # flux abandonnés par une version d'avant de ce script (hub redémarré, connexion coupée: leur parent est devenu 1).
+    # Bloqués dans « kill -0 %1 » (voir plus bas), ils ignorent SIGTERM: arrêtés de force, avec leurs docker events/stats
+    for p in $(pgrep -u "$(id -u)" -P 1 -f 'docker-host.sh watch' 2>/dev/null); do pkill -KILL -P "$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; done
+    trap 'pkill -P $$ 2>/dev/null; exit 0' TERM HUP INT PIPE      # le hub arrête le flux: rien ne reste derrière
     # changements de conteneurs (pas les « exec »: Playwright MCP passe par docker exec à chaque commande de l'agent)
     docker events --format '{{json .}}' --filter type=container --filter event=create --filter event=start --filter event=die \
         --filter event=destroy --filter event=pause --filter event=unpause --filter event=oom --filter event=health_status 2>/dev/null \
       | jq -c --unbuffered '{t:"e", action:.Action, id:(.Actor.ID // "")[0:12], name:(.Actor.Attributes.name // ""),
           owner:(.Actor.Attributes["syshub.owner"] // null), project:(.Actor.Attributes["com.docker.compose.project"] // null),
           exit:(.Actor.Attributes.exitCode // null), time:.time}' &
+    ev=$!
     # mesures: docker stats réécrit l'écran à chaque tour (séquence ESC[H): elle marque le début d'une nouvelle série
     docker stats --format '{{json .}}' 2>/dev/null \
       | jq -R -c --unbuffered 'capture("^(?<f>(\u001b\\[[0-9;]*[A-Za-z])*)(?<j>\\{.*\\})") | (.f | test("\u001b\\[H")) as $new | (.j | fromjson)
           | {t:"s", new:$new, id:.ID, name:.Name, cpu:.CPUPerc, mem:.MemUsage, memp:.MemPerc, net:.NetIO, pids:.PIDs}' &
-    # le hub ferme la connexion (plus personne ne regarde): l'écriture suivante échoue, on arrête tout
-    while kill -0 %1 2>/dev/null && kill -0 %2 2>/dev/null; do sleep 1; done
+    st=$!
+    # le hub ferme la connexion (plus personne ne regarde, hub redémarré): l'écriture suivante échoue, on arrête tout.
+    # Le PID de chaque jq (dernière commande du tube), jamais « kill -0 %1 »: en bash 5.2, si la 2e commande d'un tube est
+    # morte et pas la 1re (jq tué par la coupure, docker events encore là), il tourne sans fin à 100 % de CPU.
+    # Sans conteneur, rien ne s'écrit: un signe de vie (ignoré par le hub) fait voir la coupure en quelques secondes
+    beat="${HUB_DOCKER_BEAT:-10}"; [[ "$beat" =~ ^[1-9][0-9]{0,2}$ ]] || beat=10; n=0
+    while kill -0 "$ev" 2>/dev/null && kill -0 "$st" 2>/dev/null; do
+      sleep 1; (( ++n % beat )) || printf '{"t":"k"}\n' || break
+    done
     pkill -P $$ 2>/dev/null; exit 0 ;;
   status)
     dv=$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo absent)
