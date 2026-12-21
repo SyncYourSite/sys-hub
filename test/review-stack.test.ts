@@ -124,6 +124,48 @@ services:
     } finally { await t.close(); rmSync(api, { recursive: true, force: true }); }
   });
 
+  it('front Next.js: son cache de construction gardé d\'une relecture à l\'autre (types vérifiés, code compilé), sans toucher au projet; laissé tel quel au moindre doute', async () => {
+    const t = makeHub({ nodes: NODES });
+    const NEXT = '{"dependencies":{"next":"16"},"scripts":{"build":"next build"}}';
+    const base = 'FROM node:22-alpine AS base\nRUN corepack enable\nWORKDIR /app\n';
+    // un dossier par cas (comme un monorepo): Dockerfile, package.json, et la ligne RUN attendue ensuite
+    const M = (svc: string, dir = '/app') => `RUN --mount=type=cache,id=syshub-next-demo-${svc},target=${dir}/.next/cache,sharing=private `;
+    const cases: Record<string, { df: string; pkg?: string; want: string | null }> = {
+      web: { df: `# syntax=docker/dockerfile:1\n${base}FROM base AS builder\nCOPY . .\nRUN pnpm build\nFROM base AS runner\nUSER node\nCMD ["node", "server.js"]\n`, want: `COPY . .\n${M('web')}pnpm build\nFROM base AS runner` },
+      lignes: { df: 'FROM --platform=linux/amd64 node:22 AS build\nWORKDIR /srv\nWORKDIR front\nRUN npx prisma generate && \\\n    npm run build\n', want: `${M('lignes', '/srv/front')}npx prisma generate && \\\n    npm run build\n` },
+      deja: { df: `${base}RUN --mount=type=cache,target=/app/.next/cache pnpm build\n`, want: null },
+      droits: { df: `${base}USER node\nRUN pnpm build\n`, want: null },
+      inconnue: { df: 'FROM exemple/node-maison\nWORKDIR /app\nRUN pnpm build\n', want: null },
+      variable: { df: 'FROM node:22\nARG D=/app\nWORKDIR $D\nRUN pnpm build\n', want: null },
+      vite: { df: `${base}RUN pnpm build\n`, pkg: '{"dependencies":{"vite":"7"},"scripts":{"build":"vite build"}}', want: null },
+    };
+    const files = Object.entries(cases).flatMap(([k, c]) => [`STUB write ${k}/Dockerfile ${c.df.replace(/\n/g, '\\n')}`, `STUB write ${k}/package.json ${c.pkg ?? NEXT}`, `STUB write ${k}/index.html <p>${k}</p>`]);
+    const yml = flow.replace(/prompt: "STUB write index\.html.*?" \}/, () => `prompt: ${JSON.stringify(['STUB write index.html <h1>Monorepo</h1>', ...files, 'STUB commit feat'].join('\n'))} }`);
+    assert.notEqual(yml, flow);
+    try {
+      grantDocker(t, 'qa1');
+      const p = join(t.sb.brains, 'projects', 'demo'); mkdirSync(p, { recursive: true });
+      writeFileSync(join(p, 'team.yml'), 'hosts: [{ node: vm, mode: test-host }]\n'); t.hub.forgetConf('demo');
+      writeFileSync(join(p, 'review.compose.yaml'), `x-hub-open: web\nservices:\n${Object.keys(cases).map(k => `  ${k}: { build: { context: "\${HUB_REPO_DEMO}/${k}" }${k === 'web' ? ', ports: ["3000"]' : ''} }`).join('\n')}\n`);
+      const pr = await t.hub.engine.start(yml, 'Monorepo');
+      const g = await waitFor(() => t.hub.db.get<{ id: string; preview_run: string | null }>(`SELECT id, preview_run FROM gates WHERE pipeline_run_id=? AND state='pending'`, pr), 40_000, 'porte de relecture');
+      await waitFor(() => { const i = t.hub.previews.info(g.id); return i?.state === 'ready' && i; }, 90_000, 'application prête');
+      const dir = dockerState(t).containers.find((c: any) => c.Config.Labels['syshub.owner'] === g.preview_run && c.Config.Labels['com.docker.compose.service'] === 'web')._dir as string;
+      for (const [k, c] of Object.entries(cases)) {
+        const got = readFileSync(join(dir, '..', k, 'Dockerfile'), 'utf8');
+        if (c.want === null) assert.equal(got, c.df, `${k}: inchangé`); else assert.ok(got.includes(c.want), `${k}:\n${got}`);
+        assert.equal((got.match(/syshub-next/g) ?? []).length, c.want === null ? 0 : 1, `${k}: une seule fois`); assert.ok(!existsSync(join(dir, '..', k, 'Dockerfile.syshub')));
+      }
+      const says = JSON.stringify(t.hub.runs.feed(g.preview_run!, 0));
+      assert.match(says, /Front Next\.js \(web\) : son cache de construction est gardé/, 'dit dans la console');
+      // la branche du projet, elle, n'a pas bougé
+      const br = t.hub.db.get<{ branch: string }>('SELECT branch FROM pipeline_runs WHERE id=?', pr)!.branch;
+      const wt = execFileSync('git', ['show', `origin/${br}:web/Dockerfile`], { cwd: join(dir, '..'), encoding: 'utf8' }); assert.equal(wt, cases.web!.df);
+      await t.hub.engine.decideGate(g.id, 'ok', '');
+      await waitFor(() => t.hub.previews.info(g.id)?.state === 'stopped', 30_000, 'arrêtée');
+    } finally { await t.close(); }
+  });
+
   it('Réglages du projet: la recette est vérifiée, publiée dans les Brains (commit + push), relue, et retirée quand elle est vide', async () => {
     const t = makeHub({ nodes: NODES });
     // Brains sous Git avec un dépôt distant, comme sur un vrai hub: la publication doit aller jusqu'au push

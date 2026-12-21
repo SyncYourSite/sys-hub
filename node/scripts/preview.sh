@@ -7,8 +7,9 @@
 #    sur la VM: le hub joint le conteneur par son adresse sur le réseau Docker (commande docker-http de la VM).
 #      0. recette de relecture du projet dans les Brains (projects/<projet>/review.compose.yaml) → l'application COMPLÈTE
 #         (front, API des dépôts liés, base), ses services publiés sur l'adresse de la VM (voir docker_stack)
-#    Construit vite: rien de ce qui change à chaque relecture n'entre dans les images (ignore_hub), mêmes ports d'une
-#    relecture à l'autre (pick_ports), dernière image de chaque service gardée sur la VM (cache_images).
+#    Construit vite: rien de ce qui change à chaque relecture n'entre dans les images (ignore_in), cache d'un front Next.js
+#    gardé (keep_next_cache), mêmes ports d'une relecture à l'autre (pick_ports), dernière image de chaque service gardée
+#    sur la VM (cache_images).
 #      1. fichier compose → docker compose up -d --build (projet $COMPOSE_PROJECT_NAME; ports publiés et noms fixes retirés)
 #      2. Dockerfile      → docker build, puis le conteneur
 #      3. sinon           → conteneur générique node:22-alpine (mêmes règles que ci-dessous), écoute 0.0.0.0:8080
@@ -94,7 +95,14 @@ slug() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-' | se
 # ports, secret), et le moindre « COPY . . » refaisait alors toute la construction du front, même à code identique (et y
 # laissait le secret de la relecture). Ajoutés au .dockerignore de cette copie, jetée ensuite; celui propre au Dockerfile
 # l'emporte s'il existe. Seulement pour nos copies de travail (ce dépôt, les dépôts liés).
-ours() { local v; [[ "$1" == "$(pwd -P)" ]] && return 0; for v in "${!HUB_REPO_@}"; do [[ -n "${!v}" && "$(cd "${!v}" 2>/dev/null && pwd -P)" == "$1" ]] && return 0; done; return 1; }
+ours() {   # $1 = dossier (réel); $2 = in: un dossier à l'intérieur compte aussi (front d'un monorepo)
+  local v r
+  for v in PWD "${!HUB_REPO_@}"; do
+    [[ -n "${!v}" ]] && r=$(cd "${!v}" 2>/dev/null && pwd -P) || continue
+    [[ "$1" == "$r" || ( "${2:-}" == in && "$1" == "$r"/* ) ]] && return 0
+  done
+  return 1
+}
 ignore_in() {   # $1 = contexte de construction, $2 = Dockerfile
   local ctx df f x
   ctx=$(cd "$1" 2>/dev/null && pwd -P) || return 0; ours "$ctx" || return 0
@@ -103,10 +111,52 @@ ignore_in() {   # $1 = contexte de construction, $2 = Dockerfile
   [[ -f "$f" && -n "$(tail -c 1 "$f")" ]] && printf '\n' >>"$f"
   for x in .hub .git; do grep -qxF -- "$x" "$f" 2>/dev/null || printf '%s\n' "$x" >>"$f"; done
 }
-ignore_hub() {  # $1 = fichier compose (JSON): chaque service construit
+# Front Next.js: son cache de construction (.next/cache: types déjà vérifiés, code déjà compilé) gardé d'une relecture à
+# l'autre dans un cache de Docker, quand le Dockerfile du projet ne le fait pas. Sans lui, une seule ligne changée
+# refaisait toute la vérification des types (plus de 2 minutes sur un gros front). Le Dockerfile n'est changé que dans
+# cette copie de travail, jetée ensuite. Laissé tel quel au moindre doute: dossier inconnu (WORKDIR avec variable),
+# construction sans droits root ou image de départ inconnue (le dossier créé par Docker lui serait fermé), pas de Next.js.
+keep_next_cache() {  # $1 = contexte de construction, $2 = Dockerfile, $3 = service
   local ctx df
-  while IFS=$'\t' read -r ctx df; do ignore_in "$ctx" "$df"; done \
-    < <(jq -r '(.services // {})[] | .build | select(. != null) | if type == "string" then {context: .} else . end | [(.context // "."), (.dockerfile // "Dockerfile")] | @tsv' "$1" 2>/dev/null)
+  ctx=$(cd "$1" 2>/dev/null && pwd -P) || return 0; ours "$ctx" in || return 0
+  df="$2"; [[ "$df" == /* ]] || df="$ctx/$df"; [[ -f "$df" && ! -L "$df" && "$df" == "$ctx"/* && "$df" != *..* ]] || return 0
+  jq -e '(.dependencies.next // .devDependencies.next) != null and ((.scripts.build // "") | test("next build"))' "$ctx/package.json" >/dev/null 2>&1 || return 0
+  awk -v id="syshub-next-$(slug "${HUB_PROJECT:-projet}-$3")" '
+    function flush(   i) {
+      if (!n) return
+      if (first ~ /^[ \t]*[Rr][Uu][Nn][ \t]/ && full !~ /\.next\/cache/ && full !~ /<</ && wd != "" && root &&
+          full ~ /(^|[^A-Za-z0-9_-])(next build|(npm|pnpm|yarn|bun)( run)? build)([^A-Za-z0-9_:-]|$)/)
+        sub(/^[ \t]*[Rr][Uu][Nn][ \t]+/, "RUN --mount=type=cache,id=" id ",target=" wd "/.next/cache,sharing=private ", line[1])
+      for (i = 1; i <= n; i++) print line[i]
+      n = 0; full = ""
+    }
+    !n && /^[ \t]*(#|$)/ { print; next }                                 # commentaire, ligne vide
+    { line[++n] = $0; if (n == 1) first = $0; full = full " " $0 }
+    /\\[ \t\r]*$/ { next }                                            # instruction sur plusieurs lignes
+    {
+      k = toupper($1)
+      if (n == 1 && k == "FROM") {
+        j = 2; while ($j ~ /^--/) j++
+        img = $j; wd = (img in dir) ? dir[img] : ""; cur = ""
+        root = (img in dir) ? su[img] : (img ~ /^([^ ]*library\/)?node([:@]|$)/ || img ~ /^([^ ]*\/)?oven\/bun([:@]|$)/)
+        if (toupper($(j + 1)) == "AS") cur = $(j + 2)
+      } else if (n == 1 && k == "WORKDIR") {
+        d = $2; gsub(/["\r]/, "", d)
+        if (d !~ /^[A-Za-z0-9._\/-]+$/ || NF > 2) wd = ""; else if (d ~ /^\//) wd = d; else if (wd != "") wd = wd "/" d
+        sub(/\/+$/, "", wd)
+      } else if (n == 1 && k == "USER") root = ($2 ~ /^(root|0)(:|$)/)
+      flush(); if (cur != "") { dir[cur] = wd; su[cur] = root }
+    }
+    END { flush() }' "$df" >"$df.syshub" 2>/dev/null || { rm -f "$df.syshub"; return 0; }
+  if [[ -s "$df.syshub" ]] && ! cmp -s "$df" "$df.syshub"; then
+    cat "$df.syshub" >"$df"; say "Front Next.js ($3) : son cache de construction est gardé d'une relecture à l'autre."
+  fi
+  rm -f "$df.syshub"
+}
+ready_builds() {  # $1 = fichier compose (JSON): chaque service construit
+  local svc ctx df
+  while IFS=$'\t' read -r svc ctx df; do ignore_in "$ctx" "$df"; keep_next_cache "$ctx" "$df" "$svc"; done \
+    < <(jq -r '(.services // {}) | to_entries[] | .key as $k | .value.build | select(. != null) | if type == "string" then {context: .} else . end | [$k, (.context // "."), (.dockerfile // "Dockerfile")] | @tsv' "$1" 2>/dev/null)
 }
 
 # Dernière image construite de chaque service, gardée sous un nom fixe (syshub-cache/<projet>-<service>:last): ses couches
@@ -184,7 +234,7 @@ docker_image() {
   local image="hub-$owner-$app:preview" exp env=()
   how="Dockerfile"
   step "Construction de l'image (Dockerfile) sur la VM Docker… cela peut prendre quelques minutes"
-  ignore_in "$PWD" Dockerfile
+  ignore_in "$PWD" Dockerfile; keep_next_cache "$PWD" Dockerfile "$app"
   to 1800 docker build -t "$image" --label "syshub.owner=$owner" --label "syshub.app=$app" . >.hub/preview-docker.log 2>&1 \
     || fail "construction de l'image impossible : $(last .hub/preview-docker.log)"
   cache_images
@@ -219,7 +269,7 @@ docker_compose() {
   jq --arg o "$owner" --arg a "$app" --arg b "${HUB_BRANCH:-oui}" "$COMPOSE_CLEAN" \
     .hub/preview-compose.src.json >.hub/preview-compose.json 2>>.hub/preview-docker.log || fail "fichier $cf : adaptation impossible pour la VM partagée"
   step "Construction et démarrage des services (docker compose) sur la VM Docker… cela peut prendre quelques minutes"
-  ignore_hub .hub/preview-compose.json
+  ready_builds .hub/preview-compose.json
   to 1800 docker compose -p "$project" -f .hub/preview-compose.json --project-directory "$PWD" up -d --build >>.hub/preview-docker.log 2>&1 \
     || { cache_images; fail "docker compose up a échoué : $(last .hub/preview-docker.log)"; }
   cache_images
@@ -261,7 +311,7 @@ docker_stack() {
     jq --arg o "$owner" --arg a "$app" --arg b "${HUB_BRANCH:-oui}" --argjson P "$pmap" --slurpfile src .hub/preview-compose.src.json "$COMPOSE_CLEAN"'
       | .services |= with_entries(if $P[.key] then .value.ports = [{mode: "ingress", target: ($src[0].services[.key].ports[0].target), published: ($P[.key] | tostring), protocol: "tcp"}] else . end)' \
       .hub/preview-compose.src.json >.hub/preview-compose.json 2>>.hub/preview-docker.log || fail "recette de relecture : adaptation impossible pour la VM partagée"
-    ignore_hub .hub/preview-compose.json
+    ready_builds .hub/preview-compose.json
     (( try == 1 )) && step "Construction et démarrage de l'application complète (recette de relecture) sur la VM Docker… cela peut prendre plusieurs minutes"
     if to 1800 docker compose -p "$project" -f .hub/preview-compose.json --project-directory "$PWD" up -d --build >>.hub/preview-docker.log 2>&1; then cache_images; break; fi
     cache_images

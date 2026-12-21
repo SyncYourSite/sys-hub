@@ -140,7 +140,8 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
   fois (une valeur fixe là, la vraie dans `environment`). Le hub prévient quand une recette enregistrée le fait.
   Ce qui n'a pas changé n'est pas reconstruit d'une relecture à l'autre (ports stables, dernière image de chaque service
   gardée sur la VM, cache de construction gardé 7 jours tant que le disque a de la place) : un front ne se reconstruit
-  que si son code change.
+  que si son code change, et un front Next.js garde son cache de construction (types déjà vérifiés, code déjà compilé)
+  sans que ton Dockerfile change.
 - **Ton Mac comme serveur iOS** : un guide en 5 étapes ajoute ton Mac avec les capacités `build` et `ios`, pour que les
   agents compilent avec Xcode et pilotent le Simulateur iOS.
 

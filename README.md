@@ -134,7 +134,8 @@ forced command carries the orders, and a single journal records everything.
   Keep `HUB_SECRET` out of `build.args`: it changes at every review, so Docker would rebuild the whole image each time
   (use a fixed value there, the real one in `environment`). The hub warns when a saved recipe does it.
   Unchanged parts are not rebuilt from one review to the next (stable ports, last image of each service kept on the VM,
-  build cache kept 7 days while the disk has room); a front end needs a rebuild only when its own code changes.
+  build cache kept 7 days while the disk has room); a front end needs a rebuild only when its own code changes, and a
+  Next.js one keeps its build cache (types already checked, code already compiled) without changing your Dockerfile.
 - **Your Mac as an iOS worker**: a 5-step guide adds your Mac with the `build` and `ios` capabilities, so agents can build
   with Xcode and drive the iOS Simulator.
 
