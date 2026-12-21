@@ -534,11 +534,14 @@ export class SetupEngine extends EventEmitter {
   /** VM Docker: docker + compose utilisables par l'utilisateur sans droits (groupe docker), jq, et le minuteur du nettoyeur. */
   private async dockerTools(node: NodeConf, o: SetupOptions): Promise<StepResult> {
     const agent = this.agentOf(node);
-    const probe = `as_agent 'for t in jq; do if command -v $t >/dev/null 2>&1; then echo "$t=$($t --version 2>/dev/null | head -1)"; else echo "$t=absent"; fi; done; echo "docker=$(docker version --format "{{.Server.Version}}" 2>/dev/null || echo absent)"; echo "compose=$(docker compose version --short 2>/dev/null || echo absent)"'; if [ -d /run/systemd/system ]; then echo systemd=yes; else echo systemd=no; fi; if systemctl is-enabled syshub-docker-reap.timer >/dev/null 2>&1; then echo timer=yes; else echo timer=no; fi`;
+    // « docker version » sans accès au démon échoue ET écrit une ligne vide: grep . en fait un « absent » (sinon une VM
+    // où docker est déjà là, mais pas ouvert à cet utilisateur, passait pour prête)
+    const probe = `as_agent 'for t in jq; do if command -v $t >/dev/null 2>&1; then echo "$t=$($t --version 2>/dev/null | head -1)"; else echo "$t=absent"; fi; done; echo "docker=$(docker version --format "{{.Server.Version}}" 2>/dev/null | grep . || echo absent)"; echo "compose=$(docker compose version --short 2>/dev/null | grep . || echo absent)"'; if [ -d /run/systemd/system ]; then echo systemd=yes; else echo systemd=no; fi; if systemctl is-enabled syshub-docker-reap.timer >/dev/null 2>&1; then echo timer=yes; else echo timer=no; fi`;
     let r = await this.adminRun(node, probe); let t = this.kv(r.stdout);
     if (o.installPackages && [t.jq, t.docker, t.compose].includes('absent')) {
+      // nouveau groupe: les connexions du hub déjà ouvertes ne le verraient jamais (il les garde et les partage), on les ferme
       const inst = await this.adminRun(node, `command -v apt-get >/dev/null 2>&1 || { echo "ERR: apt-get absent (installe Docker Engine, son plugin compose et jq avec le gestionnaire de ta machine)"; exit 4; }
-sudo -n apt-get update -qq && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq jq docker.io docker-compose-v2 >/dev/null && sudo -n usermod -aG docker "$AGENT" && sudo -n systemctl enable --now docker >/dev/null 2>&1; echo done=$?`, { timeoutMs: 600_000 });
+sudo -n apt-get update -qq && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq jq docker.io docker-compose-v2 >/dev/null && { id -nG "$AGENT" | tr ' ' '\\n' | grep -qx docker || { sudo -n usermod -aG docker "$AGENT" && { [ "$(id -un)" = "$AGENT" ] || sudo -n pkill -u "$AGENT" '^sshd' || true; }; }; } && sudo -n systemctl enable --now docker >/dev/null 2>&1; echo done=$?`, { timeoutMs: 600_000 });
       if (inst.code !== 0) return { state: 'manual', detail: `Installation de Docker impossible : ${(inst.stdout + inst.stderr).trim().split('\n').pop()}`, output: inst.stdout + inst.stderr, data: { instructions: `Sur la VM : installe Docker Engine et son plugin compose (ex. sudo apt-get install docker.io docker-compose-v2 jq), puis sudo usermod -aG docker ${agent}.` } };
       r = await this.adminRun(node, probe); t = this.kv(r.stdout);
     }
@@ -769,7 +772,7 @@ ${u.host ? `echo gitfp="$(ssh-keygen -F "${fpHost}" 2>/dev/null | grep -v "^#" |
       case 'verify': {
         if (dockerOnly(node)) {
           const r = await this.d.dockerStatus(id).catch(e => ({ error: (e as Error).message }) as any);
-          if (r.error || r.docker === 'absent') return { state: 'failed', detail: `docker ne répond pas par la clé restreinte : ${r.error ?? 'absent'}` };
+          if (r.error || !r.docker || /absent/.test(r.docker)) return { state: 'failed', detail: `docker ne répond pas par la clé restreinte : ${r.error ?? `démon arrêté, ou ${this.agentOf(node)} n'est pas dans le groupe docker`}` };
           return { state: 'ok', detail: `Docker ${r.docker} · compose ${r.compose} · ${r.running} conteneur(s) en marche`, data: r };
         }
         const h = await this.d.health(id);

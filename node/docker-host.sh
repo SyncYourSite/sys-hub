@@ -343,8 +343,9 @@ case "$cmd" in
     done
     pkill -P $$ 2>/dev/null; exit 0 ;;
   status)
-    dv=$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo absent)
-    cv=$(docker compose version --short 2>/dev/null || echo absent)
+    # sans accès au démon, docker échoue ET écrit une ligne vide
+    dv=$(docker version --format '{{.Server.Version}}' 2>/dev/null | grep . || echo absent)
+    cv=$(docker compose version --short 2>/dev/null | grep . || echo absent)
     n=$(docker ps -q 2>/dev/null | wc -l | tr -d ' ')
     jq -nc --arg d "$dv" --arg c "$cv" --arg n "${n:-0}" --argjson fresh "$(fresh && echo true || echo false)" '{docker:$d, compose:$c, running:($n|tonumber), fresh:$fresh}' ;;
   *) die "commande inconnue" ;;

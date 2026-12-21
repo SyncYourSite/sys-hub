@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeHub, waitFor, type TestHub } from './helpers.ts';
@@ -28,6 +28,14 @@ function box(state: object) {
 }
 
 describe('VM Docker partagée: le nettoyeur supprime ce que plus aucun agent n\'utilise (faux docker)', () => {
+  it('status sans accès au démon (docker écrit une ligne vide et échoue): « absent » tout court, jamais une version vide', () => {
+    const d = mkdtempSync(join(tmpdir(), 'dk-')); mkdirSync(join(d, 'bin'));
+    try {
+      writeFileSync(join(d, 'bin', 'docker'), '#!/bin/bash\ncase "$1" in compose) echo 2.40.3 ;; version) echo; echo "permission denied" >&2; exit 1 ;; *) exit 1 ;; esac\n'); chmodSync(join(d, 'bin', 'docker'), 0o755);
+      const r = spawnSync('bash', [join(import.meta.dirname, '..', 'node', 'docker-host.sh'), 'status'], { encoding: 'utf8', env: { ...process.env, HUB_HOME: d, PATH: `${join(d, 'bin')}:${process.env.PATH}` } });
+      assert.equal(r.status, 0, r.stderr); const s = JSON.parse(r.stdout); assert.equal(s.docker, 'absent'); assert.equal(s.compose, '2.40.3');
+    } finally { rmSync(d, { recursive: true, force: true }); }
+  });
   it('propriétaires actifs gardés; pile d\'un workflow fini supprimée avec réseaux et volumes; orphelin supprimé; « keep » gardé', () => {
     const b = box({
       containers: [

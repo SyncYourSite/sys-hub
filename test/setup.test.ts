@@ -243,6 +243,30 @@ describe('Installation automatique des machines', () => {
         assert.equal(f.hub.setup.snapshot('mini')!.steps.find(x => x.id === 'tools')!.state, 'ok');
       } finally { await f.close(); }
     });
+    it('VM Docker sur une machine où docker est déjà là mais fermé à l\'utilisateur: vu comme absent, donc installé (groupe docker), et jamais « prête » si le démon ne répond toujours pas', async () => {
+      // le vrai docker sans accès au démon: une ligne VIDE sur la sortie, puis un échec. Les scripts tournent pour de vrai.
+      const d = mkdtempSync(join(tmpdir(), 'dk-')); const bin = join(d, 'bin'); mkdirSync(bin); let repaired = true;
+      const put = (f: string, t: string) => { writeFileSync(join(bin, f), `#!/bin/bash\n${t}\n`); chmodSync(join(bin, f), 0o755); };
+      put('docker', `case "$1" in compose) echo 2.40.3 ;; version) if [ -e "${d}/groupe" ]; then echo 29.1.0; else echo; echo "permission denied" >&2; exit 1; fi ;; *) echo "permission denied" >&2; exit 1 ;; esac`);
+      put('jq', 'echo jq-1.8'); put('systemctl', 'exit 0');
+      const sh = (script: string) => { const r = spawnSync('bash', ['-c', script], { encoding: 'utf8', env: { PATH: `${bin}:/usr/bin:/bin`, HOME: d } }); return { code: r.status ?? 1, stdout: r.stdout, stderr: r.stderr }; };
+      const a = goodAdmin().on(/docker version --format/, s => sh(`as_agent() { bash -c "$1"; }\n${s}`))
+        .on(/apt-get install -y -qq jq docker\.io/, () => { if (repaired) writeFileSync(join(d, 'groupe'), ''); return ok('done=0\n'); });
+      const f = sshHub({ admin: a, hostKeys: scanOf(KEY('SHA256:' + 'A'.repeat(43))) });
+      const tools = () => f.hub.setup.snapshot('mini')!.steps.find(x => x.id === 'tools')!;
+      const apt = () => a.calls.filter(c => /apt-get install -y -qq jq docker\.io/.test(c.script));
+      try {
+        f.hub.setup.addNode({ ...NEW, caps: ['docker'] }); await f.hub.setup.run('mini', confirmed());
+        assert.equal(tools().state, 'manual'); assert.match(tools().detail, /agent n'est pas dans le groupe docker\) : docker$/); assert.equal(apt().length, 0, 'rien installé sans accord');
+        repaired = false; await f.hub.setup.run('mini', confirmed({ installPackages: true }));
+        assert.equal(apt().length, 1); assert.equal(tools().state, 'manual', 'démon toujours fermé: jamais « prête »');
+        repaired = true; await f.hub.setup.run('mini', confirmed({ installPackages: true }));
+        assert.equal(tools().state, 'ok'); assert.match(tools().detail, /^Docker 29\.1\.0 · compose 2\.40\.3/);
+        // le groupe n'est vu que par une nouvelle connexion: celles du hub (partagées) sont fermées, jamais celle de l'admin
+        assert.match(apt()[0]!.script, /usermod -aG docker "\$AGENT" && \{ \[ "\$\(id -un\)" = "\$AGENT" \] \|\| sudo -n pkill -u "\$AGENT" '\^sshd'/);
+        assert.equal(spawnSync('bash', ['-n', '-c', apt()[0]!.script]).status, 0);
+      } finally { await f.close(); rmSync(d, { recursive: true, force: true }); }
+    });
     it('accès à la VM Docker pendant l\'installation: seulement sur demande, avec l\'accès admin de l\'installation; un échec arrête sur une action claire', async () => {
       const f = sshHub({ admin: goodAdmin(), hostKeys: scanOf(KEY('SHA256:' + 'A'.repeat(43))) });
       try {
