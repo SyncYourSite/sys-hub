@@ -128,6 +128,29 @@ function sessionsCard(p) {
     h('div', { class: 'row' }, h('label', { class: 'cnt-l sess-l' }, sw, h('span', { 'aria-hidden': 'true', text: REUSE_LABEL }))));
 }
 
+// ---------- mode auto ----------
+/** Permissions des agents (permissions: auto | list): auto quand rien n'est réglé. */
+const autoOf = (c) => !(c && c.permissions === 'list');
+const AUTO_LABEL = 'Mode auto : les agents lancent leurs commandes eux-mêmes';
+function autoCard(p) {
+  const c = draftOf(p); const saved = S.pconf[p]; const op = opts(p);
+  // les serveurs de l'équipe qui ne savent pas encore faire: leurs agents suivent la liste d'outils en attendant
+  const team = new Set([...c.dev.servers, ...c.test.servers, ...(c.security.enabled ? c.security.servers : [])]);
+  const late = op.nodes.filter((n) => team.has(n.id) && !n.dockerOnly && !n.auto).map((n) => n.id);
+  const warn = h('div', { class: 'hint warn', 'data-auto-late': '' });
+  const show = () => { const on = autoOf(c) && late.length > 0; warn.hidden = !on;
+    warn.textContent = on ? `Pas encore actif sur ${late.join(', ')} : dans Infrastructure, relance l'étape « Scripts du moteur sur la machine », et mets Claude Code à jour s'il est ancien.` : ''; };
+  const sw = toggle(autoOf(c), (v) => {
+    if (v === autoOf(saved) && !(saved && saved.permissions)) delete c.permissions; else c.permissions = v ? 'auto' : 'list';
+    show(); saveBar(p);
+  }, AUTO_LABEL);
+  sw.dataset.key = 'auto-mode'; show();
+  return h('section', { class: 'card sc wide', 'data-auto': '' },
+    h('div', { class: 'sc-h' }, h('span', { class: 'sc-ic' }, icon('play', 'xs')), h('div', {}, h('h3', { text: 'Autonomie des agents' }),
+      h('div', { class: 'hint', text: 'Git, installation, tests, Docker : l\'agent lance ses commandes sans te demander, et ce qui est dangereux est bloqué. Il ne te pose une question que si ta demande n\'est pas claire ou si le choix est important. Le hub publie toujours les branches lui-même, et tu valides avant la fusion. Désactivé : seulement les commandes données à chaque étape.' }))),
+    h('div', { class: 'row' }, h('label', { class: 'cnt-l sess-l' }, sw, h('span', { 'aria-hidden': 'true', text: AUTO_LABEL }))), warn);
+}
+
 // ---------- dépôts liés (front, back…) ----------
 const SLUG = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 /** Où chaque dépôt est cloné, d'après la dernière santé des machines: nom du dépôt → [machines]. */
@@ -363,7 +386,7 @@ function saveBar(p) {
 async function saveConf(p) {
   try {
     // la reprise des sessions part toujours avec le reste (oui quand rien n'est réglé)
-    const d = S.sdraft[p]; const body = { ...d, sessions: { ...(d.sessions || {}), reuse: reuseOf(d) } };
+    const d = S.sdraft[p]; const body = { ...d, sessions: { ...(d.sessions || {}), reuse: reuseOf(d) }, permissions: autoOf(d) ? 'auto' : 'list' };
     const r = await api(`/api/projects/${encodeURIComponent(p)}/settings`, 'PUT', body);
     S.pconf[p] = r.conf; delete S.sdraft[p]; S.setErr = null;
     toast(r.publish && r.publish.pushed ? 'Réglages enregistrés et publiés dans les Brains.' : `Réglages enregistrés${r.publish && r.publish.error ? ` (${r.publish.error})` : ''}.`);
@@ -410,7 +433,7 @@ export function renderSettingsPage(force = false) {
       h('section', { class: 'card sc wide wf' }, h('div', { class: 'sc-h' }, h('span', { class: 'sc-ic' }, icon('merge', 'xs')), h('div', {}, h('h3', { text: 'Workflow par défaut' }), h('div', { class: 'hint', text: 'Celui que prend une tâche quand tu la lances.' })), h('span', { class: 'grow' }),
         select([['', '— choisir à chaque fois —'], ...op.pipelines.map((x) => [x, `${x.split('/').pop().replace(/\.ya?ml$/, '')}${x.startsWith('_global/') ? ' (commun)' : ''}`])], c.workflow, (v) => { c.workflow = v; saveBar(p); }, 'Workflow par défaut'),
         h('button', { class: 'sm', onclick: () => S.hooks.goTab('workflows') }, icon('merge', 'xs'), 'Créer ou adapter'))),
-      sessionsCard(p), baseCard(p), linksCard(p),
+      autoCard(p), sessionsCard(p), baseCard(p), linksCard(p),
       teamCard(p, 'dev', { title: 'Équipe DEV', hint: 'Un manager et des devs qui travaillent en parallèle, synchronisés par le workflow.', icon: 'code', cls: 'dev' }),
       teamCard(p, 'test', { title: 'Équipe TEST', hint: 'Les testeurs vérifient chaque branche avant ta relecture.', icon: 'test', cls: 'test' }),
       teamCard(p, 'security', { title: 'Sécurité', hint: 'Relit les changements du point de vue de la sécurité.', icon: 'shield', cls: 'sec' }),

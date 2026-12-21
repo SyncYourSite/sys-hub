@@ -7,11 +7,13 @@ import { readFileSync } from 'node:fs';
 import { parseLine, toFeed, metaFrom, type Meta } from './stream.ts';
 import { ATTACH_NAME, IMAGES_ONLY, RUN_IMAGES, UPLOAD_ID, attachmentsSection, type Uploads } from './uploads.ts';
 import { toolsSection } from './toolsbrief.ts';
+import { autoSection, hubKeeps } from './automode.ts';
 import type { Denial, FeedItem, NodeConf, Question, RunRow, RunState, TaskSpec } from './types.ts';
 
 export type OnDenied = 'auto' | 'pause' | 'ignore';
 /** task.expects: des commits (jamais le nom d'un fichier de .hub/). */
 export const COMMITS = '@commits';
+const NO_AUTO = 'mode auto indisponible pour cette session (modèle, compte ou réglage de la machine) : seulement ses commandes autorisées';
 const onDeniedOf = (v: string): OnDenied => (v === 'ignore' || v === 'auto' ? v : 'pause');
 
 export interface LaunchSpec {
@@ -189,11 +191,21 @@ export class RunManager extends EventEmitter {
     if (miss.length) this.db.run('UPDATE runs SET note=? WHERE id=?', `image(s) non transmise(s) à l'agent : ${miss.join(', ')}`.slice(0, 500), id);
     return ok;
   }
-  /** La tâche envoyée à la machine: ses images déposées, citées à la fin de la consigne, et pour une nouvelle session ce
-   *  qu'elle a le droit de lancer (un seul endroit, toutes les voies). */
+  /** Ce que l'agent a le droit de lancer, dit à une nouvelle session, et à une session reprise dont le mode a changé (elle
+   *  se croirait encore tenue par l'ancienne liste). */
+  private permBrief(id: string, t: TaskSpec): string {
+    if ((t.kind ?? 'agent') !== 'agent') return '';
+    if (t.resume) {
+      const up = this.get(this.get(id)?.parent_run_id ?? '');
+      if (!up || (this.taskOf(up).permission === 'auto') === (t.permission === 'auto')) return '';
+    }
+    return t.permission === 'auto' ? autoSection(t) : toolsSection(t.allowedTools ?? []);
+  }
+  /** La tâche envoyée à la machine: ses images déposées, citées à la fin de la consigne, et ce qu'elle a le droit de lancer
+   *  (un seul endroit, toutes les voies). */
   private async sendStart(id: string, node: NodeConf, t: TaskSpec, payload: string) {
     const staged = await this.stage(id, node, t);
-    const more = `${staged.length ? attachmentsSection(staged) : ''}${(t.kind ?? 'agent') === 'agent' && !t.resume ? toolsSection(t.allowedTools ?? []) : ''}`;
+    const more = `${staged.length ? attachmentsSection(staged) : ''}${this.permBrief(id, t)}`;
     const body = more ? JSON.stringify({ ...t, prompt: `${t.prompt ?? ''}${more}` }) : payload;
     return this.transport.exec(node, `start ${id}`, body);
   }
@@ -473,12 +485,15 @@ export class RunManager extends EventEmitter {
       const cur = this.get(row.id)!;
       const known = new Set(this.denials(cur).map(d => d.rule));
       const all = [...this.denials(cur)];
+      const perm = meta.permissionMode === undefined ? null : meta.permissionMode === 'auto' ? 'auto' : 'list';
+      // mode auto demandé mais refusé par claude (modèle, compte, réglage de la machine): la session suit sa liste d'outils
+      const noAuto = perm === 'list' && this.taskOf(cur).permission === 'auto' && !cur.note?.includes(NO_AUTO) ? [cur.note, NO_AUTO].filter(Boolean).join(' · ') : null;
       for (const d of meta.denials) if (!known.has(d.rule)) { known.add(d.rule); all.push({ tool: d.tool, rule: redact(d.rule) }); }
       this.db.run(
         `UPDATE runs SET stream_offset=stream_offset+?, session_id=COALESCE(?,session_id), cost_usd=COALESCE(?,cost_usd),
-         result_text=COALESCE(?,result_text), denials=?, ctx_tokens=COALESCE(?,ctx_tokens) WHERE id=?`,
+         result_text=COALESCE(?,result_text), denials=?, ctx_tokens=COALESCE(?,ctx_tokens), perm=COALESCE(?,perm), note=COALESCE(?,note) WHERE id=?`,
         advance, meta.sessionId, meta.costUsd, meta.resultText === undefined ? null : redact(meta.resultText),
-        all.length ? JSON.stringify(all) : null, meta.ctxTokens, row.id);
+        all.length ? JSON.stringify(all) : null, meta.ctxTokens, perm, noAuto, row.id);
     });
     if (meta.rateLimited) { this.rateLimitedUntil = Date.now() + this.rateLimitPauseMs; this.emit('ratelimit', this.rateLimitedUntil); }
     for (const e of emitted) this.emit('run:event', { runId: row.id, nodeId: row.node_id, ...e });
@@ -511,12 +526,16 @@ export class RunManager extends EventEmitter {
           }
         } catch { /* question.json illisible: ignorée */ }
       }
-      const dens = this.denials(this.get(id)!);
-      if (!waitingFor && dens.length && row.on_denied !== 'ignore') {
+      // mode auto: ce que le hub garde pour lui (publier, clés de la machine) n'est pas une question à te poser
+      const auto = row.perm === 'auto'; const task = this.taskOf(row); const all = this.denials(this.get(id)!);
+      const dens = auto ? all.filter(d => !hubKeeps(d.rule, task)) : all;
+      if (!waitingFor && all.length && row.on_denied !== 'ignore') {
         // l'agent a trouvé un autre moyen et rendu ce que l'étape attendait: ses refus (toujours refusés) sont notés, rien ne
-        // s'arrête. Une discussion garde sa demande: tu es là pour y répondre
-        if (row.on_denied === 'auto' && row.purpose !== 'chat' && await this.delivered(row, node, st)) {
-          note = [note, dens.length > 1 ? `${dens.length} actions refusées en route, travail rendu quand même` : 'une action refusée en route, travail rendu quand même'].filter(Boolean).join(' · ');
+        // s'arrête. Une discussion garde sa demande: tu es là pour y répondre. En mode auto, une étape dont rien ne se vérifie
+        // va aussi jusqu'au bout: seul ce qui est dangereux y est bloqué, et l'agent a fait autrement
+        const given = row.on_denied === 'auto' && row.purpose !== 'chat' && await this.delivered(row, node, st);
+        if (given || !dens.length || (auto && row.on_denied === 'auto' && row.purpose !== 'chat' && !task.expects?.length)) {
+          note = [note, `${all.length > 1 ? `${all.length} actions refusées` : 'une action refusée'} en route${given ? ', travail rendu quand même' : ''}`].filter(Boolean).join(' · ');
         } else waitingFor = 'approval';
       }
       if (waitingFor) {

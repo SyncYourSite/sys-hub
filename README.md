@@ -172,6 +172,10 @@ forced command carries the orders, and a single journal records everything.
 ### Humans stay in the loop
 
 - **Questions**: when an agent needs a decision, it asks you (`.hub/question.json`) and pauses. You answer from the UI, and its session resumes.
+- **Auto mode**: agents run their own commands (git, installs, tests, Docker) with Claude Code's auto mode, which blocks
+  what is dangerous. They ask you only when the request is unclear or the choice matters. Publishing stays with the hub: an
+  agent does not push branches or merge pull requests, unless its step gives it that right. It needs Claude Code 2.1.345 or
+  later on the machine. In *Réglages du projet → Autonomie des agents*, you can go back to a list of commands per step.
 - **Permissions**: each agent is told from the start which commands it may run. When one is refused and the agent still
   delivers its work (its commits with nothing left out, its verdict, its task list), the workflow goes on, and the refusal
   stays in the journal. Otherwise it becomes an approval request: *Allow and resume* adds the rule and continues the

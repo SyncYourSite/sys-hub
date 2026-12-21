@@ -8,6 +8,7 @@
 //   hosts:    [{ node: docker-vm, mode: test-host }]   # test-host: tests + conteneurs · host: conteneurs seulement
 //   apps:     [{ name: web, server: docker-vm }]       # chaque application (conteneur) sur son serveur
 //   sessions: { reuse: true }                          # un agent continue (en copie) sa session précédente du projet
+//   permissions: auto                                  # auto: l'agent lance ses commandes seul · list: seulement ses outils
 //   links:    [acme/mon-app-front]                     # dépôts liés (front d'un back…): chaque agent les a aussi, sur sa branche
 //   base:     v3                                       # branche de base du dépôt du projet (absente: sa branche par défaut)
 //   links:    [{ repo: acme/api, base: develop }]      # un dépôt lié avec sa propre branche de base
@@ -47,6 +48,9 @@ export interface ProjectConf {
   /** reuse: une nouvelle session d'agent continue (en copie) la session récente du même rôle sur la même machine, pour
    *  garder ce qu'il sait déjà du code (oui par défaut). Jamais la session d'un autre projet. */
   sessions: { reuse: boolean };
+  /** auto: les agents lancent leurs commandes eux-mêmes, Claude Code bloque ce qui est dangereux (par défaut). list:
+   *  seulement les commandes données à l'étape et à l'équipe. */
+  permissions: 'auto' | 'list';
   /** Dépôts liés (ex. le front d'un projet back): clonés sur les machines comme le dépôt du projet; chaque agent les reçoit
    *  à côté du sien, sur la même branche de tâche (commit, push, fusion d'équipe et pull request sur chacun). name: le
    *  dossier sur les machines (le nom du dépôt), slug: propriétaire/nom sur GitHub. */
@@ -101,7 +105,7 @@ export function defaultConf(project: string, nodes: NodeConf[], roles?: Set<stri
     test: { servers: testServers, testers: 1, role: pick('qa', 'reviewer'), tools: [], mcp: [] },
     security: { enabled: true, servers: testServers, role: pick('security', 'reviewer', 'qa'), tools: [], mcp: [] },
     hosts: has('docker').map(node => ({ node, mode: 'test-host' as const })), apps: [],
-    sessions: { reuse: true }, links: [], base: '',
+    sessions: { reuse: true }, permissions: 'auto', links: [], base: '',
   };
 }
 
@@ -132,6 +136,8 @@ export function readProjectConf(brains: string, project: string, nodes: NodeConf
     apps: Array.isArray(y.apps) ? y.apps.filter((x: any) => x && x.name).map((x: any) => ({ name: String(x.name), server: String(x.server ?? '') })) : [],
     // absent (ancien fichier): oui; « sessions: false » ou un « non » écrit à la main (reuse: no, off, non, "false", 0): non
     sessions: { reuse: !isOff(y.sessions) && !isOff(g('sessions').reuse) },
+    // absent (ancien fichier): auto; tout autre mot écrit à la main: la liste, le plus prudent
+    permissions: y.permissions === undefined || y.permissions === null || String(y.permissions).trim().toLowerCase() === 'auto' ? 'auto' : 'list',
     links, base,
   };
 }
@@ -232,11 +238,13 @@ export function validateProjectConf(input: any, project: string, ctx: { nodes: N
       else errors.push('Sessions : « reprendre la session précédente » doit valoir oui ou non (true ou false)');
     }
   }
+  if (i.permissions !== undefined && i.permissions !== null && i.permissions !== 'auto' && i.permissions !== 'list') errors.push('Permissions des agents : « auto » ou « list »');
+  const permissions = i.permissions === 'list' ? 'list' as const : i.permissions === 'auto' ? 'auto' as const : base.permissions;
   const lk = validateLinks(i.links, project); errors.push(...lk.errors);
   const baseBr = String(i.base ?? '').trim();
   if (baseBr && !okBase(baseBr)) errors.push(`Branche de base : nom invalide « ${baseBr.slice(0, 60)} »`);
   if (errors.length) return { errors };
-  return { conf: { project, exists: true, workflow, dev, test, security, hosts, apps, sessions, links: lk.links, base: baseBr }, errors };
+  return { conf: { project, exists: true, workflow, dev, test, security, hosts, apps, sessions, permissions, links: lk.links, base: baseBr }, errors };
 }
 
 export function writeProjectConf(brains: string, c: ProjectConf): string {
@@ -250,11 +258,11 @@ export function writeProjectConf(brains: string, c: ProjectConf): string {
     test: { ...g(c.test), testers: c.test.testers },
     security: { enabled: c.security.enabled, ...g(c.security) },
     hosts: c.hosts, apps: c.apps,
-    sessions: { reuse: c.sessions?.reuse !== false },
+    sessions: { reuse: c.sessions?.reuse !== false }, permissions: c.permissions === 'list' ? 'list' : 'auto',
     ...(c.base ? { base: c.base } : {}),
     ...(c.links?.length ? { links: linksYaml(c.links) } : {}),
   };
-  const text = `# Réglages du projet ${c.project} : son équipe et ses serveurs. Écrit par le hub (page « Réglages du projet »).\n# dev/test/security: serveurs, nombre d'agents, rôle, outils et MCP en plus · hosts: test-host (tests + conteneurs) ou host (conteneurs seulement)\n# sessions.reuse: un agent continue sa session précédente du projet (même machine, même rôle) au lieu de repartir de zéro\n# links: dépôts liés (front, back…) que chaque agent reçoit à côté du dépôt du projet, sur la même branche\n# base: branche de base (les branches de travail en partent, la pull request la vise); absente: la branche par défaut du dépôt\n${stringify(body)}`;
+  const text = `# Réglages du projet ${c.project} : son équipe et ses serveurs. Écrit par le hub (page « Réglages du projet »).\n# dev/test/security: serveurs, nombre d'agents, rôle, outils et MCP en plus · hosts: test-host (tests + conteneurs) ou host (conteneurs seulement)\n# sessions.reuse: un agent continue sa session précédente du projet (même machine, même rôle) au lieu de repartir de zéro\n# permissions: auto (les agents lancent leurs commandes seuls, ce qui est dangereux est bloqué) ou list (seulement leurs outils)\n# links: dépôts liés (front, back…) que chaque agent reçoit à côté du dépôt du projet, sur la même branche\n# base: branche de base (les branches de travail en partent, la pull request la vise); absente: la branche par défaut du dépôt\n${stringify(body)}`;
   writeFileSync(`${f}.tmp`, text); renameSync(`${f}.tmp`, f);
   return `projects/${c.project}/team.yml`;
 }

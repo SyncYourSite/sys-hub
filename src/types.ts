@@ -27,6 +27,10 @@ export interface TaskSpec {
   role?: string; script?: string;
   prompt?: string;
   allowedTools?: string[]; mcp?: string[];
+  /** auto: l'agent lance ses commandes lui-même, Claude Code bloque ce qui est dangereux (src/automode.ts). list: seulement
+   *  allowedTools. Absent: le réglage du projet, si la machine sait faire (le hub écrit alors « auto » ici). denyTools (refusés d'office), hubFilesOnly
+   *  (n'écrit que dans .hub/) et auto_mode (les règles lues par la vérification) sont ajoutés par le hub au démarrage. */
+  permission?: 'auto' | 'list'; denyTools?: string[]; hubFilesOnly?: boolean; auto_mode?: { environment: string[]; hard_deny: string[] };
   resume?: string; wt_of?: string; detach?: boolean;
   /** Arguments d'un script (ex: branches à fusionner), validés sur la machine. */
   args?: string[];
@@ -69,6 +73,8 @@ export interface RunRow {
   wt_owner: string | null; question: string | null; waiting_for: string | null;
   task: string; stream_offset: number; cost_usd: number | null; result_text: string | null; denials: string | null;
   cancelling: number; interrupting: number; on_denied: string; note: string | null; handled: number; purpose: string | null; err_offset: number;
+  /** Permissions avec lesquelles la session a tourné: « auto » ou « list » (null: session d'avant ce réglage). */
+  perm: string | null;
   created_at: number; finished_at: number | null;
   /** Contexte du fil principal au dernier message de l'agent (jetons); reused_from/reuse_ctx: session continuée, confirmée par le nœud. */
   ctx_tokens: number | null; reused_from: string | null; reuse_ctx: number | null;

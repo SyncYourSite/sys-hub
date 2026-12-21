@@ -158,7 +158,7 @@ export function createServerFor(hub: Hub): Server {
     const ov = new Map(hub.mcp.overview().nodes.map(x => [x.id, x]));
     return {
       nodes: hub.nodes().map(n => { const r = rows.get(n.id); let h: any = {}; try { h = JSON.parse(r?.last_health ?? '{}'); } catch { /* illisible */ }
-        return { id: n.id, caps: n.caps, dockerOnly: dockerOnly(n), dockerVm: dockerOnly(n) ? null : hub.docker.vmOf(n.id)?.id ?? null, state: r?.state ?? 'unknown', os: h.os ?? null, hasRepo: h.repos?.[p] === 'ok', mcp: ov.get(n.id)?.servers ?? {} }; }),
+        return { id: n.id, caps: n.caps, dockerOnly: dockerOnly(n), dockerVm: dockerOnly(n) ? null : hub.docker.vmOf(n.id)?.id ?? null, state: r?.state ?? 'unknown', os: h.os ?? null, hasRepo: h.repos?.[p] === 'ok', auto: h.auto_mode === true, mcp: ov.get(n.id)?.servers ?? {} }; }),
       roles: [...(hub.ctx().roles ?? [])].sort(), mcp: Object.entries(hub.mcp.cur.servers).map(([name, x]) => ({ name, nodes: x.nodes ?? null, note: x.note ?? null, preset: x.preset ?? null })),
       pipelines: hub.pipelinesOf(p), catalog: Object.entries(MCP_CATALOG).map(([key, x]) => ({ key, label: x.label, note: x.note, needs: x.needs ?? null, allow: x.allow })),
       file: `projects/${p}/team.yml`,
@@ -459,9 +459,9 @@ export function createServerFor(hub: Hub): Server {
           // projects/Demo serait le dossier de demo (disque qui ignore la casse): la vraie raison avant toute validation
           const other = brainsAlias(cfg.brains, p); if (other) throw bad(aliasError(p, other));
           // sans « links » ni « base » (page qui ne les montre pas): les dépôts liés (et leur branche de base) et la branche
-          // de base déjà enregistrés restent
+          // de base déjà enregistrés restent; sans « permissions » (page d'avant ce réglage), l'autonomie choisie aussi
           const cur = hub.confOf(p);
-          const input = { ...body, ...(body.links === undefined ? { links: cur.links.map(l => ({ slug: l.slug, base: l.base })) } : {}), ...(body.base === undefined ? { base: cur.base } : {}) };
+          const input = { ...body, ...(body.links === undefined ? { links: cur.links.map(l => ({ slug: l.slug, base: l.base })) } : {}), ...(body.base === undefined ? { base: cur.base } : {}), ...(body.permissions === undefined ? { permissions: cur.permissions } : {}) };
           const v = validateProjectConf(input, p, { nodes: hub.nodes(), roles: hub.ctx().roles ?? new Set(), mcp: new Set(Object.keys(hub.mcp.cur.servers)), pipelines: hub.pipelinesOf(p) });
           if (!v.conf) return send(res, 422, { errors: v.errors });
           const file = writeProjectConf(cfg.brains, v.conf); hub.forgetConf(p);

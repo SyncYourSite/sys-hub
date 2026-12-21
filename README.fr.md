@@ -180,6 +180,11 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 ### L'humain reste aux commandes
 
 - **Questions** : quand un agent a besoin d'une décision, il te la pose (`.hub/question.json`) et s'arrête. Tu réponds depuis l'interface, et sa session reprend.
+- **Mode auto** : les agents lancent leurs commandes eux-mêmes (git, installation, tests, Docker) avec le mode auto de
+  Claude Code, qui bloque ce qui est dangereux. Ils ne te posent une question que si la demande n'est pas claire ou si le
+  choix est important. Publier reste au hub : un agent ne pousse pas de branche et ne fusionne pas de pull request, sauf si
+  son étape le lui donne. Il faut Claude Code 2.1.345 ou plus récent sur la machine. Dans *Réglages du projet → Autonomie
+  des agents*, tu peux revenir à une liste de commandes par étape.
 - **Autorisations** : chaque agent sait dès le départ quelles commandes il peut lancer. Si l'une est refusée et que
   l'agent rend quand même son travail (ses commits sans rien d'oublié, son verdict, sa liste de tâches), le workflow
   continue, et le refus reste dans le journal. Sinon, elle devient une demande d'autorisation : « Autoriser et reprendre »

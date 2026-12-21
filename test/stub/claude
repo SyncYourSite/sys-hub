@@ -16,7 +16,7 @@ const state = process.env.STUB_STATE ?? '/tmp';
 // connexion du compte (claude auth status | login): connecté par défaut; le fichier <STUB_STATE>/auth-out simule une machine
 // déconnectée. login affiche un lien comme le vrai claude, lit le code: sans « # » il le redemande, « bon-…#… » connecte,
 // tout autre code est refusé (sortie en erreur).
-if (args[0] === '--version' || args[0] === '-v') { process.stdout.write('2.1.0 (Claude Code) · faux claude de démo\n'); process.exit(0); }
+if (args[0] === '--version' || args[0] === '-v') { process.stdout.write(`${process.env.STUB_CLAUDE_VERSION ?? '2.1.0'} (Claude Code) · faux claude de démo\n`); process.exit(0); }
 // aide (run.sh y cherche --fork-session avant de continuer une session en copie)
 if (args[0] === '--help' || args[0] === '-h') {
   process.stdout.write(`Usage: claude [options] [command] [prompt]\n\nClaude Code (faux claude de démo et des tests)\n\nOptions:\n  -p, --print                      Print response and exit\n  --output-format <format>         "text", "json" or "stream-json"\n  --allowedTools <tools...>        Tools to allow\n  --append-system-prompt-file <f>  Append a system prompt from a file\n  -r, --resume [sessionId]         Resume a conversation by session ID\n  --fork-session                   When resuming, create a new session ID instead of reusing the original (use with --resume or --continue)\n  --model <model>                  Model for the current session\n  --effort <level>                 Effort level for the current session (low, medium, high, xhigh, max)\n  -h, --help                       Display help for command\n`);
@@ -92,7 +92,8 @@ const denials = [];
 let cost = 0.01;
 let exitCode = 0;
 
-out({ type: 'system', subtype: 'init', session_id: sessionId, cwd: process.cwd() });
+// STUB_NO_AUTO: le mode auto n'est pas disponible (modèle, compte), la session démarre en mode manuel comme le vrai claude
+out({ type: 'system', subtype: 'init', session_id: sessionId, cwd: process.cwd(), permissionMode: opt('--permission-mode') === 'auto' && !process.env.STUB_NO_AUTO ? 'auto' : 'default' });
 if (resume && fork) say(`(session reprise : ${copied} messages de contexte)`);
 
 process.on('SIGINT', () => {
@@ -200,7 +201,7 @@ for (const raw of prompt.split('\n')) {
       else {
         const m = arg.match(/^(\w+)\((.*)\)$/) ?? [null, arg, ''];
         const input = m[1] === 'Bash' ? { command: m[2] } : { file_path: m[2] };
-        out({ type: 'system', subtype: 'permission_denied', tool_name: m[1], tool_input: input });
+        out({ type: 'system', subtype: 'permission_denied', tool_name: m[1], tool_use_id: tid(), message: `Permission to use ${m[1]}${m[1] === 'Bash' ? ` with command ${m[2]}` : ''} has been denied.` });   // comme le vrai: sans l'action, redonnée dans « result »
         denials.push({ tool_name: m[1], tool_input: input });
         appendFileSync(pendingFile, arg + '\n');
       }

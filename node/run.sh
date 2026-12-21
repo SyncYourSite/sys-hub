@@ -260,6 +260,14 @@ start() {
   jq -r '.prompt // ""' "$RUN/task.json" >"$RUN/prompt.txt"
   allowed=$(jq -r '(.allowedTools // []) | join(",")' "$RUN/task.json")
   resume=$(jq -r '.resume // empty' "$RUN/task.json")
+  # mode auto: l'agent lance ses commandes lui-même, claude bloque ce qui est dangereux (règles du hub dans auto_mode) et
+  # refuse toujours les outils de denyTools. Sans lui: seulement les outils autorisés
+  automode=""; deny=""
+  if [[ "$kind" == agent && "$(jq -r '.permission // empty' "$RUN/task.json")" == auto ]]; then
+    # hubFilesOnly (testeur, relecteur): un hook refuse d'écrire ailleurs que dans .hub/ (son verdict, sa question)
+    only='jq -e --arg w "$WT/.hub/" '"'"'(.cwd + "/.hub/") as $c | (.tool_input.file_path // .tool_input.notebook_path // "") | (startswith($w) or startswith($c)) and (contains("/../") | not)'"'"' >/dev/null || { echo "Cette étape ne change pas le code du projet : écris seulement dans .hub/." >&2; exit 2; }'
+    automode=$(jq -c --arg only "$only" '{autoMode: (.auto_mode // {})} + (if .hubFilesOnly == true then {hooks: {PreToolUse: [{matcher: "Edit|MultiEdit|Write|NotebookEdit", hooks: [{type: "command", command: $only}]}]}} else {} end)' "$RUN/task.json"); deny=$(jq -r '(.denyTools // []) | join(",")' "$RUN/task.json")
+  fi
   # MCP: le hub n'envoie que des NOMS de serveurs; la définition vient de la config appliquée localement (mcp-apply).
   mcp_cfg=""
   if [[ "$kind" == agent ]] && [[ "$(jq -r '(.mcp // []) | length' "$RUN/task.json")" -gt 0 ]]; then
@@ -377,7 +385,7 @@ BROW
     status; return
   fi
   git_ident "$WT"                                         # l'agent commite sous cette identité (ou le repli)
-  export WT RUN allowed resume rolefile kind script HUB mcp_cfg plugin adddirs model effort reuse_sid
+  export WT RUN allowed automode deny resume rolefile kind script HUB mcp_cfg plugin adddirs model effort reuse_sid
   set -m                                                  # job control: groupe de processus propre, SIGINT non ignoré
   nohup bash -c '
     trap : INT                                            # le wrapper survit au SIGINT et écrit exit_code
@@ -396,6 +404,8 @@ BROW
         args=(-p "$(cat "$1")" --output-format stream-json --verbose
               --allowedTools "$allowed" --permission-prompts none
               --append-system-prompt-file "$rolefile")
+        [[ -n "$automode" ]] && args+=(--permission-mode auto --settings "$automode")
+        [[ -n "$deny" ]] && args+=(--disallowedTools "$deny")
         [[ -n "$resume" ]] && args+=(--resume "$resume")
         [[ -n "$2" ]] && args+=(--resume "$2" --fork-session)
         [[ -n "$model" ]] && args+=(--model "$model")

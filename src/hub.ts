@@ -28,6 +28,7 @@ import { readProjectConf, serversFor, extrasFor, teamOfStep, PROJECT_RE, isCommo
 import { TaskBoard } from './tasks.ts';
 import { GitView } from './gitview.ts';
 import { ProjectMemory } from './context.ts';
+import { autoTask } from './automode.ts';
 import { Observer } from './observer.ts';
 import { Uploads } from './uploads.ts';
 import { Relays, parsePortRange, type PortRange } from './relay.ts';
@@ -117,7 +118,19 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   const baseFor = (project: string, repo: string, node?: string): string | null => baseOfRepo(confIf(project), repo) || reportedBase(repo, node);
   // Un run d'agent reçoit les serveurs MCP « default » déjà appliqués sur sa machine, sauf si l'étape a dit autre chose (mcp: none | liste),
   // plus les outils et MCP que les réglages du projet donnent à son équipe (ex: Xcode pour les devs iOS) — seulement là où ils sont installés.
+  // mode auto: le réglage du projet (oui sans réglages), sur une machine qui sait faire (scripts et Claude Code récents, dit
+  // par sa santé). Une proposition de workflow lit le web, l'analyse de l'observateur lit des données d'une page: jamais.
+  const canAuto = (id: string): boolean => {
+    try { return JSON.parse(db.get<{ last_health: string | null }>('SELECT last_health FROM nodes WHERE id=?', id)?.last_health ?? '{}')?.auto_mode === true; } catch { return false; }
+  };
   const taskHook = (node: NodeConf, t0: TaskSpec, run?: { purpose: string | null }): TaskSpec => {
+    const t = toolsHook(node, t0, run);
+    if ((t.kind ?? 'agent') !== 'agent' || t.permission === 'list') return t;
+    if (run?.purpose !== 'proposal' && confIf(t.repo)?.permissions !== 'list' && canAuto(node.id)) return autoTask(t);
+    if (!t.permission) return t;
+    const { permission: _p, denyTools: _d, hubFilesOnly: _h, auto_mode: _a, ...plain } = t; return plain;      // reprise d'une session auto, réglage changé depuis
+  };
+  const toolsHook = (node: NodeConf, t0: TaskSpec, run?: { purpose: string | null }): TaskSpec => {
     // dépôts liés du projet (front, back…): la machine les met à côté du worktree, sur la même branche (tout type de run:
     // la fusion d'une équipe et la relecture les voient aussi). Une reprise (wt_of) garde ceux de son worktree.
     const links = confIf(t0.repo)?.links.map(l => l.name).filter(n => n !== t0.repo) ?? [];

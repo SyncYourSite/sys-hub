@@ -94,10 +94,14 @@ export function toFeed(p: ParsedLine): FeedItem[] {
   if (!j) return [{ kind: 'raw', text: clip(p.raw, 2000) }];
   switch (j.type) {
     case 'system': {
-      if (j.subtype === 'init') return [{ kind: 'system', text: `session ${j.session_id ?? '?'} démarrée`, meta: { model: typeof j.model === 'string' ? j.model : undefined } }];
+      if (j.subtype === 'init') return [{ kind: 'system', text: `session ${j.session_id ?? '?'} démarrée${j.permissionMode === 'auto' ? ' en mode auto' : ''}`, meta: { model: typeof j.model === 'string' ? j.model : undefined } }];
       if (j.subtype === 'permission_denied') {
         const d = denialFrom(j);
-        return [{ kind: 'denied', text: d ? `Autorisation refusée: ${d.rule}` : 'Autorisation refusée', meta: withParent(j, d ? { rule: d.rule } : {}) }];
+        // claude ne donne ici que l'outil et un message: la commande y est écrite, sinon le message dit pourquoi
+        const cmd = d && d.input === undefined && typeof j.message === 'string' ? /with command ([\s\S]+) has been denied/.exec(j.message)?.[1] : undefined;
+        const rule = d && cmd ? ruleFor(d.tool, { command: cmd }) : d?.rule;
+        const says = d && d.input === undefined && !cmd && typeof j.message === 'string' ? ` (${clip(j.message, 400)})` : '';
+        return [{ kind: 'denied', text: rule ? `Autorisation refusée: ${rule}${says}` : 'Autorisation refusée', meta: withParent(j, rule ? { rule } : {}) }];
       }
       if (j.subtype === 'api_retry') {
         return [{ kind: 'system', text: `Nouvelle tentative API (${j.error ?? 'erreur'}, essai ${j.attempt ?? '?'})`, meta: { error: j.error } }];
@@ -159,6 +163,8 @@ export interface Meta {
   sessionId?: string; costUsd?: number; resultText?: string; denials: Denial[]; rateLimited: boolean;
   /** Taille du contexte du fil principal au dernier message de l'agent du lot (sous-agents exclus). */
   ctxTokens?: number;
+  /** Mode de permissions dans lequel la session a vraiment démarré (default, auto…). */
+  permissionMode?: string;
 }
 
 /** Contexte du fil principal d'après l'usage d'un message assistant: entrée + cache (créé et lu) + sortie, en jetons.
@@ -176,8 +182,11 @@ export function metaFrom(p: ParsedLine, acc: Meta): void {
   if (!j) return;
   const ctx = ctxTokensOf(j); if (ctx !== null) acc.ctxTokens = ctx;      // le dernier du lot l'emporte
   if (j.type === 'system' && j.subtype === 'init' && j.session_id) acc.sessionId = j.session_id;
+  if (j.type === 'system' && j.subtype === 'init' && typeof j.permissionMode === 'string') acc.permissionMode = j.permissionMode;
   if (j.type === 'system' && j.subtype === 'permission_denied') {
-    const d = denialFrom(j); if (d) acc.denials.push(d);
+    // sans l'action refusée (claude ne la redonne qu'à la fin, dans « result »): rien à noter, la règle serait l'outil entier
+    // (« Bash »), et l'autoriser donnerait toutes les commandes
+    const d = denialFrom(j); if (d && d.input !== undefined) acc.denials.push(d);
   }
   if (j.type === 'system' && j.subtype === 'api_retry' && j.error === 'rate_limit') acc.rateLimited = true;
   if (j.type === 'result') {

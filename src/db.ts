@@ -123,6 +123,8 @@ const MIGRATIONS: [table: string, column: string, ddl: string][] = [
   ['pipeline_runs', 'app_run', 'TEXT'],
   // lancement rapide d'une petite tâche (« Rapide »): un seul dev, puis ta relecture
   ['pipeline_runs', 'fast', 'INT'],
+  // permissions avec lesquelles la session a vraiment démarré (dites par claude): auto | list
+  ['runs', 'perm', 'TEXT'],
 ];
 
 export class Db {

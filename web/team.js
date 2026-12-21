@@ -85,7 +85,7 @@ export function defaultConf(project) {
   return { project, exists: false, workflow: '', dev: { servers: devServers, manager: true, managerRole: 'manager', workers: 2, role: 'build', tools: [], mcp: [] },
     test: { servers: testServers, testers: 1, role: 'qa', tools: [], mcp: [] },
     security: { enabled: true, servers: testServers, role: 'security', tools: [], mcp: [] },
-    hosts: dk.map((node) => ({ node, mode: 'test-host' })), apps: [], sessions: { reuse: true } };
+    hosts: dk.map((node) => ({ node, mode: 'test-host' })), apps: [], sessions: { reuse: true }, permissions: 'auto' };
 }
 export const confOf = (project) => (S.pconf && S.pconf[project]) || defaultConf(project);
 

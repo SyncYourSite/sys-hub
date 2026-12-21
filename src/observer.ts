@@ -537,7 +537,7 @@ export class Observer extends EventEmitter implements RelayObserver {
       ...`${t.title}\n\n${t.description}`.split('\n').map(l => `> ${l}`),
       'FIN DES PREUVES',
     ].join('\n');
-    const runId = this.o.runs.launch({ nodeId: node, task: { kind: 'agent', repo: g.project, branch: g.branch, role, prompt, allowedTools: ANALYSIS_TOOLS, detach: true }, onDenied: 'ignore' });
+    const runId = this.o.runs.launch({ nodeId: node, task: { kind: 'agent', repo: g.project, branch: g.branch, role, prompt, allowedTools: ANALYSIS_TOOLS, permission: 'list', detach: true }, onDenied: 'ignore' });
     const d = det(this.problem(id)); d.analysis = { run: runId, node, role, at: Date.now() }; this.save(id, d);
     this.o.log(`analyse confiée à un agent ${role} sur ${node} pour la tâche ${task.key} (branche ${g.branch})`);
     this.changed(r.gate_id, true);

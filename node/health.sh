@@ -7,6 +7,13 @@ mode="${1:-}"
 to() { if command -v timeout >/dev/null 2>&1; then timeout "$@"; else shift; "$@"; fi; }
 
 ver=$(claude --version 2>/dev/null | head -1); ver=${ver:-absent}
+# mode auto des agents: ces scripts savent le lancer; il faut aussi un Claude Code assez récent (vérifie ses commandes côté
+# serveur, encore admis après février 2027)
+auto=false
+if [[ "$ver" =~ ^([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})([^0-9]|$) ]]; then
+  a=$((10#${BASH_REMATCH[1]})); b=$((10#${BASH_REMATCH[2]})); c=$((10#${BASH_REMATCH[3]}))
+  if (( a > 2 || (a == 2 && (b > 1 || (b == 1 && c >= 345))) )); then auto=true; fi
+fi
 jqv=$(jq --version 2>/dev/null); gitv=$(git --version 2>/dev/null | awk '{print $3}')
 disk=$(df -Pk "$WORK" 2>/dev/null | awk 'NR==2{printf "%.1f", $4/1048576}')
 load=$(uptime | sed 's/.*load averages*: //' | awk '{gsub(",", ""); print $1}')   # Linux: "0.5, 0.6" / macOS: "0.5 0.6"
@@ -61,7 +68,7 @@ fi
 jq -nc --arg claude "$ver" --arg jq "${jqv:-absent}" --arg git "${gitv:-absent}" \
   --arg disk "${disk:-0}" --arg load "${load:-0}" --arg brains "$brains" --arg login "$login" \
   --arg mcp "$mcp_hash" --arg nodev "$node_v" --argjson repos "$repos" --argjson bases "$bases" \
-  --arg npmv "$npm_v" --arg os "$os" --arg arch "$arch" --arg virt "$virt" --arg hostv "$hostv" --argjson wtl "$wt_list" --argjson auth "$auth" --arg gid "${gid:0:200}" --arg cpus "${cpus:-0}" --arg mem "$mem" --arg wts "${wts:-0}" \
+  --arg npmv "$npm_v" --arg os "$os" --arg arch "$arch" --arg virt "$virt" --arg hostv "$hostv" --argjson wtl "$wt_list" --argjson auth "$auth" --arg gid "${gid:0:200}" --arg cpus "${cpus:-0}" --arg mem "$mem" --arg wts "${wts:-0}" --argjson automode "$auto" \
   '{claude_version:$claude, jq:$jq, git:$git, disk_free_gb:($disk|tonumber), load:($load|tonumber? // 0),
     brains_commit:$brains, claude_login:$login, mcp_hash:$mcp, node:$nodev, repos:$repos, bases:$bases,
-    npm:$npmv, os:$os, arch:$arch, virt:$virt, host:$hostv, cpus:($cpus|tonumber? // 0), mem_gb:($mem|tonumber? // 0), workspaces:($wts|tonumber? // 0), wt_ids:$wtl, claude_auth:$auth, git_ident:$gid}'
+    npm:$npmv, os:$os, arch:$arch, virt:$virt, host:$hostv, cpus:($cpus|tonumber? // 0), mem_gb:($mem|tonumber? // 0), workspaces:($wts|tonumber? // 0), wt_ids:$wtl, claude_auth:$auth, git_ident:$gid, auto_mode:$automode}'

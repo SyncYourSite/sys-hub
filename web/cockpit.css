@@ -615,6 +615,7 @@ button.chipb.on > .ico { color: var(--tc, var(--ok)); }
 .nc .bdg { height: 17px; font-size: 10.5px; }
 .cnt-l { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; margin-right: 14px; }
 label.sess-l { cursor: pointer; margin-right: 0; font-weight: 500; }
+[data-auto-late] { color: var(--wait); margin-top: 6px; }
 .stp { display: inline-flex; align-items: center; border: 1px solid var(--line2); border-radius: 8px; overflow: hidden; height: 30px; flex: none; }   /* ne rétrécit pas: le « + » resterait coupé */
 .stp button.ghost { width: 28px; height: 28px; padding: 0; font-size: 15px; border-radius: 0; }
 .stp button:focus-visible { outline-offset: -2px; }      /* .stp coupe ce qui dépasse: contour à l'intérieur du bouton */

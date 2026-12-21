@@ -820,6 +820,26 @@ describe('cockpit: terminaux des agents finis, tâches en parallèle, sessions r
     assert.deepEqual(errors, []);
   });
 
+  it('Réglages du projet: « Mode auto » actif par défaut, dit quel serveur n\'est pas prêt, et s\'enregistre', async () => {
+    const teamFile = join(t.sb.brains, 'projects', 'demo', 'team.yml'); const perm = () => { try { return parse(readFileSync(teamFile, 'utf8'))?.permissions; } catch { return null; } };
+    await openTab(page, 'settings');
+    const sw = page.locator('.page.settings [data-auto] [data-key="auto-mode"]'); const late = page.locator('.page.settings [data-auto-late]');
+    await sw.waitFor({ timeout: 15_000 });
+    assert.equal(await sw.getAttribute('aria-checked'), 'true', 'oui quand rien n\'est réglé');
+    assert.match((await page.locator('.page.settings [data-auto] .hint').first().textContent()) ?? '', /Il ne te pose une question que si ta demande n'est pas claire ou si le choix est important/);
+    // le faux claude est trop ancien: le serveur est nommé, avec l'étape à relancer
+    assert.match((await late.textContent()) ?? '', /^Pas encore actif sur .+ : dans Infrastructure, relance l'étape « Scripts du moteur sur la machine »/);
+    await page.click('.page.settings [data-auto] label.sess-l > span');
+    assert.equal(await sw.getAttribute('aria-checked'), 'false'); assert.ok(await late.isHidden(), 'désactivé: rien à préparer');
+    await page.click('#set-save'); await waitFor(() => perm() === 'list', 8000, 'team.yml: permissions = list');
+    await waitFor(async () => await page.locator('#set-save').isDisabled(), 8000, 'enregistré');
+    // une page d'avant ce réglage enregistre sans « permissions »: le choix reste
+    const conf = await page.evaluate(async () => { const u = '/api/projects/demo/settings'; const { conf: c } = await (await fetch(u)).json(); delete c.permissions; return (await (await fetch(u, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(c) })).json()).conf; });
+    assert.equal(conf.permissions, 'list');
+    await page.click('.page.settings [data-key="auto-mode"]'); await page.click('#set-save'); await waitFor(() => perm() === 'auto', 8000, 'team.yml: permissions = auto');
+    assert.deepEqual(errors, []);
+  });
+
   // ce que montre un terminal de dev: la sous-tâche (dans la barre, ou sur sa ligne quand le terminal est étroit), sa largeur
   const subOf = (runId: string) => page.evaluate((id) => {
     const tw = document.querySelector(`#ck-terms .tw[data-run="${id}"]`); if (!tw) return null;

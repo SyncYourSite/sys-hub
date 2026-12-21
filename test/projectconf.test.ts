@@ -49,7 +49,7 @@ describe('réglages du projet: validation (validateProjectConf)', () => {
       security: { servers: ['q1'], role: 'security', tools: [], mcp: [], enabled: true },
       hosts: [{ node: 'vm', mode: 'host' }],
       apps: [{ name: 'web', server: 'vm' }],
-      sessions: { reuse: true }, links: [], base: '',
+      sessions: { reuse: true }, permissions: 'auto', links: [], base: '',
     });
     assert.equal(check({ dev: { manager_role: 'architect' } }).conf!.dev.managerRole, 'architect', 'clé du fichier YAML acceptée aussi');
   });
@@ -268,7 +268,7 @@ describe('réglages par défaut (defaultConf)', () => {
       test: { servers: ['q1'], testers: 1, role: 'qa', tools: [], mcp: [] },
       security: { enabled: true, servers: ['q1'], role: 'security', tools: [], mcp: [] },
       hosts: [{ node: 'vm', mode: 'test-host' }], apps: [],
-      sessions: { reuse: true }, links: [], base: '',
+      sessions: { reuse: true }, permissions: 'auto', links: [], base: '',
     });
   });
 

@@ -161,6 +161,8 @@ describe('VM Docker partagée: le nettoyeur supprime ce que plus aucun agent n\'
 
   it('hub: workflow en cours = conteneurs gardés; workflow fini = supprimés au passage suivant; l\'agent reçoit DOCKER_HOST et son projet compose', async () => {
     const t: TestHub = makeHub({ nodes: [{ id: 'dev', caps: ['build'] }, { id: 'dock', caps: ['docker'] }] });
+    // seulement les passages de ce test: le premier automatique (3 s après le démarrage) en cours, tick() ne ferait rien
+    const auto = t.hub.docker as unknown as { timer: NodeJS.Timeout; first: NodeJS.Timeout }; clearInterval(auto.timer); clearTimeout(auto.first);
     try {
       const nodeHub = (id: string) => t.hub.nodes().find(x => x.id === id)!.local!.hub_home;
       assert.deepEqual(t.hub.mcp.overview().nodes.map((n: { id: string }) => n.id), ['dev'], 'la VM Docker reste hors de la synchronisation MCP');
