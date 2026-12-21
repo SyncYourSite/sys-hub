@@ -143,6 +143,23 @@ export class TaskBoard extends EventEmitter {
     this.db.run('INSERT INTO task_events(task_id,ts,kind,text,by,data) VALUES(?,?,?,?,?,?)', taskId, Date.now(), kind, text.slice(0, 2000), by, data === undefined ? null : JSON.stringify(data));
   }
 
+  /** La carte d'un lancement, aussi d'un ancien lancement d'une carte relancée depuis (null: lancé sans carte, ou supprimée). */
+  cardOf(prId: string): { id: string; key: string; title: string } | null {
+    const r = this.db.get<Row>('SELECT * FROM tasks WHERE pipeline_run_id=? AND parent_id IS NULL AND deleted_at IS NULL', prId)
+      ?? this.db.get<Row>('SELECT t.* FROM tasks t JOIN task_runs x ON x.task_id=t.id WHERE x.pipeline_run_id=? AND t.parent_id IS NULL AND t.deleted_at IS NULL', prId);
+    return r ? { id: r.id, key: `${keyPrefix(r.project)}-${r.num}`, title: r.title } : null;
+  }
+  /** Les pull requests ouvertes pour la tâche (livraison de son workflow, ou « Pull request »), dans son activité: l'adresse de
+   *  chacune, et les dépôts passés (rien de changé sur la branche). Rien d'ouvert: rien de noté (l'arrêt le dit). */
+  notePrs(id: string, res: { repo: string; url?: string | null; exists?: true; skipped?: true }[], by: By) {
+    const open = res.filter(x => x.url); const r = this.row(id); if (!open.length || !r) return;
+    const parts = res.map(x => x.url ? `${x.repo} ${x.url}${x.exists ? ' (déjà ouverte)' : ''}` : x.skipped ? `${x.repo} : rien de changé` : null).filter(Boolean);
+    this.event(id, 'pr', `${open.length > 1 ? 'Pull requests' : 'Pull request'} : ${parts.join(' · ')}`, by, { prs: open.map(x => ({ repo: x.repo, url: x.url })) });
+    // la carte a changé: son panneau ouvert relit son activité
+    this.db.run('UPDATE tasks SET updated_at=? WHERE id=? AND deleted_at IS NULL', Date.now(), id);
+    this.emit('change', { project: r.project, id });
+  }
+
   // ───────────── lecture ─────────────
   list(project: string) {
     if (!PROJECT_RE.test(project)) throw new Error('projet invalide');

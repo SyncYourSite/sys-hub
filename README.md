@@ -88,7 +88,10 @@ forced command carries the orders, and a single journal records everything.
 - **Launch a task with a workflow**: its card then moves by itself. It goes to *In test* during the test or security
   step, to *To review* at your review gate, and to *Done* when the workflow ends. A team's tasks appear as subtasks.
 - **Git, simply**: each task has its branch. Create it, look at the changes, commit what an agent left, push, and open a
-  pull request with the machine's GitHub account. Nobody pushes directly to `main`.
+  pull request with the machine's GitHub account. Nobody pushes directly to `main`. Once you validate the review, the
+  workflow's `ship` step opens the pull request by itself, in the project's repository and in each linked repository the
+  task changed, and their links appear in the task's activity. If GitHub refuses, the workflow stops on `ship` with the
+  reason, and « Relancer » tries again.
 - **A Git graph like VS Code's**: compact lanes, branch labels, and what is **on origin** (☁) or **not pushed yet**
   (↑, with the machine that holds it). A branch that only exists on an agent's machine can be pushed from there in one
   click.

@@ -78,7 +78,7 @@ describe('relecture: où lancer l\'application (réglages du projet)', () => {
 
 describe('relecture: l\'application de la branche tourne sur la VM Docker du projet, avec son lien', () => {
   it('porte sans preview: conteneur lancé par la machine de test sur la VM, lien prêt quand l\'application répond, relais par docker-http, supprimé après la décision', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       grantDocker(t, 'qa1');
       teamYml(t, 'hosts: [{ node: vm, mode: test-host }]\napps: [{ name: site, server: vm }]\n');
@@ -119,7 +119,7 @@ describe('relecture: l\'application de la branche tourne sur la VM Docker du pro
   });
 
   it('VM réglée « publier sur son adresse »: lien direct vers un relais publié sur la VM (port choisi par Docker), supprimé avec l\'application', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       grantDocker(t, 'qa1');
       teamYml(t, 'hosts: [{ node: vm, mode: test-host }]\napps: [{ name: site, server: vm }]\n');
@@ -158,7 +158,7 @@ describe('relecture: l\'application de la branche tourne sur la VM Docker du pro
   });
 
   it('VM réglée « publier sur son adresse » mais qui n\'y arrive pas (scripts d\'avant ce réglage): lien par le hub, et la raison', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       grantDocker(t, 'qa1');
       teamYml(t, 'hosts: [{ node: vm, mode: test-host }]\napps: [{ name: site, server: vm }]\n');
@@ -176,7 +176,7 @@ describe('relecture: l\'application de la branche tourne sur la VM Docker du pro
   });
 
   it('preview: false → aucune application; relancer est refusé', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       grantDocker(t, 'qa1');
       const pr = await t.hub.engine.start(flow('{ id: review, type: gate, preview: false }'), 'Sans application');
@@ -188,7 +188,7 @@ describe('relecture: l\'application de la branche tourne sur la VM Docker du pro
   });
 
   it('pas de serveur « Test et hébergement » dans le projet: aucune application, la relecture dit quoi régler', async () => {
-    const t = makeHub({ nodes: NODES.filter(n => n.id !== 'vm') });
+    const t = makeHub({ github: true, nodes: NODES.filter(n => n.id !== 'vm') });
     try {
       const pr = await t.hub.engine.start(flow(), 'Projet sans VM');
       const g = await gateOf(t, pr);
@@ -200,7 +200,7 @@ describe('relecture: l\'application de la branche tourne sur la VM Docker du pro
   });
 
   it('machine de test sans accès à la VM Docker: l\'application tourne sur la machine, et la relecture le dit (et l\'attente de la machine)', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       t.hub.runs.setPaused('qa1', true);                       // machine de test en pause: l'application l'attend, et le bloc le dit
       const pr = await t.hub.engine.start(flow(), 'Sans accès Docker');
@@ -263,7 +263,7 @@ describe('relecture: fichier compose adapté à la VM partagée (filtre jq de pr
 describe('docker-http: le relais de la VM ne joint que les conteneurs du hub', () => {
   const STUB = join(PKG_ROOT, 'test', 'stub');
   it('refuse un conteneur sans propriétaire du hub, un port hors 1-65535, un nom invalide; relaie sinon', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const vm = t.hub.nodes().find(n => n.id === 'vm')!;
       const env = { ...process.env, PATH: `${STUB}:${process.env.PATH}`, STUB_STATE: t.sb.stubState };
@@ -305,7 +305,7 @@ describe('relecture: jamais d\'application lancée sans sa relecture (relances, 
   const liveOf = (t: TestHub, pr: string) => t.hub.db.all<{ id: string }>(`SELECT id FROM runs WHERE purpose='preview' AND pipeline_run_id=? AND state IN ('pending','starting','running')`, pr).map(r => r.id);
   const shown = (t: TestHub, g: string) => t.hub.db.get<{ preview_run: string }>('SELECT preview_run FROM gates WHERE id=?', g)!.preview_run;
   it('double clic sur « Relancer », puis relance suivie aussitôt de la décision: une seule application, puis aucune; conteneurs et espaces de travail rangés', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       grantDocker(t, 'qa1');
       teamYml(t, 'hosts: [{ node: vm, mode: test-host }]\n');
@@ -328,7 +328,7 @@ describe('relecture: jamais d\'application lancée sans sa relecture (relances, 
   });
 
   it('décision pendant le démarrage de l\'application (son arrêt ne l\'atteint pas encore): elle est arrêtée dès qu\'elle tourne', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       grantDocker(t, 'qa1');
       teamYml(t, 'hosts: [{ node: vm, mode: test-host }]\n');
@@ -346,7 +346,7 @@ describe('relecture: jamais d\'application lancée sans sa relecture (relances, 
   });
 
   it('relecture décidée alors que son application n\'a pas pu être arrêtée (machine injoignable): la VM la supprime quand même', async () => {
-    const t = makeHub({ nodes: NODES, env: { HUB_DOCKER_GRACE: '0' } });
+    const t = makeHub({ github: true, nodes: NODES, env: { HUB_DOCKER_GRACE: '0' } });
     try {
       grantDocker(t, 'qa1');
       teamYml(t, 'hosts: [{ node: vm, mode: test-host }]\n');
@@ -365,7 +365,7 @@ describe('relecture: jamais d\'application lancée sans sa relecture (relances, 
   });
 
   it('un message écrit au terminal « Application de test » du cockpit est refusé, sans arrêter l\'application', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       grantDocker(t, 'qa1');
       teamYml(t, 'hosts: [{ node: vm, mode: test-host }]\n');
@@ -380,7 +380,7 @@ describe('relecture: jamais d\'application lancée sans sa relecture (relances, 
   });
 
   it('hub redémarré: l\'application d\'une relecture décidée (arrêt pas abouti) est arrêtée; celle d\'une relecture ouverte retrouve son lien', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     let hub2: ReturnType<typeof createHub> | undefined;
     try {
       grantDocker(t, 'qa1');
@@ -407,7 +407,7 @@ describe('relecture: jamais d\'application lancée sans sa relecture (relances, 
   });
 
   it('VM Docker aux scripts trop anciens (docker-http refusé): échec tout de suite, avec quoi faire (pas 10 minutes d\'attente)', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       grantDocker(t, 'qa1');
       teamYml(t, 'hosts: [{ node: vm, mode: test-host }]\n');
@@ -421,7 +421,7 @@ describe('relecture: jamais d\'application lancée sans sa relecture (relances, 
   });
 
   it('conteneur supprimé de la VM pendant la relecture (« Arrêter » dans Infrastructure): la raison est dite, pas « la VM ne répond plus »', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       grantDocker(t, 'qa1');
       teamYml(t, 'hosts: [{ node: vm, mode: test-host }]\n');
@@ -472,7 +472,7 @@ async function listenOn(srv: Server) { await new Promise<void>(r => srv.listen(0
 
 describe('relecture: le bloc « Application à tester » du tiroir (Playwright + Chrome)', { skip: CHROME ? false : 'aucun Chrome/Chromium trouvé (CHROME_PATH)' }, () => {
   it('prête: lien de l\'application (relayé par la VM), « sur vm · conteneur … »; sans serveur de test: le bouton ouvre les réglages du projet; démarrage et échec dits simplement', async () => {
-    const t = makeHub({ nodes: NODES }); const srv = createServerFor(t.hub); const base = await listenOn(srv);
+    const t = makeHub({ github: true, nodes: NODES }); const srv = createServerFor(t.hub); const base = await listenOn(srv);
     const browser = await chromium.launch({ executablePath: CHROME, args: ['--no-sandbox'] });
     const errors: string[] = [];
     try {

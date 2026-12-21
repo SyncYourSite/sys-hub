@@ -14,6 +14,8 @@ export interface SandboxOpts {
   pollMs?: number;
   /** variables en plus pour les nœuds (ex. STUB_ECHO=0 dans la démo) */
   env?: Record<string, string>;
+  /** le faux gh des nœuds déjà connecté à GitHub (pull requests de la livraison, démo) */
+  github?: boolean;
 }
 export interface Sandbox {
   root: string; brains: string; data: string; stubState: string; stubLog: string; cfg: HubConfig;
@@ -33,6 +35,7 @@ export function buildSandbox(o: SandboxOpts = {}): Sandbox {
   const brains = join(root, 'brains'); const data = join(root, 'data');
   const stubState = join(root, 'stub-state'); const stubLog = join(root, 'stub.log');
   mkdirSync(stubState, { recursive: true }); mkdirSync(data, { recursive: true });
+  if (o.github) { mkdirSync(join(stubState, 'gh'), { recursive: true }); writeFileSync(join(stubState, 'gh', 'hosts'), 'token'); }
   cpSync(join(PKG_ROOT, 'examples', 'brains'), brains, { recursive: true });
   chmodSync(join(PKG_ROOT, 'test', 'stub', 'claude'), 0o755); chmodSync(join(PKG_ROOT, 'test', 'stub', 'gh'), 0o755);
 

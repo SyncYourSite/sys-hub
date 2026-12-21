@@ -29,7 +29,7 @@ describe('interface web (Playwright + Chrome)', { skip: CHROME ? false : 'aucun 
   before(async () => {
     oldPath = process.env.PATH; chmodSync(join(import.meta.dirname, 'stub', 'claude'), 0o755);
     process.env.PATH = `${join(import.meta.dirname, 'stub')}:${oldPath}`;   // la machine locale ajoutée plus bas doit « trouver » claude
-    t = makeHub({ nodes: [{ id: 'dev-hub', caps: ['build'], max_parallel: 2 }, { id: 'qa-hub', caps: ['qa'], max_parallel: 3 }] });
+    t = makeHub({ github: true, nodes: [{ id: 'dev-hub', caps: ['build'], max_parallel: 2 }, { id: 'qa-hub', caps: ['qa'], max_parallel: 3 }] });
     writePipeline(t.sb.brains, 'demo/demo-live.yml', DEMO_PIPELINE);
     writeFileSync(join(t.sb.brains, 'infra', 'mcp.yml'), 'version: 1\nservers:\n  brains:\n    preset: brains\n    default: true\n');
     t.hub.mcp.reload();
@@ -385,7 +385,7 @@ describe('images jointes et « À traiter » (Playwright + Chrome)', { skip: CHR
   before(async () => {
     oldPath = process.env.PATH; chmodSync(join(import.meta.dirname, 'stub', 'claude'), 0o755);
     process.env.PATH = `${join(import.meta.dirname, 'stub')}:${oldPath}`;
-    t = makeHub({ nodes: [{ id: 'dev-hub', caps: ['build'], max_parallel: 3 }, { id: 'qa-hub', caps: ['qa'], max_parallel: 3 }] });
+    t = makeHub({ github: true, nodes: [{ id: 'dev-hub', caps: ['build'], max_parallel: 3 }, { id: 'qa-hub', caps: ['qa'], max_parallel: 3 }] });
     writePipeline(t.sb.brains, 'demo/demo-live.yml', DEMO_PIPELINE);
     writePipeline(t.sb.brains, 'demo/imgflow.yml', IMGFLOW);
     const server = createServerFor(t.hub); await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
@@ -585,7 +585,7 @@ describe('envois avec images: une seule fois, rien de caché (Playwright + Chrom
   before(async () => {
     oldPath = process.env.PATH; chmodSync(join(import.meta.dirname, 'stub', 'claude'), 0o755);
     process.env.PATH = `${join(import.meta.dirname, 'stub')}:${oldPath}`;
-    t = makeHub({ nodes: [{ id: 'dev-hub', caps: ['build'], max_parallel: 4 }, { id: 'qa-hub', caps: ['qa'], max_parallel: 3 }] });
+    t = makeHub({ github: true, nodes: [{ id: 'dev-hub', caps: ['build'], max_parallel: 4 }, { id: 'qa-hub', caps: ['qa'], max_parallel: 3 }] });
     writePipeline(t.sb.brains, 'demo/demo-live.yml', DEMO_PIPELINE);
     writePipeline(t.sb.brains, 'demo/imgflow.yml', IMGFLOW);
     const server = createServerFor(t.hub); await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
@@ -823,7 +823,7 @@ describe('messages justes: corrections sans limite, arrêts en clair, notificati
   before(async () => {
     oldPath = process.env.PATH; chmodSync(join(import.meta.dirname, 'stub', 'claude'), 0o755);
     process.env.PATH = `${join(import.meta.dirname, 'stub')}:${oldPath}`;
-    t = makeHub({ nodes: [{ id: 'dev-hub', caps: ['build'], max_parallel: 6 }, { id: 'qa-hub', caps: ['qa'], max_parallel: 3 }] });
+    t = makeHub({ github: true, nodes: [{ id: 'dev-hub', caps: ['build'], max_parallel: 6 }, { id: 'qa-hub', caps: ['qa'], max_parallel: 3 }] });
     writePipeline(t.sb.brains, 'demo/limitflow.yml', flow3('limitflow', QUICK));
     writePipeline(t.sb.brains, 'demo/nofixflow.yml', flow3('nofixflow', QUICK, false));
     writePipeline(t.sb.brains, 'demo/asklate.yml', flow3('asklate', ['STUB say Long travail avant la question.', 'STUB sleep 6', 'STUB ask Quel fond pour la page ?|clair|sombre']));

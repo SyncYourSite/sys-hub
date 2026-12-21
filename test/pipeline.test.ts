@@ -1,4 +1,6 @@
 import { describe, it } from 'node:test';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { makeHub, waitFor, events, branchExists, gitOut, sleep, type TestHub } from './helpers.ts';
 import type { RunRow } from '../src/types.ts';
@@ -36,7 +38,7 @@ const openGate = (t: TestHub, pr: string) => waitFor(() => t.hub.db.get<{ id: st
 
 describe('pipeline: graphe de bout en bout (faux claude, deux nœuds, dépôt Git d\'origine)', () => {
   it('chemin heureux avec boucle: build → test (échec) → build repris → test → scan → porte → ship', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const id = await t.hub.engine.start(flow({ testVerdicts: 'fail,pass' }), 'Ajoute la fonction X');
       const gate = await openGate(t, id);
@@ -62,11 +64,35 @@ describe('pipeline: graphe de bout en bout (faux claude, deux nœuds, dépôt Gi
       const snap = t.hub.engine.snapshot(id)!;
       assert.equal(snap.steps.find(s => s.id === 'ship')!.state, 'done');
       assert.equal(snap.steps.find(s => s.id === 'review')!.state, 'done');
+      // la livraison ouvre la pull request de la branche vers la base, avec le titre de la carte (jamais sa description)
+      const calls = readFileSync(join(t.sb.stubState, 'gh', 'pr-calls'), 'utf8');
+      assert.match(calls, new RegExp(`^pr create --head ${pr.branch} --base main --title DEMO-\\d+ Ajoute la fonction X --body Tâche DEMO-\\d+ : Ajoute la fonction X\n\nOuverte par SyS Hub après la relecture validée \\(workflow « t-flow »\\)\\.$`, 'm'));
+      const card = t.hub.tasks.cardOf(id)!;
+      assert.match(String(t.hub.tasks.activity(card.id).items.find((x: any) => x.event === 'pr')?.text), /^Pull request : demo https:\/\/github\.com\/octo-stub\/demo\/pull\/1$/, 'son adresse dans l\'activité de la tâche');
+    } finally { await t.close(); }
+  });
+
+  it('livraison: GitHub refuse la pull request (serveur pas connecté) → arrêt sur ship avec la raison; « Relancer » la refait', async () => {
+    const t = makeHub({ nodes: NODES });
+    try {
+      const id = await t.hub.engine.start(flow(), 'Page profil');
+      const gate = await openGate(t, id); await waitPipe(t, id, 'waiting');
+      await t.hub.engine.decideGate(gate.id, 'ok', '');
+      const st = await waitPipe(t, id, 'stuck');
+      assert.match(st.stuck_reason ?? '', /^ship : pull request impossible dans demo \(.*gh auth login/);
+      assert.equal(t.hub.db.get<{ stuck_step: string }>('SELECT stuck_step FROM pipeline_runs WHERE id=?', id)!.stuck_step, 'ship');
+      const calls = join(t.sb.stubState, 'gh', 'pr-calls'); assert.ok(!existsSync(calls), 'rien d\'ouvert');
+      // GitHub connecté sur le serveur, puis « Relancer »: la livraison repart de son entrée et va au bout
+      mkdirSync(join(t.sb.stubState, 'gh'), { recursive: true }); writeFileSync(join(t.sb.stubState, 'gh', 'hosts'), 'token');
+      t.hub.engine.retryStep(id, 'ship');
+      await waitPipe(t, id, 'done');
+      assert.equal(readFileSync(calls, 'utf8').match(/^pr create /gm)?.length, 1);
+      assert.equal(t.hub.engine.snapshot(id)!.steps.find(s => s.id === 'ship')!.state, 'done');
     } finally { await t.close(); }
   });
 
   it('porte « corriger »: le commentaire humain part dans la mission, build reprend, puis nouvelle relecture', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const id = await t.hub.engine.start(flow(), 'Tâche');
       const g1 = await openGate(t, id);
@@ -84,7 +110,7 @@ describe('pipeline: graphe de bout en bout (faux claude, deux nœuds, dépôt Gi
   });
 
   it('boucle épuisée (max): le pipeline passe en stuck avec la raison, sans nouveau run', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const id = await t.hub.engine.start(flow({ testVerdicts: 'fail', fixMax: 2 }), 'Tâche');
       const p = await waitPipe(t, id, 'stuck');
@@ -96,7 +122,7 @@ describe('pipeline: graphe de bout en bout (faux claude, deux nœuds, dépôt Gi
   });
 
   it('verdict absent: stuck explicite (jamais « pass » par défaut)', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const id = await t.hub.engine.start(flow({ testPrompt: 'STUB say pas de verdict ici' }), 'Tâche');
       const p = await waitPipe(t, id, 'stuck');
@@ -105,7 +131,7 @@ describe('pipeline: graphe de bout en bout (faux claude, deux nœuds, dépôt Gi
   });
 
   it('question en plein pipeline: waiting, répondre depuis l\'interface relance la même étape puis la suite', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const id = await t.hub.engine.start(flow({ buildPrompt: 'STUB write feature.txt v1\\nSTUB commit feat\\nSTUB ask Quelle base de données ?|sqlite|postgres' }), 'Tâche');
       const q = await waitFor(() => t.hub.db.get<RunRow>(`SELECT * FROM runs WHERE pipeline_run_id=? AND state='waiting_human'`, id), 30_000, 'question');
@@ -121,7 +147,7 @@ describe('pipeline: graphe de bout en bout (faux claude, deux nœuds, dépôt Gi
   });
 
   it('autorisation demandée en plein pipeline: approuver reprend et le pipeline continue', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const id = await t.hub.engine.start(flow({ onDenied: 'pause', buildPrompt: 'STUB write feature.txt v1\\nSTUB commit feat\\nSTUB deny Bash(npm install)' }), 'Tâche');
       const r = await waitFor(() => t.hub.db.get<RunRow>(`SELECT * FROM runs WHERE pipeline_run_id=? AND state='waiting_human'`, id), 30_000, 'autorisation');
@@ -135,7 +161,7 @@ describe('pipeline: graphe de bout en bout (faux claude, deux nœuds, dépôt Gi
   });
 
   it('run en échec: stuck, relancer reprend le pipeline là où il s\'est arrêté', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const id = await t.hub.engine.start(flow({ testPrompt: 'STUB require feature.txt\\nSTUB verdict test pass\\nSTUB exit 0' }), 'Tâche');
       const g = await openGate(t, id);
@@ -154,7 +180,7 @@ describe('pipeline: graphe de bout en bout (faux claude, deux nœuds, dépôt Gi
   });
 
   it('parallèle + join: deux contrôles détachés puis une seule porte', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const yaml = `
 name: fan
@@ -203,7 +229,7 @@ edges:
   - { id: gd, from: d, to: g }
 `;
     for (let k = 0; k < 3; k++) {
-      const t = makeHub({ nodes: [{ id: 'dev', caps: ['build'], max_parallel: 4 }] });
+      const t = makeHub({ github: true, nodes: [{ id: 'dev', caps: ['build'], max_parallel: 4 }] });
       try {
         // machine occupée au lancement (pause): les 4 attendent; à la reprise, la file les relit, ici la suite d'abord
         t.hub.runs.setPaused('dev', true);
@@ -222,7 +248,7 @@ edges:
   });
 
   it('annulation du pipeline: runs actifs annulés, porte fermée', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const id = await t.hub.engine.start(flow({ buildPrompt: 'STUB sleep 30' }), 'Tâche');
       const r = await waitFor(() => stepRuns(t, id, 'build').find(x => x.state === 'running'), 20_000, 'build en cours');
@@ -237,7 +263,7 @@ edges:
 
 describe('pipeline: redémarrage du hub', () => {
   it('au milieu d\'une étape: le pipeline reprend et va au bout', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     let hub2: ReturnType<typeof makeHub>['hub'] | undefined;
     try {
       const id = await t.hub.engine.start(flow({ buildPrompt: 'STUB write feature.txt v1\\nSTUB commit feat\\nSTUB sleep 1.5' }), 'Tâche');
@@ -253,7 +279,7 @@ describe('pipeline: redémarrage du hub', () => {
   });
 
   it('reprise sans doublon: un run terminé « non traité » est rejoué mais ses flèches déjà tirées sont ignorées', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const id = await t.hub.engine.start(flow(), 'Tâche');
       await openGate(t, id);
@@ -285,7 +311,7 @@ edges:
   const pending = (t: TestHub, id: string) => t.hub.db.get<{ id: string }>(`SELECT id FROM gates WHERE pipeline_run_id=? AND state='pending'`, id);
 
   it('sans flèche « fix »: route implicite vers le premier agent (même session), sans limite de corrections', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const id = await t.hub.engine.start(terminal, 'Page contact');
       let g = await openGate(t, id);
@@ -313,7 +339,7 @@ edges:
   });
 
   it('une flèche « fix » explicite garde la main (sa cible, son texte), jamais la route implicite; son « max » ne te limite pas', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const id = await t.hub.engine.start(`
 name: t-explicite
@@ -346,7 +372,7 @@ edges:
   });
 
   it('personne pour recevoir la correction (aucun agent avant, seulement un script): refusée, la relecture reste ouverte', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       for (const [name, steps, edges] of [
         ['t-seule', '', '  - { id: e_r, from: task, to: review }'],
@@ -393,7 +419,7 @@ edges:
   const ended = (t: TestHub, id: string) => waitFor(() => ['done', 'stuck'].includes(prState(t, id).state) && prState(t, id), 10_000, `fin du workflow ${id}`);
 
   it('relecture finale dont la seule flèche est la correction: corriger suit la flèche, valider termine le workflow (jamais bloqué)', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const id = await t.hub.engine.start(loopOnly, 'Page contact');
       const g = await openGate(t, id);
@@ -416,7 +442,7 @@ edges:
   });
 
   it('bloqué par l\'ancien moteur après « Valider » (relecture dont la seule flèche est la correction): le redémarrage du hub le termine', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const OLD = 'aucune flèche pour le résultat "ok" depuis review';
       const [a, b] = [await t.hub.engine.start(loopOnly, 'Validée avant le correctif'), await t.hub.engine.start(loopOnly, 'Autre arrêt')];
@@ -433,7 +459,7 @@ edges:
   });
 
   it('relecture sautée (au lancement, ou en cours de route après une correction) arrêtée par l\'ancien moteur: le redémarrage la termine aussi', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const OLD = 'aucune flèche pour le résultat "ok" depuis review';
       const visits = (id: string) => (JSON.parse(t.hub.db.get<{ step_runs: string }>('SELECT step_runs FROM pipeline_runs WHERE id=?', id)!.step_runs) as Record<string, string[]>).review ?? [];

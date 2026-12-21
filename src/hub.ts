@@ -27,6 +27,7 @@ import { publishBrains } from './brainsgit.ts';
 import { readProjectConf, serversFor, extrasFor, teamOfStep, PROJECT_RE, isCommonPipe, okBase, baseOfRepo, type ProjectConf } from './projectconf.ts';
 import { TaskBoard } from './tasks.ts';
 import { GitView } from './gitview.ts';
+import { redact } from './redactor.ts';
 import { ProjectMemory } from './context.ts';
 import { autoTask } from './automode.ts';
 import { Observer } from './observer.ts';
@@ -176,6 +177,15 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     // l'application laissée en marche par le test (previews créé plus bas, appelé seulement après)
     reusePreview: (gateId, prepared): Promise<boolean> | null => previews.reuse(gateId, prepared),
     trackPreview: (runId: string) => previews.track(runId),
+    // livraison (ship): la pull request dans le dépôt et dans chacun de ses dépôts liés (front, back…). Sur GitHub, le titre de
+    // la carte (sinon la 1re ligne de la tâche) et une phrase: jamais la description de la tâche
+    openPrs: async ({ prId, project, branch, base, title, pipeline }) => {
+      const card = tasks.cardOf(prId); const head = card ? `${card.key} ${card.title}` : title;
+      const body = `${card ? `Tâche ${card.key} : ${card.title}\n\n` : ''}Ouverte par SyS Hub après la relecture validée (workflow « ${pipeline} »).`;
+      const res = await git.prEach(project, confIf(project)?.links.map(l => l.name) ?? [], branch, redact(head), redact(body), base);
+      if (card) tasks.notePrs(card.id, res, 'workflow');
+      return res;
+    },
   } });
   // l'observateur se branche sur le relais de l'aperçu: chaque page de l'application testée passe par lui (tasks: créé plus bas)
   const observer = new Observer({ db, data: cfg.data, runs, nodes: () => nodes, confOf, tasks: () => tasks, exposed: () => relays.exposed,

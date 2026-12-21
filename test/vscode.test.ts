@@ -43,7 +43,7 @@ describe('VS Code dans le navigateur (machine → relais du hub → onglet « VS
   const req = async (method: string, path: string, body?: unknown) => { const r = await fetch(base + path, { method, headers: J, body: body === undefined ? undefined : JSON.stringify(body) }); return { status: r.status, body: await r.json() as any }; };
 
   before(async () => {
-    t = makeHub({ nodes: [{ id: 'dev', caps: ['build'], max_parallel: 2 }, { id: 'qa1', caps: ['qa'], max_parallel: 2 }] });
+    t = makeHub({ github: true, nodes: [{ id: 'dev', caps: ['build'], max_parallel: 2 }, { id: 'qa1', caps: ['qa'], max_parallel: 2 }] });
     const fake = join(t.sb.root, 'fake-vscode.cjs'); writeFileSync(fake, FAKE); chmodSync(fake, 0o755);
     process.env.HUB_VSCODE_BIN = fake; process.env.HUB_VSCODE_PORT = String(await freePort());
     mkdirSync(join(t.sb.root, 'nodes', 'dev', 'vscode-data', 'extensions', 'anthropic.claude-code-2.1.337-linux-x64'), { recursive: true });

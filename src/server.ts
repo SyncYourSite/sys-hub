@@ -554,6 +554,7 @@ export function createServerFor(hub: Hub): Server {
               // texte publié sur GitHub: celui que tu as écrit, sinon le minimum (jamais la description complète de la tâche)
               // vers la branche de base de la tâche (choisie pour elle), sinon celle du projet
               const r = await hub.git.prAll(t.project, links, t.branch, redact(String(body.title ?? '') || `${t.key} ${t.title}`), redact(String(body.body ?? '') || `Tâche ${t.key} : ${t.title}\n\nOuverte depuis SyS Hub.`), t.base);
+              hub.tasks.notePrs(b, (r as { repos?: { repo: string; url?: string | null }[] }).repos ?? [{ repo: t.project, url: r.url }], 'toi');
               if (t.status !== 'done') hub.tasks.update(b, { status: 'review' }, 'hub');
               return send(res, 200, r);
             }
@@ -581,9 +582,12 @@ export function createServerFor(hub: Hub): Server {
         // poussée depuis le serveur où la branche a été travaillée (comme le diff: ses commits y sont), sinon la référence
         if (m === 'POST' && c === 'push') { const br = String(body.branch ?? ''); return send(res, 200, await hub.git.push(b, br, (typeof body.node === 'string' && body.node) || workspaceOf(b, null, br)?.run.node_id)); }
         if (m === 'POST' && c === 'pr') {
-          const br = String(body.branch ?? ''); const r = await hub.git.pr(b, br, redact(String(body.title ?? '')), redact(String(body.body ?? '')));
+          // dépôt lié d'un projet (le back d'un front…): la branche de base réglée par ce projet, et ses tâches
+          const owner = hub.confOf(b).exists ? b : Object.entries(projectLinks()).find(([, l]) => l.some(x => x.name === b))?.[0] ?? b;
+          const br = String(body.branch ?? ''); const r = await hub.git.pr(b, br, redact(String(body.title ?? '')), redact(String(body.body ?? '')), null, owner);
           // la tâche liée à la branche passe « À relire », comme depuis la tâche (la fenêtre de la branche l'annonce aussi)
-          const t = hub.tasks.byBranch(b).get(br); if (t && t.status !== 'done') hub.tasks.update(t.id, { status: 'review' }, 'hub');
+          const t = hub.tasks.byBranch(owner).get(br) ?? (owner !== b ? hub.tasks.byBranch(b).get(br) : undefined);
+          if (t) { if (t.status !== 'done') hub.tasks.update(t.id, { status: 'review' }, 'hub'); hub.tasks.notePrs(t.id, [{ repo: b, url: r.url }], 'toi'); }
           return send(res, 200, r);
         }
       } catch (e) { if (e instanceof HttpError) throw e; throw bad((e as Error).message); }

@@ -426,20 +426,26 @@ export class GitView {
    *  ouverte est donnée avec son adresse; un dépôt sans changement sur cette branche est passé. */
   async prAll(project: string, links: string[], branch: string, title: string, body: string, base?: string | null) {
     if (!links.length) return this.pr(project, branch, title, body, base);
-    const res: RepoOutcome[] = []; let first: Error | null = null;
+    const res = await this.prEach(project, links, branch, title, body, base);
+    // aucune pull request nulle part: la raison du premier dépôt
+    if (!res.some(x => x.url)) { const f = res[0]!; throw new Error(f.error ?? f.reason ?? 'aucune pull request'); }
+    const main = res[0]!;
+    return { node: main.node ?? res.find(x => x.node)?.node ?? null, branch, url: main.url ?? res.find(x => x.url)!.url!, repos: res };
+  }
+  /** La même chose sans jamais s'arrêter (livraison d'un workflow): pour chaque dépôt, son adresse (exists: déjà ouverte),
+   *  passé (skipped: rien de changé sur cette branche) ou l'erreur. */
+  async prEach(project: string, links: string[], branch: string, title: string, body: string, base?: string | null): Promise<RepoOutcome[]> {
+    const res: RepoOutcome[] = [];
     for (const repo of [project, ...links]) {
       // la base de la tâche vaut pour chaque dépôt qui a cette branche; un dépôt lié qui ne l'a pas: sa propre base
       const pr = (b?: string | null) => this.pr(repo, branch, title, body, b, project);
       try { const r = await pr(base).catch(e => (repo !== project && base && NO_BASE.test((e as Error).message) ? pr(null) : Promise.reject(e))); res.push({ repo, url: r.url, node: r.node }); }
       catch (e) {
-        const m = (e as Error).message; first ??= e as Error;
-        const url = /https?:\/\/\S+\/pull\/\d+/.exec(m)?.[0];
+        const m = (e as Error).message; const url = /https?:\/\/\S+\/pull\/\d+/.exec(m)?.[0];
         res.push(url ? { repo, url, exists: true } : NO_PR.test(m) ? { repo, skipped: true, reason: m } : { repo, error: m });
       }
     }
-    if (!res.some(x => x.url)) throw first!;
-    const main = res[0]!;
-    return { node: main.node ?? res.find(x => x.node)?.node ?? null, branch, url: main.url ?? res.find(x => x.url)!.url!, repos: res };
+    return res;
   }
   /** Commit de tout l'espace de travail d'une session (refusé tant que l'agent y travaille). */
   async commit(run: RunRow, message: string) {

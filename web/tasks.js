@@ -787,7 +787,7 @@ function currentStep(snap) {
   if (snap.state === 'stuck' && snap.stuckStep) { const s = all.find((x) => x.id === snap.stuckStep); if (s) return s; }
   return all.find((s) => ['wait'].includes(STEP_CLS[s.state])) || all.find((s) => STEP_CLS[s.state] === 'run') || (snap.state === 'stuck' ? all.find((s) => STEP_CLS[s.state] === 'bad') : null) || null;
 }
-const EV_KIND = { status: 'pulse', launched: 'play', review: 'eye', fix: 'refresh', validated: 'check', done: 'check', cancelled: 'stop', stuck: 'x' };
+const EV_KIND = { status: 'pulse', launched: 'play', review: 'eye', fix: 'refresh', validated: 'check', done: 'check', cancelled: 'stop', stuck: 'x', pr: 'pr' };
 const EV_ICON = [[/^statut/i, 'pulse'], [/correction/i, 'refresh'], [/valid/i, 'check'], [/bloqu|échec|erreur/i, 'x'], [/annul|arrêt/i, 'stop'], [/relanc|lanc/i, 'play'], [/relecture/i, 'eye'], [/termin|fini|livr/i, 'check'], [/pièce|image/i, 'paperclip']];
 
 export async function taskPanel(el, d, head) {
@@ -1462,7 +1462,8 @@ function panel(d, t0) {
     }
     const ic = EV_KIND[it.event] || (EV_ICON.find(([re]) => re.test(it.text || '')) || [null, 'dots'])[1];
     return h('div', { class: `ta-e ev-${String(it.event || 'misc').replace(/[^a-z]/g, '')}${imgs.length ? ' has-img' : ''}` }, icon(ic, 'xs'),
-      h('div', { class: 'ta-e-b' }, h('span', { class: 'ta-e-t' }, it.text || '', it.by ? muted(` · ${it.by}`) : null), imgs.length ? thumbs(imgs, { size: 56 }) : null), timeEl(it.ts));
+      // pull requests: leurs adresses, en liens
+      h('div', { class: 'ta-e-b' }, h('span', { class: 'ta-e-t' }, it.event === 'pr' ? inline(it.text || '') : it.text || '', it.by ? muted(` · ${it.by}`) : null), imgs.length ? thumbs(imgs, { size: 56 }) : null), timeEl(it.ts));
   }
   /** Le nom de l'agent d'une réponse: sa place (comme partout dans le panneau), sinon son rôle, sans numéro. */
   function agentOf(it) {

@@ -24,7 +24,7 @@ const flow = (name: string, testLabel: string, test: object = {}) => pipelineToY
 describe('workflow: reprises, étapes sautées, modèle choisi par l\'analyse', () => {
   let t: TestHub; let base = ''; let close: () => Promise<void>;
   before(async () => {
-    t = makeHub({ nodes: [{ id: 'dev', caps: ['build', 'architect'], max_parallel: 3 }, { id: 'qa1', caps: ['qa'], max_parallel: 3 }] });
+    t = makeHub({ github: true, nodes: [{ id: 'dev', caps: ['build', 'architect'], max_parallel: 3 }, { id: 'qa1', caps: ['qa'], max_parallel: 3 }] });
     const server = createServerFor(t.hub); await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     close = async () => { server.closeAllConnections(); await new Promise(r => server.close(r)); await t.close(); };

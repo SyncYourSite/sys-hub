@@ -403,7 +403,11 @@ export interface EngineHooks {
   knowledge?: (project: string) => string;
   /** Enregistre (et publie) la connaissance du projet approuvée à une relecture. */
   saveKnowledge?: (project: string, text: string, why: string) => Promise<unknown>;
+  /** Livraison (ship): la pull request de la branche dans son dépôt et dans chacun des dépôts liés au projet (front, back…).
+   *  title: la 1re ligne de la tâche. Par dépôt: son adresse (exists: déjà ouverte), passé (rien de changé) ou l'erreur. */
+  openPrs?: (o: { prId: string; project: string; branch: string; base: string | null; title: string; pipeline: string }) => Promise<PrOutcome[]>;
 }
+export interface PrOutcome { repo: string; url?: string | null; exists?: true; skipped?: true; reason?: string; error?: string }
 export interface PreviewTarget { host: string; node: string; app: string }
 /** Pour l'agent qui teste dans le navigateur: l'application de la branche que le hub construit déjà, celle que la personne
  *  relira ensuite (pile Docker « hub-<run> » de la VM, même accès Docker que l'agent). */
@@ -809,8 +813,11 @@ export class PipelineEngine extends EventEmitter {
     }
     if (step.type === 'command') {
       this.addVisit(prId, step.id, 'cmd');
+      // arrêtée: « Relancer » refait la livraison depuis son entrée (push, puis pull requests: celles déjà ouvertes sont reprises)
+      const entry: Entry = { step: step.id, edge: via.id, fromRun, ...(human !== undefined ? { human } : {}) };
       const pushed = p.steps.filter(s => s.push).map(s => this.lastRunOf(prId, s.id)).filter((r): r is RunRow => !!r);
-      for (const r of pushed) { try { await this.runs.push(r.id); } catch (e) { this.stuck(prId, `ship: push impossible: ${(e as Error).message}`, step.id); return; } }
+      for (const r of pushed) { try { await this.runs.push(r.id); } catch (e) { this.stuck(prId, `ship: push impossible: ${(e as Error).message}`, step.id, entry); return; } }
+      await this.openPrs(prId, step, pushed, entry);
       return;
     }
     if (step.type === 'team') { await this.enterTeam(prId, step, via, fromRun, human, images); return; }
@@ -1092,6 +1099,26 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
     this.addVisit(prId, step.id, runId);
     this.resumed(prId, step, round);
     this.log(`${step.id}: les ${tasks.length} tâche(s) sont faites, fusion des branches dans ${pr.branch}`);
+  }
+
+  /** Livraison: la pull request de chaque branche livrée (celle où l'équipe a fusionné ses branches, celles des étapes
+   *  « push »), dans son dépôt et dans chaque dépôt lié qui a la branche. Un dépôt en échec arrête le workflow ici. */
+  private async openPrs(prId: string, step: Step, pushed: RunRow[], entry: Entry) {
+    const open = this.hooks.openPrs; if (!open) return;
+    const pr = this.row(prId)!; const p = this.spec(pr);
+    const want = new Map<string, { repo: string; branch: string }>();
+    for (const s of p.steps) if (s.type === 'team' && s.merge !== false) { const repo = this.repoOf(s, pr); want.set(`${repo} ${pr.branch}`, { repo, branch: pr.branch }); }
+    for (const r of pushed) if (r.branch) want.set(`${r.repo} ${r.branch}`, { repo: r.repo, branch: r.branch });
+    const title = (pr.task.split('\n').map(l => l.trim()).find(Boolean) ?? '').slice(0, 120) || pr.pipeline;
+    for (const w of want.values()) {
+      let res: PrOutcome[];
+      try { res = await open({ prId, project: w.repo, branch: w.branch, base: pr.base, title, pipeline: pr.pipeline }); }
+      catch (e) { this.stuck(prId, `ship : pull request de ${w.branch} impossible : ${(e as Error).message}`, step.id, entry); return; }
+      const bad = res.filter(x => x.error);
+      if (bad.length) { this.stuck(prId, `ship : pull request impossible dans ${bad.map(x => `${x.repo} (${String(x.error).slice(0, 300)})`).join(', ')}`, step.id, entry); return; }
+      const urls = res.filter(x => x.url).map(x => `${x.repo} ${x.url}${x.exists ? ' (déjà ouverte)' : ''}`);
+      this.log(`ship : ${urls.length ? `pull request ${urls.join(', ')}` : `pas de pull request pour ${w.branch} (rien de changé)`}`);
+    }
   }
 
   /** La manche repart (une tâche ou la fusion lancée): l'arrêt de cette équipe qui n'a plus lieu d'être (aucun agent, aucun

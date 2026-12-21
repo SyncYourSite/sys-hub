@@ -105,7 +105,7 @@ async function demo() {
   const dir = resolve(flag('dir') ?? join(process.env.TMPDIR ?? '/tmp', `syshub-demo-${Date.now().toString(36)}`));
   mkdirSync(dir, { recursive: true });
   const sb = buildSandbox({
-    root: dir, repos: ['demo'], pollMs: 400,
+    root: dir, repos: ['demo'], pollMs: 400, github: true,   // la livraison ouvre ses pull requests (faux gh)
     env: { STUB_ECHO: '0' },   // pas d'écho « reçu: <consigne> » du faux claude: les terminaux ressemblent au vrai
     nodes: [{ id: 'dev-hub', caps: ['build', 'architect'], max_parallel: 2 }, { id: 'qa-hub', caps: ['qa'], max_parallel: 3 }, { id: 'docker-vm', caps: ['docker'], max_parallel: 1 }],
   });

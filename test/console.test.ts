@@ -70,7 +70,7 @@ const prState = (t: TestHub, id: string) => t.hub.db.get<{ state: string }>('SEL
 
 describe('relecture humaine en conditions réelles: l\'application de la branche tourne et s\'ouvre dans le navigateur', () => {
   it('porte avec preview: application démarrée sur la machine qa, relayée sur 127.0.0.1, guide de l\'agent, arrêt à la décision', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const pr = await t.hub.engine.start(flow, 'Ajoute une page');
       const g = await waitFor(() => t.hub.db.get<{ id: string; preview_run: string }>(`SELECT id, preview_run FROM gates WHERE pipeline_run_id=? AND state='pending'`, pr), 30_000, 'porte');
@@ -100,7 +100,7 @@ describe('relecture humaine en conditions réelles: l\'application de la branche
 
 describe('workflow bloqué: relancer l\'étape', () => {
   it('verdict absent → bloqué; relancer l\'étape reprend la même session avec la raison, puis le workflow continue', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const y = 'name: t-stuck\nrepo: demo\nsteps:\n  - { id: task, type: input }\n  - { id: test, type: agent, role: qa, node_cap: qa, verdict: .hub/verdict.json, prompt: "STUB say je teste" }\n  - { id: after, type: agent, role: build, node_cap: build, prompt: "STUB say suite" }\nedges:\n  - { id: e1, from: task, to: test }\n  - { id: e2, from: test, to: after, when: pass }\n';
       const pr = await t.hub.engine.start(y, 'x');
@@ -120,7 +120,7 @@ describe('workflow bloqué: relancer l\'étape', () => {
 
 describe('invite de la console: écrire à un agent', () => {
   it('session finie: le message la reprend (même session Claude Code), la chaîne garde tous les tours', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const id = t.hub.runs.launch({ nodeId: 'dev', task: agentTask('STUB say bonjour') });
       await settle(t.hub, id);
@@ -133,7 +133,7 @@ describe('invite de la console: écrire à un agent', () => {
     } finally { await t.close(); }
   });
   it('dans un workflow terminé: discuter avec build ne relance pas la suite, et le workflow reste terminé', async () => {
-    const t = makeHub({ nodes: NODES });
+    const t = makeHub({ github: true, nodes: NODES });
     try {
       const simple = 'name: t-chat\nrepo: demo\nsteps:\n  - { id: task, type: input }\n  - { id: build, type: agent, role: build, node_cap: build, tools: [Edit], prompt: "STUB say ok" }\n  - { id: after, type: agent, role: qa, node_cap: qa, detach: false, prompt: "STUB say suite" }\nedges:\n  - { id: e1, from: task, to: build }\n  - { id: e2, from: build, to: after }\n';
       const pr = await t.hub.engine.start(simple, 'x');

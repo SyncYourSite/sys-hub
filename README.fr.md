@@ -92,7 +92,9 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
   apparaissent en sous-tâches.
 - **Git, simplement** : chaque tâche a sa branche. Tu la crées, tu regardes les changements, tu commits ce qu'un agent a
   laissé, tu pousses, et tu ouvres une pull request avec le compte GitHub de la machine. Personne ne pousse directement
-  sur `main`.
+  sur `main`. Une fois la relecture validée, l'étape `ship` du workflow ouvre la pull request toute seule, dans le dépôt
+  du projet et dans chaque dépôt lié que la tâche a changé, et leurs liens apparaissent dans l'activité de la tâche. Si
+  GitHub refuse, le workflow s'arrête sur `ship` avec la raison, et « Relancer » réessaie.
 - **Un graphe Git comme celui de VS Code** : des lignes compactes, les étiquettes des branches, et ce qui est **sur
   origin** (☁) ou **pas encore poussé** (↑, avec la machine qui l'a). Une branche qui n'existe que sur la machine d'un
   agent se pousse depuis là, en un clic.

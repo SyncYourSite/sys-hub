@@ -278,5 +278,38 @@ describe('dépôts liés: API du hub et tâches envoyées aux machines', () => {
     assert.equal(pr.status, 200, JSON.stringify(pr.j));
     assert.deepEqual(pr.j.repos.map((x: any) => [x.repo, x.url]), [['demo', 'https://github.com/octo-stub/demo/pull/1'], ['demo-front', 'https://github.com/octo-stub/demo/pull/1']]);
     assert.equal(readFileSync(join(t.sb.stubState, 'gh', 'pr-calls'), 'utf8').match(/^pr create --head n\/task-both /gm)?.length, 2, 'une pull request dans chaque dépôt');
+    const act = t.hub.tasks.activity(tk.id).items.filter((x: any) => x.event === 'pr');
+    assert.deepEqual(act.map((x: any) => [x.text, x.by]), [['Pull requests : demo https://github.com/octo-stub/demo/pull/1 · demo-front https://github.com/octo-stub/demo/pull/1', 'toi']]);
+  });
+
+  it('livraison (ship) après la relecture validée: une pull request dans le dépôt du projet ET dans le dépôt lié, leurs liens dans la tâche', async () => {
+    mkdirSync(join(t.sb.stubState, 'gh'), { recursive: true }); writeFileSync(join(t.sb.stubState, 'gh', 'hosts'), 'token');
+    const calls = join(t.sb.stubState, 'gh', 'pr-calls'); const before = existsSync(calls) ? readFileSync(calls, 'utf8').length : 0;
+    // le dev change le back et le front (le dépôt lié est à côté de son worktree, sur la même branche)
+    const front = 'd=../.links/$(basename $PWD)/demo-front; echo f > $d/ship.txt; git -C $d add -A; git -C $d commit -qm front';
+    const id = await t.hub.engine.start(`
+name: t-ship-links
+repo: demo
+steps:
+  - { id: task, type: input }
+  - { id: build, type: agent, role: build, node_cap: build, push: true, tools: [Edit], prompt: "STUB write ship.txt b\\nSTUB commit back\\nSTUB bash ${front}" }
+  - { id: review, type: gate, preview: false }
+  - { id: ship, type: command, command: ship }
+edges:
+  - { id: e_start, from: task, to: build, label: "Fais-le.", handoff: { task: true } }
+  - { id: e_review, from: build, to: review }
+  - { id: e_ship, from: review, to: ship, when: ok }
+`, 'Connexion des deux côtés');
+    const g = await waitFor(() => t.hub.db.get<{ id: string }>(`SELECT id FROM gates WHERE pipeline_run_id=? AND state='pending'`, id), 30_000, 'relecture');
+    const br = t.hub.db.get<{ branch: string }>('SELECT branch FROM pipeline_runs WHERE id=?', id)!.branch;
+    assert.equal(gitOut(t.sb.origin('demo-front'), 'show', `${br}:ship.txt`), 'f', 'le front est poussé sur la même branche');
+    assert.ok(!existsSync(calls) || readFileSync(calls, 'utf8').length === before, 'rien avant ta validation');
+    await t.hub.engine.decideGate(g.id, 'ok', '');
+    await waitFor(() => t.hub.db.get<{ state: string }>('SELECT state FROM pipeline_runs WHERE id=?', id)?.state === 'done', 30_000, 'workflow terminé');
+    const card = t.hub.tasks.cardOf(id)!;
+    const made = readFileSync(calls, 'utf8').slice(before);
+    assert.equal(made.match(new RegExp(`^pr create --head ${br} --base main --title ${card.key} Connexion des deux côtés `, 'gm'))?.length, 2, 'une pull request dans le back et une dans le front');
+    const act = t.hub.tasks.activity(card.id).items.filter((x: any) => x.event === 'pr');
+    assert.deepEqual(act.map((x: any) => [x.text, x.by]), [['Pull requests : demo https://github.com/octo-stub/demo/pull/1 · demo-front https://github.com/octo-stub/demo/pull/1', 'workflow']]);
   });
 });

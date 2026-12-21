@@ -259,6 +259,12 @@ describe('tâches: tableau, panneau, activité, glisser (Playwright + Chrome)', 
     const ev = page.locator('#drawer .ta-e', { hasText: 'Statut : À faire → En test' });
     await ev.waitFor({ timeout: 15_000 });
     assert.match((await ev.textContent()) ?? '', /· toi/);
+    // une pull request ouverte (livraison du workflow): son adresse, en lien, dans l'activité
+    t.hub.tasks.notePrs(A, [{ repo: 'demo', url: 'https://github.com/octo-stub/demo/pull/7' }, { repo: 'demo-front', skipped: true }], 'workflow');
+    const prEv = page.locator('#drawer .ta-e', { hasText: 'Pull request : demo' });
+    await prEv.waitFor({ timeout: 15_000 });
+    assert.equal(await prEv.locator('a[href="https://github.com/octo-stub/demo/pull/7"]').count(), 1, 'un lien vers la pull request');
+    assert.match((await prEv.textContent()) ?? '', /demo-front : rien de changé · workflow/);
     // la priorité: le même genre de menu
     await page.locator('#drawer [data-key="tp-prio"]').click();
     await menu.locator('[role=menuitemradio]', { hasText: 'Urgente' }).click();
