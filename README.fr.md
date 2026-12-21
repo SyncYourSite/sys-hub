@@ -234,6 +234,11 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 - La page *Infrastructure* montre en direct les conteneurs de la VM, par workflow : ils apparaissent et disparaissent quand les agents les lancent ou les arrêtent, avec le processeur et la mémoire chaque seconde, et les derniers changements. Elle montre aussi le journal du nettoyage, et permet de donner ou de retirer l'accès de chaque machine (le hub installe le client docker s'il manque).
   Le client docker s'installe avec sudo : coche plutôt « Donner l'accès à la VM Docker » dans l'installation de la machine,
   et le mot de passe admin que tu y donnes sert une seule fois, pour l'installation et pour l'accès.
+- Plusieurs VM Docker : chaque machine d'agents en utilise une, choisie dans *Infrastructure* (ses conteneurs de test, son navigateur
+  de test et les applications des relectures y tournent). Pour lancer les conteneurs des tests sur une machine de test et garder un autre
+  serveur pour l'hébergement : ajoute la machine de test une seconde fois, même adresse, autre utilisateur (`agentdocker`), avec la seule
+  capacité `docker` ; donne à la machine de test l'accès à celle-ci ; puis, dans les réglages du projet, mets-la en « Test et hébergement »
+  et l'autre serveur en « Hébergement seul ».
 
 ### Un navigateur de test, à regarder en direct
 

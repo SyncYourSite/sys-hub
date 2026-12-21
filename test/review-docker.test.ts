@@ -58,6 +58,17 @@ describe('relecture: où lancer l\'application (réglages du projet)', () => {
     assert.equal(reviewTarget({ ...c, hosts: [{ node: 'dev1', mode: 'test-host' }] }, nodes), 'no-host', 'une machine sans Docker n\'est pas une VM');
     assert.equal(reviewTarget({ ...c, test: { ...c.test, servers: ['vm1'] }, dev: { ...c.dev, servers: [] } }, nodes), 'no-node', 'la VM n\'a pas le code');
   });
+  it('plusieurs VM: la machine lance l\'application sur SA VM Docker, si le projet y fait ses tests; sinon une autre machine de l\'équipe, sinon le dire', () => {
+    const c = { ...defaultConf('demo', nodes), apps: [{ name: 'site', server: 'vm1' }] };
+    const on = (m: Record<string, string>) => (id: string) => m[id];
+    const only = (...v: string[]) => ({ ...c, hosts: ['vm1', 'vm2'].map(node => ({ node, mode: v.includes(node) ? 'test-host' as const : 'host' as const })) });
+    // tests sur la VM de la machine de test, applications en ligne sur l'autre: la relecture suit la machine de test
+    assert.deepEqual(reviewTarget(only('vm2'), nodes, on({ qa1: 'vm2', dev1: 'vm1' })), { host: 'vm2', node: 'qa1', app: 'app' });
+    assert.deepEqual(reviewTarget(only('vm1', 'vm2'), nodes, on({ qa1: 'vm2', dev1: 'vm1' })), { host: 'vm2', node: 'qa1', app: 'app' }, 'pas la VM de l\'application si la machine de test ne la joint pas');
+    assert.deepEqual(reviewTarget(only('vm1'), nodes, on({ qa1: 'vm2', dev1: 'vm1' })), { host: 'vm1', node: 'dev1', app: 'site' }, 'la machine de dev, qui la joint');
+    assert.equal(reviewTarget(only('vm1'), nodes, on({ qa1: 'vm2', dev1: 'vm2' })), 'no-access');
+    assert.equal(reviewTarget(only('vm1'), nodes, on({})), 'no-access', 'leur VM n\'est plus dans le hub');
+  });
   it('validation: preview: false (aucune application) et true (par défaut) acceptés; autre chose refusé', () => {
     const y = (pv: unknown) => validatePipeline({ name: 'p', repo: 'demo', steps: [{ id: 'task', type: 'input' }, { id: 'r', type: 'gate', preview: pv }], edges: [{ from: 'task', to: 'r' }] }, { scripts: new Set(['preview']) }).errors;
     assert.deepEqual(y(false), []); assert.deepEqual(y(true), []); assert.deepEqual(y({ node_cap: 'qa' }), []);

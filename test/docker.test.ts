@@ -6,6 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeHub, waitFor, type TestHub } from './helpers.ts';
 import { PKG_ROOT } from '../src/install.ts';
+import { Db } from '../src/db.ts';
+import { DockerHosts } from '../src/docker.ts';
+import type { NodeConf } from '../src/types.ts';
 
 // Tout passe par le faux docker (test/stub/docker): jamais le vrai Docker de la machine.
 const STUB = join(PKG_ROOT, 'test', 'stub');
@@ -240,3 +243,72 @@ describe('VM Docker partagée: le nettoyeur supprime ce que plus aucun agent n\'
   });
 });
 void execFileSync;
+
+// Les tests sur la machine de test, les applications en ligne sur l'hébergement: chaque machine d'agents a SA VM Docker.
+// Transport simulé (aucun SSH, rien dans le vrai ~/.ssh): ce que chaque machine a reçu, et les clés acceptées par chaque VM.
+describe('plusieurs VM Docker: chaque machine d\'agents a la sienne', () => {
+  const N = (id: string, caps: string[], host: string, user = 'agent'): NodeConf => ({ id, caps, max_parallel: 1, host, user });
+  function setup() {
+    const data = mkdtempSync(join(tmpdir(), 'hub-vms-')); const db = new Db(':memory:');
+    // « test-docker »: la machine de test, ajoutée une 2e fois avec la seule capacité docker et un autre utilisateur
+    let nodes = [N('dev', ['build'], '10.0.0.1'), N('test', ['qa'], '10.0.0.3'), N('host', ['docker'], '10.0.0.4'), N('test-docker', ['docker'], '10.0.0.3', 'agentdocker')];
+    writeFileSync(join(data, 'known_hosts'), nodes.map(n => `${n.host} ssh-ed25519 AAAAcle${n.host}`).join('\n') + '\n');
+    const env: Record<string, { host: string; user: string }> = {}; const keys: Record<string, Set<string>> = { host: new Set(), 'test-docker': new Set() };
+    const down = new Set<string>(); const logs: string[] = [];
+    const d = new DockerHosts({ db, data, nodes: () => nodes, log: m => logs.push(m), transport: { exec: async (n, cmd, stdin = '') => {
+      const ok = (o: unknown = { ok: true }) => ({ code: 0, stdout: `${typeof o === 'string' ? o : JSON.stringify(o)}\n`, stderr: '' });
+      if (down.has(n.id)) return { code: 255, stdout: '', stderr: 'connexion refusée' };
+      if (cmd === 'docker-client-status') return ok({ cli: '29.1.3', compose: '2.40', configured: !!env[n.id], host: env[n.id]?.host ?? '', reach: env[n.id] ? 'ok' : 'none', server: '29.1.3' });
+      if (cmd === 'docker-client-key') return ok(`ssh-ed25519 ${'A'.repeat(68)} hub-docker-${n.id}`);
+      if (cmd === 'docker-allow') { keys[n.id]!.add(stdin.trim().split(' ')[2]!); return ok(); }
+      if (cmd === 'docker-revoke') { keys[n.id]!.delete(stdin.trim().split(' ')[2]!); return ok(); }
+      if (cmd === 'docker-client-config') { const j = JSON.parse(stdin); assert.ok(j.known_hosts.every((l: string) => l.startsWith(`${j.host} `)), 'empreinte de cette VM'); env[n.id] = { host: j.host, user: j.user }; return ok(); }
+      if (cmd === 'docker-client-remove') { delete env[n.id]; return ok(); }
+      throw new Error(`commande inattendue: ${cmd}`);
+    } } });
+    return { d, db, env, keys, down, logs, setNodes: (f: (n: NodeConf[]) => NodeConf[]) => { nodes = f(nodes); }, done: () => rmSync(data, { recursive: true, force: true }) };
+  }
+  const busy = (db: Db, state: string, purpose: string | null = null) => db.run('INSERT INTO runs(id,node_id,state,purpose,task) VALUES(?,?,?,?,?)', 'r_travail1', 'test', state, purpose, '{}');
+
+  it('sans choix: la 1re VM; la machine de test passe sur la sienne: adresse, utilisateur et clé de la nouvelle, accès à l\'ancienne retiré', async () => {
+    const x = setup();
+    try {
+      await x.d.grant('dev'); await x.d.grant('test');
+      assert.deepEqual([x.d.vmOf('dev')!.id, x.d.vmOf('test')!.id], ['host', 'host']);
+      const st = await x.d.grant('test', 'test-docker');
+      assert.equal(st.vm, 'test-docker'); assert.equal(x.d.vmOf('test')!.id, 'test-docker'); assert.equal(x.d.vmOf('dev')!.id, 'host', 'les autres machines ne bougent pas');
+      assert.deepEqual(x.env.test, { host: '10.0.0.3', user: 'agentdocker' });
+      assert.deepEqual([[...x.keys.host!], [...x.keys['test-docker']!]], [['hub-docker-dev'], ['hub-docker-test']], 'une seule VM accepte la clé de chaque machine');
+      await x.d.grant('test'); assert.equal(x.d.vmOf('test')!.id, 'test-docker', 'redonner l\'accès sans choisir: la même VM');
+      await assert.rejects(x.d.grant('test', 'dev'), /n'est pas une VM Docker/);
+      await x.d.revoke('test');
+      assert.equal(x.keys['test-docker']!.size, 0, 'retiré de SA VM, pas de la 1re'); assert.deepEqual([...x.keys.host!], ['hub-docker-dev']); assert.equal(x.env.test, undefined);
+    } finally { x.done(); }
+  });
+
+  it('un agent travaille sur la machine: changement refusé, rien n\'a bougé; l\'application d\'une relecture ne bloque pas', async () => {
+    const x = setup();
+    try {
+      await x.d.grant('test'); busy(x.db, 'waiting_human');
+      await assert.rejects(x.d.grant('test', 'test-docker'), /1 agent\(s\) travaillent sur test, avec leurs conteneurs sur host/);
+      assert.equal(x.d.vmOf('test')!.id, 'host'); assert.equal(x.env.test!.host, '10.0.0.4'); assert.equal(x.keys['test-docker']!.size, 0);
+      await x.d.grant('test');                                           // la même VM: rien ne change pour lui
+      x.db.run('DELETE FROM runs'); busy(x.db, 'running', 'preview');
+      await x.d.grant('test', 'test-docker'); assert.equal(x.d.vmOf('test')!.id, 'test-docker');
+    } finally { x.done(); }
+  });
+
+  it('accès donné avant que le hub le note: retrouvé par l\'adresse que dit la machine; ancienne VM injoignable ou retirée du hub: dit, sans bloquer', async () => {
+    const x = setup();
+    try {
+      x.env.test = { host: '10.0.0.3', user: 'agentdocker' };
+      assert.equal(x.d.vmOf('test')!.id, 'host', 'pas encore noté: la 1re');
+      assert.equal((await x.d.clientStatus('test')).vm, 'test-docker'); assert.equal(x.d.vmOf('test')!.id, 'test-docker');
+      assert.equal((await x.d.clientStatus('dev')).vm, null, 'pas d\'accès');
+      x.down.add('test-docker'); await x.d.grant('test', 'host');
+      assert.equal(x.d.vmOf('test')!.id, 'host'); assert.ok(x.logs.some(l => /test est passé sur host, mais test-docker garde encore sa clé : connexion refusée/.test(l)), x.logs.join(' | '));
+      x.down.clear(); await x.d.grant('test', 'test-docker'); x.setNodes(ns => ns.filter(n => n.id !== 'test-docker'));
+      assert.equal(x.d.vmOf('test'), undefined, 'VM retirée du hub: ne pas en inventer une autre');
+    } finally { x.done(); }
+  });
+});

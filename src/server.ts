@@ -158,7 +158,7 @@ export function createServerFor(hub: Hub): Server {
     const ov = new Map(hub.mcp.overview().nodes.map(x => [x.id, x]));
     return {
       nodes: hub.nodes().map(n => { const r = rows.get(n.id); let h: any = {}; try { h = JSON.parse(r?.last_health ?? '{}'); } catch { /* illisible */ }
-        return { id: n.id, caps: n.caps, dockerOnly: dockerOnly(n), state: r?.state ?? 'unknown', os: h.os ?? null, hasRepo: h.repos?.[p] === 'ok', mcp: ov.get(n.id)?.servers ?? {} }; }),
+        return { id: n.id, caps: n.caps, dockerOnly: dockerOnly(n), dockerVm: dockerOnly(n) ? null : hub.docker.vmOf(n.id)?.id ?? null, state: r?.state ?? 'unknown', os: h.os ?? null, hasRepo: h.repos?.[p] === 'ok', mcp: ov.get(n.id)?.servers ?? {} }; }),
       roles: [...(hub.ctx().roles ?? [])].sort(), mcp: Object.entries(hub.mcp.cur.servers).map(([name, x]) => ({ name, nodes: x.nodes ?? null, note: x.note ?? null, preset: x.preset ?? null })),
       pipelines: hub.pipelinesOf(p), catalog: Object.entries(MCP_CATALOG).map(([key, x]) => ({ key, label: x.label, note: x.note, needs: x.needs ?? null, allow: x.allow })),
       file: `projects/${p}/team.yml`,
@@ -431,7 +431,8 @@ export function createServerFor(hub: Hub): Server {
         if (m === 'GET' && b && c === 'log') return send(res, 200, await hub.docker.reaperLog(b));
         if (m === 'POST' && b && c === 'watch') return send(res, 200, hub.docker.watch(b));
         if (m === 'GET' && b && c === 'client') return send(res, 200, await hub.docker.clientStatus(b));
-        if (m === 'POST' && b && c === 'grant') return send(res, 200, await hub.docker.grant(b));
+        // host: la VM Docker choisie (sinon celle de la machine, sinon la 1re)
+        if (m === 'POST' && b && c === 'grant') return send(res, 200, await hub.docker.grant(b, typeof body.host === 'string' && body.host ? body.host : undefined));
         if (m === 'POST' && b && c === 'revoke') return send(res, 200, await hub.docker.revoke(b));
       } catch (e) { if (e instanceof HttpError) throw e; throw bad((e as Error).message); }
     }

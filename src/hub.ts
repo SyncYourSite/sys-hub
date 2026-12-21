@@ -157,7 +157,8 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
       const r = await memory.setKnowledge(repo, text, why); bus.emit('push', { type: 'project', data: repo }); return r;
     },
     // relecture: l'application de la branche sur le serveur « Test et hébergement » du projet (réglages du projet)
-    previewTarget: repo => { const c = confIf(repo); return c ? reviewTarget(c, nodes) : 'no-host'; },
+    previewTarget: repo => { const c = confIf(repo); return c ? reviewTarget(c, nodes, id => docker.vmOf(id)?.id) : 'no-host'; },
+    dockerVmOf: id => docker.vmOf(id)?.id,
     baseOf: (project, repo) => PROJECT_RE.test(project) ? baseFor(project, repo) : null,
     // l'application laissée en marche par le test (previews créé plus bas, appelé seulement après)
     reusePreview: (gateId, prepared): Promise<boolean> | null => previews.reuse(gateId, prepared),
@@ -287,7 +288,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     log: (text, level) => { logs.add({ source: 'hub', node: null, level: level ?? 'info', kind: 'docker', text }); }, onChange: () => bus.emit('push', { type: 'docker', data: null }),
     installClient: id => setup.dockerClient(id), onLive: (host, data) => bus.emit('push', { type: 'docker-live', data: { host, ...data } }) });
   setup.grantDocker = id => docker.grant(id);     // option « accès à la VM Docker » de l'installation d'une machine
-  const browsers = new Browsers({ db, transport, relays, nodes: () => nodes, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'docker', text }); } });
+  const browsers = new Browsers({ db, transport, relays, nodes: () => nodes, vmOf: id => docker.vmOf(id), log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'docker', text }); } });
   runs.on('run:finished', (r: RunRow) => browsers.release(r.id));    // navigateur de test arrêté quand plus rien ne s'en sert
   runs.prepare = (r, n, t) => browsers.prepare(r, n, t);
   const ghHub = new GitHubAccount({ data: cfg.data, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'github', text }); bus.emit('push', { type: 'github', data: 'hub' }); } });

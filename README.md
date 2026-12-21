@@ -225,6 +225,10 @@ forced command carries the orders, and a single journal records everything.
 - *Infrastructure* shows the VM's containers live, grouped by workflow: they appear and disappear as agents start and stop them, with CPU and memory every second and the latest changes. It also shows the cleanup log, and lets you give or remove each machine's access (the hub installs the docker client if it is missing).
   Installing the docker client needs sudo: tick « Donner l'accès à la VM Docker » in the machine's installation instead,
   and the admin password you give there is used once, for the installation and the access.
+- Several Docker VMs: each agent machine uses one, chosen in *Infrastructure* (its test containers, test browser and review apps run there).
+  To run the tests' containers on a test machine and keep another server for hosting only: add the test machine a second time,
+  same address, another user (`agentdocker`), with the single capability `docker`; give the test machine access to it; then in the project
+  settings, set it to *Test & Host* and the hosting server to *Host only*.
 
 ### A test browser you can watch live
 

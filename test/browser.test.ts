@@ -114,6 +114,27 @@ describe('navigateur de test (VM Docker, faux docker)', () => {
     } finally { app.close(); await t.close(); }
   });
 
+  it('hub: plusieurs VM Docker: le navigateur démarre sur celle de la machine de la session (elle l\'y pilote), pas sur la 1re', async () => {
+    const t: TestHub = makeHub({ nodes: [{ id: 'dev', caps: ['build'] }, { id: 'dock', caps: ['docker'] }, { id: 'dock2', caps: ['docker'] }] });
+    try {
+      const nodeHub = (id: string) => t.hub.nodes().find(x => x.id === id)!.local!.hub_home;
+      mkdirSync(join(nodeHub('dev'), 'docker'), { recursive: true });
+      writeFileSync(join(nodeHub('dev'), 'docker', 'env'), 'DOCKER_HOST=ssh://syshub-docker\nHUB_DOCKER_ADDR=dock2\n');
+      writeFileSync(join(t.sb.stubState, 'docker.json'), JSON.stringify({ containers: [], networks: [], volumes: [] }));
+      const img = await t.hub.transport.exec(t.hub.nodes().find(n => n.id === 'dock2')!, 'docker-browser-image'); assert.equal(img.code, 0, img.stderr);
+      const vm = (v: string) => t.hub.db.run('INSERT INTO nodes(id,docker_vm) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET docker_vm=excluded.docker_vm', 'dev', v);
+      const launch = () => t.hub.runs.launch({ nodeId: 'dev', task: { ...agentTask('go\nSTUB sleep 1', { tools: ['Read'] }), browser: true } });
+      vm('dock2');
+      const a = launch(); await waitFor(() => t.hub.runs.get(a)!.state === 'done', 20_000, 'session finie');
+      assert.equal(t.hub.db.get<{ host: string }>('SELECT host FROM browsers WHERE key=?', a)!.host, 'dock2');
+      assert.ok(existsSync(join(nodeHub('dock2'), 'docker', 'browsers', `${a}.token`)), 'démarré par cette VM'); assert.ok(!existsSync(join(nodeHub('dock'), 'docker', 'browsers', `${a}.token`)));
+      // sa VM n'est plus dans le hub: refus clair, pas un navigateur ailleurs que l'agent ne pourrait pas piloter
+      vm('disparue');
+      const b = launch(); await waitFor(() => t.hub.runs.get(b)!.state === 'failed', 20_000, 'session refusée');
+      assert.match(t.hub.runs.get(b)!.note ?? '', /la VM Docker de dev n'est plus dans le hub/);
+    } finally { await t.close(); }
+  });
+
   it('hub: navigateur arrêté quand plus rien ne s\'en sert; gardé pendant une question et repris par la réponse', async () => {
     const t: TestHub = makeHub({ nodes: [{ id: 'dev', caps: ['build'] }, { id: 'dock', caps: ['docker'] }] });
     try {

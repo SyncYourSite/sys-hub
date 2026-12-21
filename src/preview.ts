@@ -41,7 +41,7 @@ export interface PreviewInfo {
   /** Démarrage: l'étape en cours (construction de l'image, copie du code…). why: pourquoi pas de conteneur (repli sur la machine). */
   step?: string; why?: string;
   /** state « none » (aucune application lancée): pourquoi, et le projet (lien vers ses réglages). */
-  reason?: 'disabled' | 'no-repo' | 'no-host' | 'no-node' | 'no-script' | 'not-started'; project?: string;
+  reason?: 'disabled' | 'no-repo' | 'no-host' | 'no-node' | 'no-access' | 'no-script' | 'not-started'; project?: string;
   /** published: lien direct sur l'adresse de la VM Docker (réglage de la VM), sans le hub ni jeton. publishError: la VM
    *  devait la publier mais n'a pas pu (le lien passe alors par le hub). */
   published?: boolean; publishError?: string;
@@ -50,15 +50,20 @@ export interface PreviewInfo {
 }
 /** Où lancer l'application d'une relecture, d'après les réglages du projet: la VM Docker « Test et hébergement » (de préférence
  *  celle de la 1re application hébergée), la machine qui a le code et qui lance le conteneur (1er serveur de TEST, sinon de DEV),
- *  le nom de l'application (1re application de cette VM, sinon « app »). Sinon ce qui manque. */
-export function reviewTarget(conf: ProjectConf, nodes: NodeConf[]): { host: string; node: string; app: string } | 'no-host' | 'no-node' {
+ *  le nom de l'application (1re application de cette VM, sinon « app »). Sinon ce qui manque.
+ *  vmOf: la VM Docker d'une machine (elle n'en joint qu'une). Donné: la 1re machine dont la VM est une de celles du projet. */
+export function reviewTarget(conf: ProjectConf, nodes: NodeConf[], vmOf?: (node: string) => string | undefined): { host: string; node: string; app: string } | 'no-host' | 'no-node' | 'no-access' {
   const byId = (id: string) => nodes.find(n => n.id === id);
   const vms = conf.hosts.filter(h => h.mode === 'test-host' && byId(h.node)?.caps.includes('docker')).map(h => h.node);
-  const host = conf.apps.map(a => a.server).find(s => vms.includes(s)) ?? vms[0];
-  if (!host) return 'no-host';
+  const best = conf.apps.map(a => a.server).find(s => vms.includes(s)) ?? vms[0];
+  if (!best) return 'no-host';
   const code = (id: string) => { const n = byId(id); return !!n && !n.caps.every(c => c === 'docker'); };
-  const node = conf.test.servers.find(code) ?? conf.dev.servers.find(code);
-  if (!node) return 'no-node';
+  const machines = [...conf.test.servers.filter(code), ...conf.dev.servers.filter(code)];
+  if (!machines.length) return 'no-node';
+  const reach = (id: string) => vmOf ? vmOf(id) : best;
+  const node = machines.find(id => vms.includes(reach(id) ?? ''));
+  if (!node) return 'no-access';
+  const host = reach(node)!;
   const app = conf.apps.find(a => a.server === host && /^[a-z0-9][a-z0-9_-]{0,39}$/.test(a.name))?.name ?? 'app';
   return { host, node, app };
 }

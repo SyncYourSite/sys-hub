@@ -24,8 +24,11 @@ export async function loadProjectConf(project, force = false) {
   // ouverte se redessine (sinon ses contrôles modifieraient un brouillon que plus rien ne regarde). Sans changement: on garde tout.
   const drop = changed && S.sdraft && S.sdraft[project] && !dirty(project);
   if (drop) delete S.sdraft[project];
+  // la VM Docker d'une machine a changé (Infrastructure): la carte « Hébergement » dit qui lance ses conteneurs où
+  const vms = (o) => JSON.stringify(((o && o.nodes) || []).map((n) => [n.id, n.dockerVm]));
+  const moved = !!opts(project) && vms(opts(project)) !== vms(r.options);
   (S.pconf ||= {})[project] = r.conf; (S.popts ||= {})[project] = r.options;
-  if (drop && project === S.project) { const cur = document.querySelector('#main .page.settings'); if (cur && cur.dataset.p === project) renderSettingsPage(true); }
+  if ((drop || moved) && project === S.project) { const cur = document.querySelector('#main .page.settings'); if (cur && cur.dataset.p === project) renderSettingsPage(true); }
   return r.conf;
 }
 /** Changement de projet: le hub enregistre le contexte du projet quitté dans les Brains. */
@@ -207,13 +210,19 @@ function baseCard(p) {
 function hostCard(p) {
   const c = draftOf(p); const op = opts(p); const mark = () => saveBar(p);
   const docker = op.nodes.filter((n) => n.caps.includes('docker'));
+  const vmOf = (id) => (op.nodes.find((n) => n.id === id) || {}).dockerVm;
+  const usedBy = (vm) => (docker.length > 1 ? op.nodes.filter((n) => !n.dockerOnly && n.dockerVm === vm).map((n) => n.id) : []);   // une seule VM: toutes, inutile à dire
   const rows = docker.map((n) => {
     const cur = c.hosts.find((x) => x.node === n.id);
     const seg = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': `Rôle de ${n.id}` }, [['test-host', 'Test et hébergement'], ['host', 'Hébergement seul']].map(([v, t]) =>
       h('button', { class: cur && cur.mode === v ? 'on' : '', role: 'radio', 'aria-checked': cur && cur.mode === v ? 'true' : 'false', disabled: !cur, onclick: () => { cur.mode = v; mark(); renderSettingsPage(true); } }, t)));
     return h('div', { class: `host-row${cur ? ' on' : ''}` }, toggle(!!cur, (v) => { if (v) c.hosts.push({ node: n.id, mode: 'test-host' }); else { c.hosts = c.hosts.filter((x) => x.node !== n.id); c.apps = c.apps.filter((a) => a.server !== n.id); } mark(); renderSettingsPage(true); }, `Héberger sur ${n.id}`),
-      nodeChip(n), h('span', { class: 'grow' }), seg);
+      nodeChip(n), usedBy(n.id).length ? h('span', { class: 'muted sm', text: `conteneurs de ${usedBy(n.id).join(', ')}` }) : null, h('span', { class: 'grow' }), seg);
   });
+  // la relecture lance l'application sur une VM « Test et hébergement » qu'une machine de l'équipe joint: sinon le dire ici
+  const team = [...c.test.servers, ...c.dev.servers].filter((id) => op.nodes.some((n) => n.id === id && !n.dockerOnly));
+  const tests = c.hosts.filter((x) => x.mode === 'test-host' && docker.some((n) => n.id === x.node)).map((x) => x.node);
+  const away = docker.length > 1 && team.length && tests.length && !team.some((id) => tests.includes(vmOf(id)));
   const apps = c.apps.map((a, i) => {
     const name = h('input', { class: 'mono', value: a.name, placeholder: 'api', 'aria-label': 'Nom de l\'application' });
     name.addEventListener('input', () => { a.name = name.value.trim().toLowerCase(); mark(); });
@@ -224,6 +233,7 @@ function hostCard(p) {
   return h('section', { class: 'card sc tc-host', 'data-team': 'host' },
     h('div', { class: 'sc-h' }, h('span', { class: 'sc-ic tc-host' }, icon('box', 'xs')), h('div', {}, h('h3', { text: 'Hébergement' }), h('div', { class: 'hint', text: 'Les serveurs Docker qui font tourner les conteneurs du projet.' }))),
     docker.length ? h('div', { class: 'host-list' }, rows) : h('div', { class: 'hint', text: 'Aucun serveur Docker : ajoute une VM Docker (page Infrastructure).' }),
+    away ? h('div', { class: 'warn-line', role: 'status', 'data-host-away': '', text: `Aucune machine de l'équipe ne lance ses conteneurs sur ${tests.join(', ')} : les relectures n'auront pas d'application. Coche leur VM en « Test et hébergement », ou change leur accès (Infrastructure → VM Docker).` }) : null,
     h('div', { class: 'hint', text: '« Test et hébergement » : les testeurs y lancent l\'application à tester, et les conteneurs y tournent. « Hébergement seul » : seulement les conteneurs.' }),
     h('h4', { text: 'Applications (une application = un serveur)' }),
     h('div', { class: 'app-list' }, apps.length ? apps : h('div', { class: 'hint', text: 'Aucune application déclarée.' })),

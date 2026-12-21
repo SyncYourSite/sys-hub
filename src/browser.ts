@@ -34,7 +34,8 @@ export class Browsers {
   private closing = new Map<string, NodeJS.Timeout>();
   private stopped = false;                                  // hub arrêté: plus aucun arrêt différé ne part
   closeAfterMs = CLOSE_MS;
-  private o: { db: Db; transport: Transport; nodes: () => NodeConf[]; log: (m: string) => void; retryMs?: number; relays?: Relays };
+  /** vmOf: la VM Docker des conteneurs d'une machine (src/docker.ts); la session y pilote son navigateur par docker exec. */
+  private o: { db: Db; transport: Transport; nodes: () => NodeConf[]; vmOf: (nodeId: string) => NodeConf | undefined; log: (m: string) => void; retryMs?: number; relays?: Relays };
   private relays: Relays;
   constructor(o: Browsers['o']) { this.o = o; this.relays = o.relays ?? new Relays({ range: null, host: '127.0.0.1' }); }
 
@@ -55,9 +56,10 @@ export class Browsers {
     if (!t.browser || (t.kind && t.kind !== 'agent')) return t;          // rien à préparer: réponse immédiate
     return this.start(run, node, t);
   }
-  private async start(run: RunRow, _node: NodeConf, t: TaskSpec): Promise<TaskSpec> {
-    const host = this.hosts()[0];
-    if (!host) throw new StartRefused('navigateur de test: aucune VM Docker (ajoute une machine avec la seule capacité « docker »)');
+  private async start(run: RunRow, node: NodeConf, t: TaskSpec): Promise<TaskSpec> {
+    if (!this.hosts().length) throw new StartRefused('navigateur de test: aucune VM Docker (ajoute une machine avec la seule capacité « docker »)');
+    const host = this.o.vmOf(node.id);
+    if (!host) throw new StartRefused(`navigateur de test: la VM Docker de ${node.id} n'est plus dans le hub (Infrastructure → VM Docker → donne-lui l'accès à une autre)`);
     const key = this.rootOf(run.id); const owner = t.owner ?? run.pipeline_run_id ?? run.id;
     if (!KEY.test(key) || !OWNER.test(owner)) throw new StartRefused('navigateur de test: identifiants invalides');
     let r;
@@ -67,6 +69,7 @@ export class Browsers {
     if (r.code !== 0 || !j) throw new StartRefused(`navigateur de test: ${r.stderr.trim().split('\n').pop() || `erreur ${r.code}`}`);
     if (j.building) throw new StartLater(`navigateur de test: construction de l'image sur ${host.id} (la première fois, quelques minutes)`, this.o.retryMs ?? 5000);
     if (typeof j.container !== 'string' || j.container !== `syshub-browser-${key}` || !/^[a-f0-9]{32,128}$/.test(j.token ?? '')) throw new StartRefused('navigateur de test: réponse illisible de la VM Docker');
+    if (this.row(run.id)?.host !== host.id) this.close(key);               // la machine a changé de VM: le relais d'avant mène à l'ancienne
     this.o.db.run(`INSERT INTO browsers(key,host,owner,container,token,created_at) VALUES(?,?,?,?,?,?)
       ON CONFLICT(key) DO UPDATE SET host=excluded.host, owner=excluded.owner, container=excluded.container, token=excluded.token`, key, host.id, owner, j.container, j.token, Date.now());
     if (j.created) this.o.log(`navigateur de test démarré sur ${host.id} pour la session ${run.id} (${j.container})`);

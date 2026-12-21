@@ -3,7 +3,9 @@
 //    son nettoyeur (node/docker-host.sh) arrête et supprime les conteneurs dont plus aucun agent ne se sert;
 //  - l'interface montre les conteneurs par workflow, avec « arrêter » et le journal du nettoyeur;
 //  - « donner l'accès » à une machine de dev: elle crée sa clé, la VM l'accepte réduite à « docker system dial-stdio »,
-//    puis la machine reçoit l'empreinte de la VM confirmée dans le hub (vérification stricte, pas de confiance aveugle).
+//    puis la machine reçoit l'empreinte de la VM confirmée dans le hub (vérification stricte, pas de confiance aveugle);
+//  - plusieurs VM Docker: chaque machine d'agents lance ses conteneurs sur UNE seule (nodes.docker_vm, choisie avec
+//    l'accès), par exemple les tests sur la machine de test et les applications en ligne sur l'hébergement.
 import { readFileSync, existsSync } from 'node:fs';
 import type { ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
@@ -45,6 +47,17 @@ export class DockerHosts {
     return r.stdout;
   }
   private json(out: string) { try { return JSON.parse(lastLine(out)); } catch { throw new Error('réponse illisible de la machine'); } }
+
+  /** La VM Docker où les agents d'une machine lancent leurs conteneurs. Accès donné avant que le hub le note: la 1re VM.
+   *  undefined: aucune, ou celle qui était notée n'est plus dans le hub. */
+  vmOf(devId: string): NodeConf | undefined {
+    const id = this.noted(devId); const hs = this.hosts();
+    return id ? hs.find(h => h.id === id) : hs[0];
+  }
+  private noted(devId: string) { return this.o.db.get<{ docker_vm: string | null }>('SELECT docker_vm FROM nodes WHERE id=?', devId)?.docker_vm ?? null; }
+  private note(devId: string, vm: string | null) {
+    if (this.noted(devId) !== vm) this.o.db.run('INSERT INTO nodes(id,docker_vm) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET docker_vm=excluded.docker_vm', devId, vm);
+  }
 
   /** Qui se sert encore de ses conteneurs: les workflows pas finis (en cours, en attente de toi) et les sessions actives hors
    *  workflow. L'application d'une relecture: tant que sa relecture l'attend seulement (décidée ou relancée: son arrêt a pu
@@ -237,34 +250,54 @@ export class DockerHosts {
     const tag = (h.ssh_port ?? 22) === 22 ? h.host : `[${h.host}]:${h.ssh_port}`;
     return readFileSync(file, 'utf8').split('\n').filter(l => l.startsWith(`${tag} `));
   }
-  async clientStatus(devId: string) { return this.json(await this.exec(this.node(devId), 'docker-client-status')); }
+  /** Ce que la machine dit de son accès, avec la VM que c'est (vm: son nom dans le hub, retrouvé par son adresse). */
+  async clientStatus(devId: string) {
+    const st = this.json(await this.exec(this.node(devId), 'docker-client-status'));
+    if (!st.configured) return { ...st, vm: null };
+    const same = this.hosts().filter(h => h.host && h.host === st.host); const cur = this.noted(devId);
+    const vm = same.find(h => h.id === cur) ?? same[0];
+    if (vm) this.note(devId, vm.id);                                   // la machine fait foi (accès donné avant cette note)
+    return { ...st, vm: vm?.id ?? this.vmOf(devId)?.id ?? null };
+  }
+  /** Donne à une machine l'accès à une VM Docker (hostId, sinon la sienne, sinon la 1re): ses agents y lancent leurs
+   *  conteneurs. Une seule VM par machine: l'accès à l'ancienne est retiré. */
   async grant(devId: string, hostId?: string) {
-    const dev = this.node(devId); const h = hostId ? this.host(hostId) : this.hosts()[0];
+    const dev = this.node(devId); const old = this.vmOf(devId); const h = hostId ? this.host(hostId) : old ?? this.hosts()[0];
     if (!h) throw new Error('aucune VM Docker (machine avec la capacité « docker »)');
     if (h.id === dev.id) throw new Error('la VM Docker n\'a pas besoin d\'accès à elle-même');
     if (!h.host) throw new Error(`${h.id} n'a pas d'adresse réseau : une machine de dev ne peut pas la joindre`);
     const known = this.knownHosts(h);
     if (!known.length) throw new Error(`empreinte SSH de ${h.id} inconnue du hub : termine d'abord son installation (étape « empreinte »)`);
-    let st: { cli?: string; compose?: string };
+    let st: { cli?: string; compose?: string; configured?: boolean };
     try { st = await this.clientStatus(devId); } catch (e) { throw new Error(`${dev.id} : ${(e as Error).message} (scripts du moteur trop anciens ? relance l'étape « Scripts » de son installation)`); }
     if (st.cli === 'absent' || st.compose === 'absent') {
       if (!this.o.installClient) throw new Error(`le client docker n'est pas installé sur ${dev.id}`);
       this.o.log(`installation du client docker sur ${dev.id}…`); this.o.onChange?.();
       await this.o.installClient(dev.id);
     }
+    // changer de VM sous un agent qui travaille: ses conteneurs resteraient sur l'ancienne, il ne les verrait plus
+    const moves = !!old && old.id !== h.id && !!st.configured;
+    const busy = moves ? this.o.db.get<{ n: number }>(`SELECT COUNT(*) n FROM runs WHERE node_id=? AND purpose IS NOT 'preview' AND state IN ('starting','running','waiting_human')`, devId)!.n : 0;
+    if (busy) throw new Error(`${busy} agent(s) travaillent sur ${dev.id}, avec leurs conteneurs sur ${old!.id} : attends qu'ils finissent (ou mets la machine en pause) avant de passer sur ${h.id}`);
     const pub = lastLine(await this.exec(dev, 'docker-client-key'));
     if (!/^ssh-ed25519 [A-Za-z0-9+/=]{40,100}( \S{1,64})?$/.test(pub)) throw new Error('clé publique de la machine illisible');
     await this.exec(h, 'docker-allow', pub + '\n');
     await this.exec(dev, 'docker-client-config', JSON.stringify({ host: h.host, port: h.ssh_port ?? 22, user: h.user ?? 'agent', known_hosts: known }));
+    this.note(dev.id, h.id);
     this.o.log(`accès à la VM Docker ${h.id} donné à ${dev.id} (clé réduite à docker)`);
+    if (moves) {
+      try { await this.exec(old!, 'docker-revoke', pub + '\n'); this.o.log(`accès à la VM Docker ${old!.id} retiré à ${dev.id} (passé sur ${h.id})`); }
+      catch (e) { this.o.log(`${dev.id} est passé sur ${h.id}, mais ${old!.id} garde encore sa clé : ${(e as Error).message}`, 'warn'); }
+    }
     this.o.onChange?.();
     return this.clientStatus(devId);
   }
   async revoke(devId: string, hostId?: string) {
-    const dev = this.node(devId); const h = hostId ? this.host(hostId) : this.hosts()[0];
+    const dev = this.node(devId); const h = hostId ? this.host(hostId) : this.vmOf(devId);
     const pub = lastLine(await this.exec(dev, 'docker-client-key'));
     if (h) await this.exec(h, 'docker-revoke', pub + '\n');
     await this.exec(dev, 'docker-client-remove');
+    this.note(dev.id, null);
     this.o.log(`accès à la VM Docker retiré à ${dev.id}`); this.o.onChange?.();
     return { ok: true };
   }

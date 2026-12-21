@@ -356,7 +356,9 @@ export interface EngineHooks {
   context?: (repo: string) => string;
   /** Où lancer l'application d'une relecture (porte sans bloc « preview »): la VM Docker « Test et hébergement » du projet,
    *  la machine qui a le code et l'accès à cette VM, le nom de l'application. Sinon ce qui manque dans les réglages du projet. */
-  previewTarget?: (repo: string) => PreviewTarget | 'no-host' | 'no-node';
+  previewTarget?: (repo: string) => PreviewTarget | 'no-host' | 'no-node' | 'no-access';
+  /** La VM Docker où les agents d'une machine lancent (et voient) leurs conteneurs. */
+  dockerVmOf?: (nodeId: string) => string | undefined;
   /** La branche de base d'un dépôt du projet ({{base}}): celle des réglages, sinon sa branche par défaut vue par les
    *  machines; null si personne ne la connaît encore. */
   baseOf?: (project: string, repo: string) => string | null;
@@ -391,13 +393,14 @@ const PREVIEW_WHY = {
   'no-repo': 'ce workflow n\'a pas de projet : pas d\'application à lancer',
   'no-host': 'aucun serveur « Test et hébergement » dans les réglages du projet',
   'no-node': 'aucun serveur de test ou de dev dans les réglages du projet pour lancer l\'application',
+  'no-access': 'aucune machine du projet n\'a accès à son serveur « Test et hébergement » (Infrastructure → VM Docker)',
   'no-script': 'le script « preview » n\'est pas autorisé par le hub (hub.yml : scripts)',
 };
 /** Ce que fait une relecture pour son application: bloc « preview » du workflow, serveur de test du projet, ou rien (et pourquoi). */
 export type PreviewPlan =
   | { mode: 'explicit'; project: string }
   | { mode: 'auto'; project: string; target: PreviewTarget }
-  | { mode: 'none'; project: string; reason: 'disabled' | 'no-repo' | 'no-host' | 'no-node' | 'no-script' };
+  | { mode: 'none'; project: string; reason: 'disabled' | 'no-repo' | 'no-host' | 'no-node' | 'no-access' | 'no-script' };
 export interface EngineOptions { db: Db; runs: RunManager; nodes: () => NodeConf[]; ctx: () => ValidationCtx; log?: (m: string) => void; hooks?: EngineHooks }
 
 /** Une entrée de la session d'une étape, pour la console: ce qui a lancé le run (prompt plafonné) et où il en est. */
@@ -809,7 +812,7 @@ export class PipelineEngine extends EventEmitter {
     if (step.type === 'agent' && note?.trim()) prompt += `\n\nConsigne de l'utilisateur:\n${note.trim().slice(0, 4000)}`;
     // l'application de la relecture qui suit: lancée dès maintenant (pendant le test), plus à l'ouverture de la relecture
     const app = changes ? null : this.prepareApp(prId, step);
-    if (app && step.type === 'agent' && step.browser) prompt += appBrief(app);
+    if (app && step.type === 'agent' && step.browser && this.seesApp(app, nodeId)) prompt += appBrief(app);
     const model = step.model === 'auto' ? await this.autoModel(prId, step) : step.model;
     const attachments = step.type === 'agent' ? this.attachmentsFor(images) : undefined;
     const task: TaskSpec = step.type === 'script'
@@ -1166,7 +1169,7 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
     if (pv === false) return { mode: 'none', project, reason: 'disabled' };
     if (!project || !pr.branch) return { mode: 'none', project, reason: 'no-repo' };
     const scripts = this.ctx().scripts; if (scripts && !scripts.has('preview')) return { mode: 'none', project, reason: 'no-script' };
-    let t: PreviewTarget | 'no-host' | 'no-node' = 'no-host';
+    let t: PreviewTarget | 'no-host' | 'no-node' | 'no-access' = 'no-host';
     try { t = this.hooks.previewTarget?.(project) ?? 'no-host'; } catch (e) { this.log(`aperçu ${step.id}: réglages du projet illisibles (${(e as Error).message})`); }
     return typeof t === 'object' ? { mode: 'auto', project, target: t } : { mode: 'none', project, reason: t };
   }
@@ -1233,6 +1236,12 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
       this.log(`${gate.id}: application lancée dès ${step.id} (${runId})`);
       return runId;
     } catch (e) { this.log(`aperçu préparé (${step.id}): ${(e as Error).message}`); return null; }
+  }
+  /** Le testeur voit-il les conteneurs de cette application ? Elle doit être sur la VM Docker de sa machine. */
+  private seesApp(runId: string, nodeId: string): boolean {
+    let on: unknown; try { on = JSON.parse(this.runs.get(runId)?.task ?? '{}').docker_host; } catch { /* tâche illisible */ }
+    const vm = this.hooks.dockerVmOf?.(nodeId);
+    return typeof on !== 'string' || !vm || vm === on;
   }
   /** L'application préparée n'est plus la bonne (le code change, workflow fini) ou ne sert pas: arrêtée. only: seulement si
    *  c'est encore celle-là (une autre a pu être préparée depuis). */

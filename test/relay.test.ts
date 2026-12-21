@@ -108,7 +108,7 @@ describe('relais publiés: VS Code et le navigateur de test', () => {
     const dir = mkdtempSync(join(tmpdir(), 'relay-')); const db = new Db(join(dir, 'hub.sqlite'));
     db.run('INSERT INTO browsers(key,host,owner,container,token,created_at) VALUES(?,?,?,?,?,?)', 'r_session1', 'dev', 'pr_1', 'syshub-browser-r_session1', TOKEN, Date.now());
     const transport: Transport = { exec: async () => ({ code: 0, stdout: '{}', stderr: '' }), spawn: (_n, cmd) => { assert.equal(cmd, 'docker-browser-pipe r_session1'); return pipeTo(vport); } };
-    const br = new Browsers({ db, transport, relays: new Relays({ range: [lo, hi], host: '127.0.0.1' }), nodes: () => [node], log: () => {} });
+    const br = new Browsers({ db, transport, relays: new Relays({ range: [lo, hi], host: '127.0.0.1' }), nodes: () => [node], vmOf: () => node, log: () => {} });
     try {
       const o = await br.open('r_session1', '10.0.0.5:8790');
       assert.equal(o.url, `http://10.0.0.5:${hi}/?t=${TOKEN}`, 'depuis la fin de la plage');

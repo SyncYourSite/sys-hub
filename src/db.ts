@@ -99,6 +99,8 @@ CREATE INDEX IF NOT EXISTS task_events_task ON task_events(task_id, ts);
 /** Colonnes ajoutées après la v0.1: on les ajoute aux bases existantes. */
 const MIGRATIONS: [table: string, column: string, ddl: string][] = [
   ['nodes', 'mcp_state', 'TEXT'], ['nodes', 'mcp_hash', 'TEXT'],
+  // la VM Docker où les agents de cette machine lancent leurs conteneurs (accès donné dans Infrastructure); vide: la 1re
+  ['nodes', 'docker_vm', 'TEXT'],
   ['runs', 'purpose', 'TEXT'], ['runs', 'err_offset', 'INT DEFAULT 0'], ['gates', 'preview_run', 'TEXT'], ['runs', 'cleaned_at', 'INT'],
   ['pipeline_runs', 'stuck_step', 'TEXT'], ['pipeline_runs', 'skip', 'TEXT'], ['pipeline_runs', 'stuck_entry', 'TEXT'],
   ['tasks', 'origin', 'TEXT'], ['tasks', 'deleted_at', 'INT'],

@@ -9,6 +9,7 @@ import { buildLog } from './buildlog.js';
 const NONE = {
   'no-host': { ask: true, title: 'Pas encore de serveur pour lancer l\'application', text: 'Choisis un serveur « Test et hébergement » dans les réglages du projet : à chaque relecture, le hub y lancera l\'application de la branche et te donnera son lien.' },
   'no-node': { ask: true, title: 'Aucune machine pour lancer l\'application', text: 'Le projet n\'a ni serveur de test ni serveur de dev pour construire l\'application. Choisis-en un dans les réglages du projet.' },
+  'no-access': { ask: true, title: 'Aucune machine n\'a accès au serveur de test', text: 'Les machines du projet lancent leurs conteneurs sur une autre VM Docker que celle de ses réglages. Choisis leur VM en « Test et hébergement » dans les réglages du projet, ou change leur accès (Infrastructure → VM Docker).' },
   disabled: { title: 'Pas d\'application pour cette relecture', text: 'Le workflow l\'a désactivée pour cette étape (preview: false).' },
   'no-repo': { title: 'Pas d\'application pour cette relecture', text: 'Ce workflow ne travaille sur aucun projet : il n\'y a pas d\'application à lancer.' },
   'no-script': { title: 'Application désactivée par le hub', text: 'Le script « preview » n\'est pas autorisé sur ce hub (hub.yml, liste « scripts »).' },

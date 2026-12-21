@@ -2,7 +2,7 @@
 import { S, h, api, toast, confirmDialog, ago } from './core.js';
 import { icon } from './flow.js';
 
-const D = () => (S.docker ||= { at: 0, hosts: {}, clients: {}, errors: {}, log: {}, open: {}, busy: '', live: {}, watchAt: 0, watchOk: {} });
+const D = () => (S.docker ||= { at: 0, hosts: {}, clients: {}, errors: {}, log: {}, open: {}, busy: '', live: {}, watchAt: 0, watchOk: {}, pick: {} });
 const isDockerVm = (n) => (n.caps || []).length > 0 && n.caps.every((c) => c === 'docker');
 
 export async function loadDocker(force = false) {
@@ -29,7 +29,7 @@ export function runningContainers(nodeId) {
   const v = D().hosts[nodeId]; if (!v) return null;
   return v.stacks.flatMap((st) => st.containers.filter((c) => c.state === 'running').map((c) => ({ ...c, stack: st })));
 }
-export const dockerSig = () => { const d = D(); return [d.at, d.busy, d.open, d.log, Object.entries(d.live).map(([k, l]) => [k, (l.events || []).length, ((l.events || [])[0] || {}).time])]; };
+export const dockerSig = () => { const d = D(); return [d.at, d.busy, d.open, d.log, d.pick, Object.entries(d.live).map(([k, l]) => [k, (l.events || []).length, ((l.events || [])[0] || {}).time])]; };
 
 // ---------- direct: tant que la page Infrastructure est ouverte, le hub garde un flux vers chaque VM Docker ----------
 function watchLive() {
@@ -122,13 +122,26 @@ function hostCard(n) {
     v ? (v.stacks.length ? h('div', { class: 'dk-stacks' }, v.stacks.map((st) => stackCard(n.id, st))) : h('div', { class: 'muted sm', text: 'Aucun conteneur sur cette VM.' })) : null);
 }
 
-function clientRow(n, host) {
-  const d = D(); const c = d.clients[n.id];
-  const st = !c ? ['', 'vérification…'] : c.error ? ['bad', c.error] : c.cli === 'absent' ? ['', 'pas d\'accès (le client docker sera installé)'] : !c.configured ? ['', 'pas d\'accès'] : c.reach === 'ok' ? ['ok', `accès à ${c.host} (Docker ${c.server})`] : ['bad', `configuré, mais la VM ne répond pas${c.error ? ` : ${c.error}` : ''}`];
-  return h('div', { class: 'gh-row', 'data-docker-client': n.id }, h('div', { class: 'gh-h' }, h('span', { class: `dot ${st[0]}` }), h('b', { text: n.id }), h('span', { class: `gh-st ${st[0] === 'bad' ? 'bad' : 'muted'}`, text: st[1] }), h('span', { class: 'grow' }),
+/** Les machines d'agents qui lancent leurs conteneurs sur cette VM Docker (d'après ce qu'elles disent). */
+const usersOf = (vm) => Object.entries(D().clients).filter(([, c]) => c && c.configured && c.vm === vm).map(([id]) => id).sort();
+/** Accès d'une machine à sa VM Docker. Plusieurs VM: elle en choisit une (celle déjà donnée, sinon celle à la même adresse
+ *  qu'elle, sinon la 1re); en changer retire l'accès à l'ancienne. */
+function clientRow(n, hosts) {
+  const d = D(); const c = d.clients[n.id]; const many = hosts.length > 1;
+  const cur = c && c.configured ? c.vm : null;
+  const near = hosts.find((x) => x.host && x.host === n.host);
+  const pick = hosts.find((x) => x.id === d.pick[n.id]) || hosts.find((x) => x.id === cur) || near || hosts[0];
+  const host = hosts.find((x) => x.id === cur) || pick;
+  const give = () => act(`grant:${n.id}`, async () => { await api(`/api/docker/${n.id}/grant`, 'POST', { host: pick.id }); delete d.pick[n.id]; S.pconfAt = {}; }, `${n.id} lance maintenant ses conteneurs sur ${pick.id}.`);
+  const vmSel = many && c && !c.error ? h('select', { 'data-docker-vm': n.id, 'aria-label': `VM Docker de ${n.id}`, title: 'Où les agents de cette machine lancent leurs conteneurs', disabled: !!d.busy,
+    onchange: (e) => { d.pick[n.id] = e.target.value; S.hooks.render(); } }, hosts.map((x) => h('option', { value: x.id, text: x.id, selected: x.id === pick.id }))) : null;
+  const st = !c ? ['', 'vérification…'] : c.error ? ['bad', c.error] : c.cli === 'absent' ? ['', 'pas d\'accès (le client docker sera installé)'] : !c.configured ? ['', 'pas d\'accès'] : c.reach === 'ok' ? ['ok', `accès à ${c.vm && c.vm !== c.host ? `${c.vm} · ${c.host}` : c.host} (Docker ${c.server})`] : ['bad', `configuré, mais la VM ne répond pas${c.error ? ` : ${c.error}` : ''}`];
+  return h('div', { class: 'gh-row', 'data-docker-client': n.id }, h('div', { class: 'gh-h' }, h('span', { class: `dot ${st[0]}` }), h('b', { text: n.id }), h('span', { class: `gh-st ${st[0] === 'bad' ? 'bad' : 'muted'}`, text: st[1] }), h('span', { class: 'grow' }), vmSel,
+    cur && pick.id !== cur ? h('button', { class: 'primary', 'data-docker-move': n.id, text: d.busy === `grant:${n.id}` ? 'Changement…' : `Passer sur ${pick.id}`, disabled: !!d.busy, onclick: async () => {
+      if (await confirmDialog({ title: `${n.id} : lancer les conteneurs sur ${pick.id} ?`, text: `Les prochains conteneurs de ses agents (tests, navigateur de test, applications des relectures) tourneront sur ${pick.id}, plus sur ${cur}. Son accès à ${cur} est retiré. Une application de relecture déjà en marche sur ${cur} devra être relancée.`, ok: `Passer sur ${pick.id}` })) give(); } }) : null,
     c && c.configured
       ? h('button', { class: 'ghost', text: 'Retirer l\'accès', disabled: !!d.busy, onclick: async () => { if (await confirmDialog({ title: `Retirer l'accès Docker de ${n.id} ?`, text: `Les agents de ${n.id} ne pourront plus lancer de conteneurs sur ${host.id}.`, ok: 'Retirer', danger: true })) act(`revoke:${n.id}`, () => api(`/api/docker/${n.id}/revoke`, 'POST'), 'Accès retiré.'); } })
-      : h('button', { class: 'primary', 'data-docker-grant': n.id, text: d.busy === `grant:${n.id}` ? (c && c.cli === 'absent' ? 'Installation de docker…' : 'Configuration…') : (c && c.cli === 'absent' ? 'Installer docker et donner l\'accès' : 'Donner l\'accès'), disabled: !!d.busy || !c, title: c && c.cli === 'absent' ? 'Le hub installe le client docker et compose sur cette machine (avec ta clé d\'admin), sans démon local : les conteneurs tournent sur la VM.' : '', onclick: () => act(`grant:${n.id}`, () => api(`/api/docker/${n.id}/grant`, 'POST'), `Accès Docker donné à ${n.id}.`) })));
+      : h('button', { class: 'primary', 'data-docker-grant': n.id, text: d.busy === `grant:${n.id}` ? (c && c.cli === 'absent' ? 'Installation de docker…' : 'Configuration…') : (c && c.cli === 'absent' ? 'Installer docker et donner l\'accès' : 'Donner l\'accès'), disabled: !!d.busy || !c, title: c && c.cli === 'absent' ? 'Le hub installe le client docker et compose sur cette machine (avec ta clé d\'admin), sans démon local : les conteneurs tournent sur la VM.' : '', onclick: give })));
 }
 
 /** Section de la page Infrastructure. */
@@ -139,8 +152,9 @@ export function dockerSection() {
   return [h('h3', { class: 'sec', text: `VM Docker · ${hosts.length}` }),
     h('div', { class: 'dk' }, hosts.map(hostCard),
       devs.length ? h('div', { class: 'gh dk-access' }, h('div', { class: 'gh-head' }, icon('server'), h('h3', { text: 'Accès des machines de dev' })),
-        h('p', { class: 'hint', text: `Chaque machine reçoit sa propre clé, que ${hosts[0].id} n'accepte que pour Docker (aucun shell). La machine vérifie l'empreinte de la VM confirmée dans le hub. Ajoute « Bash(docker *) » aux outils des étapes qui en ont besoin.` }),
-        h('div', { class: 'gh-rows' }, devs.map((n) => clientRow(n, hosts[0])))) : null)];
+        hosts.length > 1 ? h('p', { class: 'hint', 'data-docker-choice': '', text: `Chaque machine lance ses conteneurs sur une seule VM Docker : choisis laquelle. ${hosts.map((x) => { const u = usersOf(x.id); return `${x.id} : ${u.length ? u.join(', ') : 'personne pour l\'instant'}`; }).join(' · ')}.` }) : null,
+        h('p', { class: 'hint', text: `Chaque machine reçoit sa propre clé, que ${hosts.length > 1 ? 'la VM' : hosts[0].id} n'accepte que pour Docker (aucun shell). La machine vérifie l'empreinte de la VM confirmée dans le hub. Ajoute « Bash(docker *) » aux outils des étapes qui en ont besoin.` }),
+        h('div', { class: 'gh-rows' }, devs.map((n) => clientRow(n, hosts)))) : null)];
 }
 
 /** Navigateur de test d'une session, en direct (page de visionnage du conteneur, relayée par le hub sur 127.0.0.1). */
