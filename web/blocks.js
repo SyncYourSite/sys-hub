@@ -42,25 +42,40 @@ export function lockWhileSending(key, lock) { const p = SENDING.get(key); if (p)
 
 // Chaque champ et chaque bouton porte une clé stable (data-key): un panneau redessiné (rafraîchissement, flux en direct)
 // rend le focus et le curseur au même endroit (voir fill() dans core.js). Les images en attente vivent sous la même clé.
-export function questionUI(runId, q, key) {
+/** approvals: les actions refusées à l'agent pendant sa session, s'il y en a. Une simple réponse ne les autorise pas (il
+ *  buterait encore dessus): deux boutons le disent, une option remplit la réponse, et Entrée n'autorise jamais rien. */
+export function questionUI(runId, q, key, approvals = []) {
+  const ask = approvals.length > 0; const wide = approvals.some((a) => WIDE.test(a.rule)); let armed = wide && ARMED.has(key);
   const input = draft(key, h('input', { placeholder: 'Ta réponse…', 'data-key': key, 'aria-label': `Ta réponse à : ${String(q.question || '').slice(0, 120)}` }));
   const pk = imagePicker({ key, compact: true }).bind(input);
-  const go = h('button', { class: 'primary', 'data-key': `${key}:send`, text: 'Envoyer', onclick: () => send(input.value.trim(), go) });
-  const opts = (q.options || []).map((o, i) => { const b = h('button', { 'data-key': `${key}:o${i}`, text: o, onclick: () => send(o, b) }); return b; });
-  const lock = (on) => { for (const b of [go, ...opts]) b.disabled = on; input.readOnly = on; };
-  const send = (text, btn) => sendOnce(key, lock, async () => {
+  const go = h('button', { class: ask ? '' : 'primary', 'data-key': `${key}:send`, text: ask ? 'Répondre sans autoriser' : 'Envoyer', title: ask ? 'Il reprend avec ta réponse ; ces actions lui restent refusées' : null, onclick: () => send(input.value.trim(), go) });
+  const yes = ask ? h('button', { class: 'primary', 'data-key': `${key}:allow`, text: armed ? 'Règle très large: confirmer' : 'Autoriser et répondre', title: 'Il reprend avec ta réponse et ces permissions', onclick: () => {
+    if (wide && !armed) { armed = true; ARMED.add(key); yes.textContent = 'Règle très large: confirmer'; return; }
+    // sans réponse écrite: oui, sauf si l'agent te fait choisir (il ne saurait pas quoi)
+    const t = input.value.trim() || (opts.length ? '' : 'Oui, vas-y.'); if (!t) { toast('Choisis d\'abord ta réponse.'); input.focus(); return; }
+    send(t, yes, approvals.map((a) => a.rule));
+  } }) : null;
+  const opts = (q.options || []).map((o, i) => { const b = h('button', { 'data-key': `${key}:o${i}`, text: o, onclick: () => {
+    if (!ask) { send(o, b); return; }
+    input.value = o; input.dispatchEvent(new Event('input')); input.focus();
+  } }); return b; });
+  const lock = (on) => { for (const b of [go, ...(yes ? [yes] : []), ...opts]) b.disabled = on; input.readOnly = on; };
+  const send = (text, btn, allow) => sendOnce(key, lock, async () => {
     if (!(await imagesReady(pk, btn))) return;
     const ids = pk.ids(); const t = text || (ids.length ? NO_TEXT : ''); if (!t) { input.focus(); return; }
-    const r = await act(() => api(`/api/runs/${runId}/answer`, 'POST', withImages({ text: t }, ids)), ids.length ? `Réponse envoyée avec ${imgWord(ids.length)}, l'agent reprend.` : 'Réponse envoyée, l\'agent reprend.');
+    const r = await act(() => api(`/api/runs/${runId}/answer`, 'POST', withImages(allow ? { text: t, allow } : { text: t }, ids)),
+      allow ? 'Autorisé, l\'agent reprend avec ta réponse.' : ids.length ? `Réponse envoyée avec ${imgWord(ids.length)}, l'agent reprend.` : 'Réponse envoyée, l\'agent reprend.');
     if (r) { delete S.drafts[key]; input.value = ''; pk.clear(ids); }      // envoyée: brouillon et images partent; en échec, tout reste
   });
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); send(input.value.trim(), go); } });
   lockWhileSending(key, lock);
-  return h('div', { class: 'act-q' },
+  return h('div', { class: `act-q${ask ? ' asks' : ''}` },
     h('div', { class: 'q', text: q.question }), q.context ? h('div', { class: 'hint', text: q.context }) : null,
-    opts.length ? h('div', { class: 'row' }, opts) : null,
+    ask ? h('div', { class: 'hint why', text: approvals.length > 1 ? 'Ces actions lui ont été refusées pendant sa session :' : 'Cette action lui a été refusée pendant sa session :' }) : null,
+    ask ? h('div', { class: 'apr-list' }, approvals.map((a) => ruleBox(a.rule, key))) : null,
+    opts.length && !ask ? h('div', { class: 'row' }, opts) : null,
     // les vignettes au-dessus de la ligne de réponse, qui reste la dernière (le terminal du cockpit la masque: on répond dans son invite)
-    pk.el, h('div', { class: 'row' }, input, pk.btn, go));
+    pk.el, ask ? h('div', { class: 'ans' }, opts.length ? h('div', { class: 'row o' }, opts) : null, h('div', { class: 'row i' }, input, pk.btn), h('div', { class: 'row' }, yes, go)) : h('div', { class: 'row' }, input, pk.btn, go));
 }
 const TOOL_FR = { Bash: 'commande', Edit: 'modification de fichier', MultiEdit: 'modification de fichier', Write: 'écriture de fichier', Read: 'lecture de fichier', WebFetch: 'accès à une page web', WebSearch: 'recherche web' };
 // ce qui doit survivre à un panneau redessiné: la commande dépliée, la règle très large déjà « armée » (clé → oui)

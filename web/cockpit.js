@@ -14,7 +14,7 @@
 import { S, $, h, fill, api, toast, act, ago, fmtCost, confirmDialog, nodeState, labelFor } from './core.js';
 import { feedOf, loadFeed, questionUI, approvalUI, retryUI } from './blocks.js';
 import { renderConsole, composer, shortPath } from './console.js';
-import { icon, projectLinks, pipesOf, pipeLabel } from './flow.js';
+import { icon, projectLinks, pipesOf, pipeLabel, FAST_TIP } from './flow.js';
 import { teamModel, activityOf, botState, GROUPS, confOf, RECENT_MS, pinStore, knownRuns } from './team.js';
 import { renderTeamSide } from './shell.js';
 import { miniBoard, loadTasks } from './tasks.js';
@@ -581,7 +581,7 @@ function updateWin(w, a) {
   const sig = JSON.stringify([r.id, r.state, r.waitingFor, !!det]);
   if (sig !== w.actSig) {
     w.actSig = sig; let node = null;
-    if (r.state === 'waiting_human' && det) node = r.waitingFor === 'question' && det.question ? questionUI(r.id, det.question, `${r.id}:q`) : det.approvals && det.approvals.length ? approvalUI(r.id, det.approvals, `${r.id}:a`) : null;
+    if (r.state === 'waiting_human' && det) node = r.waitingFor === 'question' && det.question ? questionUI(r.id, det.question, `${r.id}:q`, det.approvals) : det.approvals && det.approvals.length ? approvalUI(r.id, det.approvals, `${r.id}:a`) : null;
     else if (['failed', 'lost', 'cancelled'].includes(r.state)) node = h('div', { class: 'row' }, h('span', { class: 'hint grow', text: r.note || (r.state === 'lost' ? 'Le serveur ne répond plus.' : 'La session s\'est arrêtée.') }), retryUI(r.id));
     fill(w.acts, node); w.acts.classList.toggle('hidden', !node);
   }
@@ -610,21 +610,22 @@ function launchBox(wf) {
   const ta = h('textarea', { class: 'cmp-in', id: 'ck-launch-in', rows: 1, 'aria-label': 'Nouvelle tâche pour l\'équipe', placeholder: wf ? 'Décris la tâche à faire… (Entrée pour lancer)' : 'Crée d\'abord un workflow (page Workflows)', disabled: !wf });
   ta.value = S.drafts[`ck:launch:${S.project}`] || ''; ta.addEventListener('input', () => { S.drafts[`ck:launch:${S.project}`] = ta.value; });
   let busy = false;
-  const go = async () => {
+  const go = async (fast = false) => {
     const text = ta.value.trim(); if (!text || !wf || busy) return;
-    const [title, ...rest] = text.split('\n'); busy = true; ta.disabled = true; btn.disabled = true;
+    const [title, ...rest] = text.split('\n'); busy = true; ta.disabled = true; btn.disabled = true; quick.disabled = true;
     try {
       // un lancement qui a échoué ne recrée pas la tâche: la même carte est relancée
       const k = `ck:made:${S.project}`; const made = S.drafts[k];
       const t = made && made.text === text ? made.task : await api('/api/tasks', 'POST', { project: S.project, title: title.slice(0, 200), description: rest.join('\n').trim() || (title.length > 200 ? text : '') });
       S.drafts[k] = { text, task: t };
-      await api(`/api/tasks/${t.id}/launch`, 'POST', { pipeline: wf });
-      delete S.drafts[k]; delete S.drafts[`ck:launch:${S.project}`]; ta.value = ''; toast(`${t.key} créée et lancée : l'équipe la prend.`); await S.hooks.refresh();
-    } catch (e) { toast(`Erreur : ${e.message}`); } finally { busy = false; ta.disabled = false; btn.disabled = !wf; }
+      await api(`/api/tasks/${t.id}/launch`, 'POST', { pipeline: wf, ...(fast ? { fast } : {}) });
+      delete S.drafts[k]; delete S.drafts[`ck:launch:${S.project}`]; ta.value = ''; toast(fast ? `${t.key} créée et lancée en rapide : un seul dev, puis ta relecture.` : `${t.key} créée et lancée : l'équipe la prend.`); await S.hooks.refresh();
+    } catch (e) { toast(`Erreur : ${e.message}`); } finally { busy = false; ta.disabled = false; btn.disabled = !wf; quick.disabled = !wf; }
   };
-  const btn = h('button', { class: 'primary cmp-go', disabled: !wf, onclick: go }, 'Lancer');
+  const quick = h('button', { class: 'cmp-go', id: 'ck-launch-fast', disabled: !wf, title: FAST_TIP, onclick: () => go(true) }, icon('bolt', 'xs'), 'Rapide');
+  const btn = h('button', { class: 'primary cmp-go', disabled: !wf, onclick: () => go() }, 'Lancer');
   ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); go(); } });
-  return h('div', { class: 'composer', 'data-mode': 'launch' }, h('div', { class: 'cmp-row' }, h('span', { class: 'cmp-gt', text: '>', 'aria-hidden': 'true' }), ta, btn));
+  return h('div', { class: 'composer', 'data-mode': 'launch' }, h('div', { class: 'cmp-row' }, h('span', { class: 'cmp-gt', text: '>', 'aria-hidden': 'true' }), ta, quick, btn));
 }
 // la marque d'un terminal fermé: ce que fait son agent
 const MARK = { done: ['✓', 'ok', 'terminé'], cancelled: ['■', 'stopped', 'arrêté'], failed: ['✗', 'bad', 'échec'], lost: ['✗', 'bad', 'ne répond plus'] };
@@ -1157,14 +1158,14 @@ function newTaskDialog(launch = false) {
   const wf = h('select', {}, pipes.map((x) => h('option', { value: x.id, text: pipeLabel(x), selected: x.id === (conf.workflow || (pipes[0] && pipes[0].id)) })));
   // un double clic ne crée pas deux tâches; un lancement refusé ne recrée pas la tâche au deuxième essai
   let busy = false; let made = null;
-  const go = async (andLaunch) => {
+  const go = async (andLaunch, fast = false) => {
     if (!title.value.trim()) { title.focus(); return; }
     if (busy) return; busy = true;
     try {
       if (!made) made = await api('/api/tasks', 'POST', { project: p, title: title.value, description: desc.value });
       else if (made.title !== title.value.trim() || (made.description || '') !== desc.value) made = await api(`/api/tasks/${made.id}`, 'PATCH', { title: title.value, description: desc.value });
       const t = made;
-      if (andLaunch) { await api(`/api/tasks/${t.id}/launch`, 'POST', { pipeline: wf.value }); toast(`${t.key} lancée : l'équipe la prend.`); } else toast(`${t.key} ajoutée à « À faire ».`);
+      if (andLaunch) { await api(`/api/tasks/${t.id}/launch`, 'POST', { pipeline: wf.value, ...(fast ? { fast } : {}) }); toast(fast ? `${t.key} lancée en rapide : un seul dev, puis ta relecture.` : `${t.key} lancée : l'équipe la prend.`); } else toast(`${t.key} ajoutée à « À faire ».`);
       close(); await loadTasks(p); S.hooks.refresh();
     } catch (e) { toast(`Erreur : ${e.message}${made ? ` (la tâche ${made.key} est créée : relance-la)` : ''}`); } finally { busy = false; }
   };
@@ -1172,6 +1173,7 @@ function newTaskDialog(launch = false) {
     h('div', { class: 'field' }, labelFor('Titre', title), title), h('div', { class: 'field' }, labelFor('Description', desc), desc),
     pipes.length ? h('div', { class: 'field' }, labelFor('Workflow', wf), wf) : h('div', { class: 'hint', text: 'Ce projet n\'a pas encore de workflow : la tâche attendra dans « À faire ».' }),
     h('div', { class: 'row end' }, h('button', { onclick: () => close() }, 'Annuler'), h('button', { class: launch ? '' : 'primary', onclick: () => go(false) }, 'Ajouter à « À faire »'),
+      pipes.length ? h('button', { id: 'nt-fast', title: FAST_TIP, onclick: () => go(true, true) }, icon('bolt', 'xs'), 'Rapide') : null,
       pipes.length ? h('button', { class: launch ? 'primary' : '', onclick: () => go(true) }, icon('play', 'xs'), 'Créer et lancer') : null)));
   title.focus();
 }

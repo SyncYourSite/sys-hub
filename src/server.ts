@@ -102,7 +102,7 @@ export function createServerFor(hub: Hub): Server {
   const inbox = () => {
     const out: any[] = [];
     for (const r of db.all<RunRow>(`SELECT * FROM runs WHERE state='waiting_human' ORDER BY created_at`)) {
-      if (r.waiting_for === 'question') out.push({ type: 'question', runId: r.id, stepId: r.step_id, pipelineRunId: r.pipeline_run_id, question: runs.questionOf(r) });
+      if (r.waiting_for === 'question') out.push({ type: 'question', runId: r.id, stepId: r.step_id, pipelineRunId: r.pipeline_run_id, question: runs.questionOf(r), approvals: runs.pendingApprovals(r.id) });
       else out.push({ type: 'approval', runId: r.id, stepId: r.step_id, pipelineRunId: r.pipeline_run_id, approvals: runs.pendingApprovals(r.id) });
     }
     for (const g of db.all(`SELECT * FROM gates WHERE state='pending' ORDER BY created_at`)) out.push({ type: 'gate', gateId: g.id, stepId: g.step_id, pipelineRunId: g.pipeline_run_id, ...engine.fixInfo(g.id), knowledge: !!engine.pendingKnowledge(g.pipeline_run_id) });
@@ -258,7 +258,7 @@ export function createServerFor(hub: Hub): Server {
           if (c === 'cancel') { await runs.cancel(b); return send(res, 200, { ok: true }); }
           notRemoved(r.repo);                                          // relancer, répondre, discuter: plus pour un projet supprimé
           // images: identifiants d'uploads (6 au plus), déposés dans le worktree de l'agent et cités dans sa consigne
-          if (c === 'answer') return send(res, 200, { id: runs.answer(b, body.text ?? body.option, body.images) });
+          if (c === 'answer') return send(res, 200, { id: runs.answer(b, body.text ?? body.option, body.images, Array.isArray(body.allow) ? body.allow.map(String) : undefined) });
           if (c === 'approve') return send(res, 200, { id: runs.approve(b, Array.isArray(body.rules) ? body.rules.map(String) : undefined) });
           if (c === 'skip') { runs.skipApprovals(b); return send(res, 200, { ok: true }); }
           if (c === 'interrupt') return send(res, 200, { id: await runs.interruptAndSend(b, body.message, body.images) });
@@ -535,7 +535,7 @@ export function createServerFor(hub: Hub): Server {
           if (m === 'POST' && c === 'launch') {
             const t = hub.tasks.get(b); const pipeline = String(body.pipeline ?? '') || hub.confOf(t.project).workflow;
             if (!pipeline) throw bad('choisis un workflow');
-            return send(res, 200, await hub.tasks.launch(b, pipeline));
+            return send(res, 200, await hub.tasks.launch(b, pipeline, { fast: body.fast === true }));
           }
           if (m === 'POST' && c === 'branch') {
             const t = hub.tasks.get(b);
@@ -740,7 +740,7 @@ export function createServerFor(hub: Hub): Server {
         try {
           const external = Array.isArray(body.plane) && body.plane.length ? await hub.plane.pick(body.plane) : undefined;
           // base: la branche de base de ce lancement seulement (vide: celle du projet)
-          const prId = await engine.start(yaml, String(body.task ?? ''), { repo: body.repo, skip: body.skip, external, ...(typeof body.base === 'string' && body.base ? { base: body.base } : {}) });
+          const prId = await engine.start(yaml, String(body.task ?? ''), { repo: body.repo, skip: body.skip, fast: body.fast === true, external, ...(typeof body.base === 'string' && body.base ? { base: body.base } : {}) });
           if (external) hub.plane.onLaunch(prId);
           return send(res, 201, { id: prId });
         } catch (e) { throw bad((e as Error).message); }

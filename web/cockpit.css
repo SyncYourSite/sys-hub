@@ -221,7 +221,19 @@
 .tw-cd:empty { display: none; }
 button.tw-keep { height: 20px; padding: 0 8px; font: 500 11px/1 var(--sans); color: var(--ink); border: 1px solid var(--line2); border-radius: 6px; }
 button.tw-keep:hover { border-color: var(--muted); }
-.tw .act-q > .row:last-child { display: none; }          /* la réponse s'écrit dans l'invite du terminal */
+/* la réponse s'écrit dans l'invite du terminal, sauf s'il faut aussi choisir d'autoriser ou non: tout est alors dans la
+   question (l'invite et la ligne d'état sont cachées), avec une ligne par action refusée */
+.tw .act-q:not(.asks) > .row:last-child { display: none; }
+/* le bloc prend la place qu'il lui faut (le fil cède la sienne), jamais plus que le terminal: au-delà, il défile */
+.tw-acts:has(.asks) { flex: 0 1 auto; min-height: 0; max-height: none; padding-block: 8px 0; }
+.tw:has(.asks) .tw-body { padding-block: 0; }
+.tw:has(.asks) .tw-in, .tw:has(.asks) .tw-status { display: none; }
+.tw .asks { gap: 5px; } .tw .asks .q { margin: 0; } .tw .asks .why { display: none; }
+.tw .asks .apr-list { gap: 4px; }
+.tw .asks .apr-item { display: flex; }
+.tw .asks .apr-h { flex: none; align-items: flex-start; border-bottom: 0; padding: 5px 0 5px 10px; } .tw .asks .apr-h .muted { display: none; }
+.tw .asks .apr-h::after { content: 'refusé'; color: var(--wait); }
+.tw .asks .apr-cmd { flex: 1; min-width: 0; padding: 5px 10px; }
 .tw .act-q .row button { height: 28px; }
 .tw .composer { padding: 8px 10px 10px; gap: 0; background: #131315; border-top: 1px solid #26262a; }
 .tw .cmp-top, .tw .cmp-how { display: none; }

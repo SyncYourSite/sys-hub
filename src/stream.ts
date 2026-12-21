@@ -82,6 +82,11 @@ function patchOf(r: any): Hunk[] | undefined {
   }
   return out;
 }
+/** Pourquoi une session a fini en erreur, d'après son message « result » (texte de l'erreur, ou liste errors). */
+const why = (j: any) => {
+  const t = (typeof j.result === 'string' && j.result.trim()) || (Array.isArray(j.errors) ? j.errors.filter((e: unknown) => typeof e === 'string').join(' ; ').trim() : '');
+  return t ? ` : ${clip(t, 600)}` : '';
+};
 const withParent = (j: any, m: Record<string, unknown> = {}) => (typeof j?.parent_tool_use_id === 'string' && j.parent_tool_use_id ? { ...m, parent: j.parent_tool_use_id } : m);
 
 export function toFeed(p: ParsedLine): FeedItem[] {
@@ -137,7 +142,7 @@ export function toFeed(p: ParsedLine): FeedItem[] {
     }
     case 'result': {
       const cost = typeof j.total_cost_usd === 'number' ? ` · ${j.total_cost_usd.toFixed(4)} $` : '';
-      return [{ kind: j.is_error ? 'error' : 'final', text: `${j.is_error ? 'Terminé avec erreur' : 'Terminé'}${cost}`, meta: { cost: j.total_cost_usd } }];
+      return [{ kind: j.is_error ? 'error' : 'final', text: `${j.is_error ? `Terminé avec erreur${why(j)}` : 'Terminé'}${cost}`, meta: { cost: j.total_cost_usd } }];
     }
     case 'rate_limit_event': {
       const i = j.rate_limit_info ?? {}; if (!i.status || i.status === 'allowed') return [];

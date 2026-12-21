@@ -6,14 +6,14 @@ import { NO_FIX_WHY } from '../src/pipeline.ts';
 
 const NODES = [{ id: 'dev', caps: ['build'], max_parallel: 2 }, { id: 'qa1', caps: ['qa'], max_parallel: 3 }];
 
-interface FlowOpts { buildPrompt?: string; testVerdicts?: string; fixMax?: number; testPrompt?: string; withScan?: boolean }
+interface FlowOpts { buildPrompt?: string; onDenied?: string; testVerdicts?: string; fixMax?: number; testPrompt?: string; withScan?: boolean }
 function flow(o: FlowOpts = {}) {
   return `
 name: t-flow
 repo: demo
 steps:
   - { id: task, type: input }
-  - { id: build, type: agent, role: build, node_cap: build, push: true, tools: [Edit], prompt: "${(o.buildPrompt ?? 'STUB write feature.txt v1\\nSTUB commit feat').replace(/"/g, '\\"')}" }
+  - { id: build, type: agent, role: build, node_cap: build, push: true, tools: [Edit]${o.onDenied ? `, on_denied: ${o.onDenied}` : ''}, prompt: "${(o.buildPrompt ?? 'STUB write feature.txt v1\\nSTUB commit feat').replace(/"/g, '\\"')}" }
   - { id: test, type: agent, role: qa, node_cap: qa, detach: true, verdict: .hub/verdict.json, prompt: "${o.testPrompt ?? `STUB require feature.txt\\nSTUB verdict test ${o.testVerdicts ?? 'pass'}`}" }
   - { id: scan, type: script, script: scan, node_cap: qa, detach: true }
   - { id: review, type: gate }
@@ -123,7 +123,7 @@ describe('pipeline: graphe de bout en bout (faux claude, deux nœuds, dépôt Gi
   it('autorisation demandée en plein pipeline: approuver reprend et le pipeline continue', async () => {
     const t = makeHub({ nodes: NODES });
     try {
-      const id = await t.hub.engine.start(flow({ buildPrompt: 'STUB write feature.txt v1\\nSTUB commit feat\\nSTUB deny Bash(npm install)' }), 'Tâche');
+      const id = await t.hub.engine.start(flow({ onDenied: 'pause', buildPrompt: 'STUB write feature.txt v1\\nSTUB commit feat\\nSTUB deny Bash(npm install)' }), 'Tâche');
       const r = await waitFor(() => t.hub.db.get<RunRow>(`SELECT * FROM runs WHERE pipeline_run_id=? AND state='waiting_human'`, id), 30_000, 'autorisation');
       assert.equal(r.waiting_for, 'approval');
       assert.equal(stepRuns(t, id, 'test').length, 0);

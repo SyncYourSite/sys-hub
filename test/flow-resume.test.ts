@@ -9,9 +9,9 @@ import { toFeed, parseLine } from '../src/stream.ts';
 const J = { 'content-type': 'application/json' };
 const BUILD = { id: 'build', type: 'agent', role: 'build', node_cap: 'build', push: true, tools: ['Edit'] };
 const TEST = { id: 'test', type: 'agent', role: 'qa', node_cap: 'qa', detach: true, verdict: '.hub/verdict.json', tools: ['Read'] };
-const flow = (name: string, testLabel: string) => pipelineToYaml({
+const flow = (name: string, testLabel: string, test: object = {}) => pipelineToYaml({
   name, repo: 'demo',
-  steps: [{ id: 'task', type: 'input' }, BUILD, TEST, { id: 'review', type: 'gate' }, { id: 'ship', type: 'command', command: 'ship' }],
+  steps: [{ id: 'task', type: 'input' }, BUILD, { ...TEST, ...test }, { id: 'review', type: 'gate' }, { id: 'ship', type: 'command', command: 'ship' }],
   edges: [
     { id: 'e1', from: 'task', to: 'build', handoff: { task: true } },
     { id: 'e2', from: 'build', to: 'test', label: testLabel },
@@ -36,7 +36,7 @@ describe('workflow: reprises, étapes sautées, modèle choisi par l\'analyse', 
   const gateOpen = (id: string) => waitFor(() => step(id, 'review').state === 'waiting_gate', 30_000, 'relecture ouverte');
 
   it('le verdict écrit avant une demande d\'autorisation survit à la reprise: le workflow arrive à la relecture (plus de « verdict absent »)', async () => {
-    const id = await t.hub.engine.start(flow('garde', 'STUB write .hub/verdict.json {"verdict":"pass","summary":"ok"}\nSTUB deny Bash(docker compose up)'), 'STUB commit build fait');
+    const id = await t.hub.engine.start(flow('garde', 'STUB write .hub/verdict.json {"verdict":"pass","summary":"ok"}\nSTUB deny Bash(docker compose up)', { on_denied: 'pause' }), 'STUB commit build fait');
     await waitFor(() => step(id, 'test').state === 'waiting_human', 30_000, 'test attend une autorisation');
     t.hub.runs.approve(step(id, 'test').runId);
     await gateOpen(id);

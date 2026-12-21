@@ -1,25 +1,33 @@
 import { EventEmitter } from 'node:events';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { Db } from './db.ts';
 import type { Transport } from './transport.ts';
 import { redact } from './redactor.ts';
 import { readFileSync } from 'node:fs';
 import { parseLine, toFeed, metaFrom, type Meta } from './stream.ts';
 import { ATTACH_NAME, IMAGES_ONLY, RUN_IMAGES, UPLOAD_ID, attachmentsSection, type Uploads } from './uploads.ts';
+import { toolsSection } from './toolsbrief.ts';
 import type { Denial, FeedItem, NodeConf, Question, RunRow, RunState, TaskSpec } from './types.ts';
+
+export type OnDenied = 'auto' | 'pause' | 'ignore';
+/** task.expects: des commits (jamais le nom d'un fichier de .hub/). */
+export const COMMITS = '@commits';
+const onDeniedOf = (v: string): OnDenied => (v === 'ignore' || v === 'auto' ? v : 'pause');
 
 export interface LaunchSpec {
   task: TaskSpec;
   nodeId?: string; cap?: string;
   pipelineRunId?: string; stepId?: string; parentRunId?: string;
-  onDenied?: 'pause' | 'ignore';
+  /** Des actions refusées pendant la session: « auto » (une étape sans réglage) n'arrête le workflow que si ce que l'étape
+   *  attend manque (task.expects); « pause » (par défaut hors workflow) demande toujours; « ignore » jamais. */
+  onDenied?: OnDenied;
   /** Pourquoi ce run existe (ex. 'setup', 'proposal'): affiché dans l'UI, ne change pas le comportement. */
   purpose?: string;
 }
 
 export interface RunManagerOptions {
   db: Db; transport: Transport; nodes: () => NodeConf[];
-  pollMs?: number; rateLimitPauseMs?: number; healthMs?: number; maxQuestionsPerStep?: number;
+  pollMs?: number; rateLimitPauseMs?: number; healthMs?: number;
   log?: (msg: string) => void;
   /** Dernière chance d'ajuster la tâche avant l'envoi à la machine (ex. y attacher les serveurs MCP par défaut). */
   taskHook?: (node: NodeConf, task: TaskSpec, run: { purpose: string | null }) => TaskSpec;
@@ -59,7 +67,7 @@ const lastJson = (out: string): any => { try { return JSON.parse(out.trim().spli
 
 export class RunManager extends EventEmitter {
   private db: Db; private transport: Transport; private getNodes: () => NodeConf[];
-  private pollMs: number; private rateLimitPauseMs: number; private healthMs: number; private maxQ: number;
+  private pollMs: number; private rateLimitPauseMs: number; private healthMs: number;
   private timer: NodeJS.Timeout | null = null; private healthTimer: NodeJS.Timeout | null = null;
   private ticking = false; private scheduling = false; private again = false;
   private inflight = new Set<string>(); private rateLimitedUntil = 0; private startFailures = new Map<string, number>();
@@ -76,7 +84,7 @@ export class RunManager extends EventEmitter {
     super();
     this.db = o.db; this.transport = o.transport; this.getNodes = o.nodes;
     this.pollMs = o.pollMs ?? 1000; this.rateLimitPauseMs = o.rateLimitPauseMs ?? 300_000;
-    this.healthMs = o.healthMs ?? 0; this.maxQ = o.maxQuestionsPerStep ?? 5;
+    this.healthMs = o.healthMs ?? 0;
     this.log = o.log ?? (() => {}); this.taskHook = o.taskHook; this.reusePolicy = o.reuse; this.uploads = o.uploads;
     for (const n of this.getNodes()) this.db.run('INSERT OR IGNORE INTO nodes(id) VALUES(?)', n.id);
   }
@@ -181,10 +189,12 @@ export class RunManager extends EventEmitter {
     if (miss.length) this.db.run('UPDATE runs SET note=? WHERE id=?', `image(s) non transmise(s) à l'agent : ${miss.join(', ')}`.slice(0, 500), id);
     return ok;
   }
-  /** La tâche envoyée à la machine: ses images déposées, citées à la fin de la consigne (un seul endroit, toutes les voies). */
+  /** La tâche envoyée à la machine: ses images déposées, citées à la fin de la consigne, et pour une nouvelle session ce
+   *  qu'elle a le droit de lancer (un seul endroit, toutes les voies). */
   private async sendStart(id: string, node: NodeConf, t: TaskSpec, payload: string) {
     const staged = await this.stage(id, node, t);
-    const body = staged.length ? JSON.stringify({ ...t, prompt: `${t.prompt ?? ''}${attachmentsSection(staged)}` }) : payload;
+    const more = `${staged.length ? attachmentsSection(staged) : ''}${(t.kind ?? 'agent') === 'agent' && !t.resume ? toolsSection(t.allowedTools ?? []) : ''}`;
+    const body = more ? JSON.stringify({ ...t, prompt: `${t.prompt ?? ''}${more}` }) : payload;
     return this.transport.exec(node, `start ${id}`, body);
   }
 
@@ -501,17 +511,19 @@ export class RunManager extends EventEmitter {
           }
         } catch { /* question.json illisible: ignorée */ }
       }
-      if (waitingFor === 'question' && row.step_id && row.pipeline_run_id) {
-        const n = this.db.get<{ n: number }>(
-          `SELECT COUNT(*) n FROM runs WHERE pipeline_run_id=? AND step_id=? AND question IS NOT NULL`, row.pipeline_run_id, row.step_id)!.n;
-        if (n >= this.maxQ) { state = 'failed'; note = `limite de ${this.maxQ} questions atteinte`; waitingFor = null; question = null; }
-      }
       const dens = this.denials(this.get(id)!);
-      if (!waitingFor && state === 'done' && dens.length && row.on_denied !== 'ignore') waitingFor = 'approval';
+      if (!waitingFor && dens.length && row.on_denied !== 'ignore') {
+        // l'agent a trouvé un autre moyen et rendu ce que l'étape attendait: ses refus (toujours refusés) sont notés, rien ne
+        // s'arrête. Une discussion garde sa demande: tu es là pour y répondre
+        if (row.on_denied === 'auto' && row.purpose !== 'chat' && await this.delivered(row, node, st)) {
+          note = [note, dens.length > 1 ? `${dens.length} actions refusées en route, travail rendu quand même` : 'une action refusée en route, travail rendu quand même'].filter(Boolean).join(' · ');
+        } else waitingFor = 'approval';
+      }
       if (waitingFor) {
         for (const d of dens) {
+          // l'empreinte de toute la règle: deux commandes qui commencent pareil sont deux demandes
           this.db.run('INSERT OR IGNORE INTO approvals(id,run_id,rule,tool,state) VALUES(?,?,?,?,?)',
-            `${id}:${Buffer.from(d.rule).toString('hex').slice(0, 24)}`, id, d.rule, d.tool, 'pending');
+            `${id}:${createHash('sha256').update(d.rule).digest('hex').slice(0, 24)}`, id, d.rule, d.tool, 'pending');
         }
         state = 'waiting_human';
       }
@@ -523,6 +535,20 @@ export class RunManager extends EventEmitter {
     const final = this.get(id)!;
     if (row.interrupting) this.emit('run:interrupted', final);
     else this.emit('run:finished', final);
+  }
+
+  /** Tout ce que l'étape attendait de cette session est là (task.expects): son travail enregistré, sans rien laisser de côté
+   *  (compté par la machine à la fin de la session), et ses fichiers de .hub/, remplis. Rien d'attendu, ou une machine dont
+   *  les scripts ne comptent pas encore: non, on demande. */
+  private async delivered(row: RunRow, node: NodeConf, st: any): Promise<boolean> {
+    const want = this.taskOf(row).expects ?? []; if (!want.length) return false;
+    for (const w of want) {
+      if (w === COMMITS) { if (Number(st.work?.commits) > 0 && Number(st.work?.dirty) === 0) continue; return false; }
+      const r = await this.transport.exec(node, `artifact ${row.id} ${w}`);
+      if (r.code !== 0 || !r.stdout.trim()) return false;
+      if (w.endsWith('.json')) { try { if (!JSON.parse(r.stdout)) return false; } catch { return false; } }
+    }
+    return true;
   }
 
   // ---------- actions ----------
@@ -561,7 +587,7 @@ export class RunManager extends EventEmitter {
     };
     const child = this.launch({
       task: nt, nodeId: p.node_id!, pipelineRunId: p.pipeline_run_id ?? undefined, stepId: p.step_id ?? undefined,
-      parentRunId: p.id, onDenied: p.on_denied === 'ignore' ? 'ignore' : 'pause',
+      parentRunId: p.id, onDenied: onDeniedOf(p.on_denied),
       // une discussion reste une discussion jusqu'au bout (question, autorisation…): elle ne relance jamais la suite du workflow
       // purpose: null = reprise qui fait de nouveau partie du déroulé (relance d'une étape bloquée), même après une discussion
       purpose: o.purpose === null ? undefined : o.purpose ?? (p.purpose === 'chat' ? 'chat' : undefined),
@@ -601,18 +627,31 @@ export class RunManager extends EventEmitter {
     return { id: this.resumeRun(r.id, { prompt: t, purpose: 'chat', attachments: att }), mode: 'chat' };
   }
 
-  answer(runId: string, text: string, images?: unknown): string {
-    return this.answerWith(runId, text, this.attachmentsOf(images));
+  /** allow: les actions refusées pendant la session que la réponse autorise (les règles exactes en attente sur ce run, aucune
+   *  autre); les autres restent refusées, et l'agent en est prévenu pour ne pas les redemander. */
+  answer(runId: string, text: string, images?: unknown, allow?: string[]): string {
+    return this.answerWith(runId, text, this.attachmentsOf(images), allow);
   }
-  private answerWith(runId: string, text: string, att: NonNullable<TaskSpec['attachments']>): string {
+  private answerWith(runId: string, text: string, att: NonNullable<TaskSpec['attachments']>, allow: string[] = []): string {
     const r = this.get(runId); if (!r) throw new Error('run inconnu');
     if (r.state !== 'waiting_human' || r.waiting_for !== 'question') throw new Error("ce run n'attend pas de réponse");
     const t = String(text ?? '').trim() || (att.length ? IMAGES_ONLY : ''); if (!t) throw new Error('réponse vide');
     if (t.length > 20_000) throw new Error('réponse trop longue');
-    const q = this.questionOf(r)!;
-    return this.resumeRun(runId, { prompt: `Réponse de l'utilisateur à ta question « ${q.question} »:\n${t}\n\nContinue ta tâche.`, attachments: att });
+    const q = this.questionOf(r)!; const pend = this.pendingApprovals(runId);
+    if (allow.some(x => !pend.some(a => a.rule === x))) throw new Error('aucune autorisation en attente correspondante');
+    const yes = pend.filter(a => allow.includes(a.rule)); const no = pend.filter(a => !yes.includes(a));
+    this.decide(pend, yes);
+    const line = (x: string) => `- ${x.length > 300 ? `${x.slice(0, 300)}…` : x}`;
+    return this.resumeRun(runId, { extraTools: yes.map(a => a.rule), attachments: att, prompt: [
+      `Réponse de l'utilisateur à ta question « ${q.question} »:\n${t}`,
+      ...(yes.length ? [`L'utilisateur t'autorise maintenant, exactement comme tu les avais écrites:\n${yes.map(a => `- ${a.rule}`).join('\n')}`] : []),
+      ...(no.length ? [`Ces actions restent refusées:\n${no.map(a => line(a.rule)).join('\n')}\nNe les retente pas et ne les redemande pas: fais autrement, ou termine sans elles.`] : []),
+      'Continue ta tâche.'].join('\n\n') });
   }
 
+  private decide(pend: { id: string }[], yes: { id: string }[]) {
+    for (const a of pend) this.db.run('UPDATE approvals SET state=?, decided_at=? WHERE id=?', yes.includes(a) ? 'approved' : 'ignored', Date.now(), a.id);
+  }
   pendingApprovals(runId: string) { return this.db.all<{ id: string; rule: string; tool: string }>(`SELECT id, rule, tool FROM approvals WHERE run_id=? AND state='pending'`, runId); }
 
   approve(runId: string, rules?: string[]): string {
@@ -621,7 +660,7 @@ export class RunManager extends EventEmitter {
     const pend = this.pendingApprovals(runId);
     const chosen = rules ? pend.filter(a => rules.includes(a.rule)) : pend;
     if (!chosen.length) throw new Error('aucune autorisation en attente correspondante');
-    for (const a of pend) this.db.run('UPDATE approvals SET state=?, decided_at=? WHERE id=?', chosen.includes(a) ? 'approved' : 'ignored', Date.now(), a.id);
+    this.decide(pend, chosen);
     return this.resumeRun(runId, {
       extraTools: chosen.map(a => a.rule),
       prompt: `L'utilisateur t'autorise maintenant: ${chosen.map(a => a.rule).join(', ')}. Reprends ta tâche là où elle s'est arrêtée.`,
@@ -683,7 +722,7 @@ export class RunManager extends EventEmitter {
     // transmise « bouton absent.png »); un « nœud injoignable (essai n) » resté sur un run qui a démarré ensuite ne compte pas
     const started = !NEVER_STARTED.test(r.note ?? '');
     if (started && !task.detach && !task.wt_of) task.wt_of = r.wt_owner ?? r.id;
-    const id = this.launch({ task, nodeId: r.node_id ?? undefined, cap: r.node_id ? undefined : r.cap ?? undefined, pipelineRunId: r.pipeline_run_id ?? undefined, stepId: r.step_id ?? undefined, parentRunId: r.id, onDenied: r.on_denied === 'ignore' ? 'ignore' : 'pause' });
+    const id = this.launch({ task, nodeId: r.node_id ?? undefined, cap: r.node_id ? undefined : r.cap ?? undefined, pipelineRunId: r.pipeline_run_id ?? undefined, stepId: r.step_id ?? undefined, parentRunId: r.id, onDenied: onDeniedOf(r.on_denied) });
     this.db.run('UPDATE runs SET resolved_by=? WHERE id=?', id, runId);
     this.emit('run:resolved', { parent: this.get(runId), child: this.get(id) });
     return id;

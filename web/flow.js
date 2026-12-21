@@ -3,6 +3,8 @@
 // DOM/SVG avec textContent: aucun texte venu d'un agent ou d'un YAML n'est interprété comme du HTML.
 import { S, h, svg, fill } from './core.js';
 
+/** Le lancement « Rapide » d'une petite tâche, dit pareil partout. */
+export const FAST_TIP = 'Petite tâche : un seul dev, puis ta relecture. Le manager, le test et la sécurité sont sautés.';
 // icônes 24×24 au trait (dessinées pour le hub)
 const ICONS = {
   task: ['M5 4h10l4 4v12H5z', 'M15 4v4h4', 'M8 12h8', 'M8 16h5'],
@@ -40,6 +42,7 @@ const ICONS = {
   plug: ['M9 3v5', 'M15 3v5', 'M6 8h12v3a6 6 0 0 1-12 0z', 'M12 17v4'],
   brain: ['M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 3 3h0a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z', 'M15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-3 3h0a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z'],
   stop: ['M7 7h10v10H7z'],
+  bolt: ['M13 3L5 13.5h6L10 21l9-11h-6z'],
   refresh: ['M20 11a8 8 0 0 0-14.6-4.5L4 8', 'M4 4v4h4', 'M4 13a8 8 0 0 0 14.6 4.5L20 16', 'M20 20v-4h-4'],
   expand: ['M14 4h6v6', 'M20 4l-7 7', 'M10 20H4v-6', 'M4 20l7-7'],
   phone: ['M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z', 'M11 18h2'],

@@ -114,6 +114,9 @@ forced command carries the orders, and a single journal records everything.
 - **Skip steps for one task**: the « Étapes » row of a task's panel lists its workflow's steps. Untick Test and Security,
   for example, to test the application yourself at review. The choice stays on the task for its next launches; during a
   launch, it applies to the steps that have not started yet.
+- **Quick launch for a small task**: « Rapide », next to « Lancer », gives the whole request to a single dev, then to your
+  review. The manager, the test and the security steps are skipped (a check stays when no human review follows it), the
+  brief is short and the effort is `medium` at most. The next launch of the task is a normal one again.
 - **The review app builds during the test**: as soon as the test step starts (and if nothing changes the code before the
   review), the hub starts the branch's application. The browser tester is told to test that one instead of building a
   second copy. When the review opens, it is already running. If a fix changes the code in between, it is stopped and a
@@ -169,7 +172,11 @@ forced command carries the orders, and a single journal records everything.
 ### Humans stay in the loop
 
 - **Questions**: when an agent needs a decision, it asks you (`.hub/question.json`) and pauses. You answer from the UI, and its session resumes.
-- **Permissions**: a refused command becomes an approval request. *Allow and resume* adds the rule and continues the session.
+- **Permissions**: each agent is told from the start which commands it may run. When one is refused and the agent still
+  delivers its work (its commits with nothing left out, its verdict, its task list), the workflow goes on, and the refusal
+  stays in the journal. Otherwise it becomes an approval request: *Allow and resume* adds the rule and continues the
+  session. When an agent asks a question after a refusal, your answer can grant what was refused, or not. On a step,
+  `on_denied: pause` always asks you, and `on_denied: ignore` never does.
 - **Screenshots in your feedback**: paste or drop images in a review comment, an answer or a message to an agent. The
   agent receives them as files it can open. A correction always goes back to an agent (the manager, for a team), and the
   task moves back to *In progress* at once.

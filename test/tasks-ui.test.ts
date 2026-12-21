@@ -588,7 +588,7 @@ describe('tâches: tableau, panneau, activité, glisser (Playwright + Chrome)', 
     await page.click('#confirm-ok');
     await until(s.id, (x) => x.status === 'todo' && x.live?.pipelineState === 'cancelled', 'remise à faire, workflow arrêté');
     const stopped = async (what: string) => {
-      await waitFor(async () => /^Workflow arrêté\. Personne n'y travaille\. Relance-la avec le workflow relire : l'équipe la reprend \(utilise Claude\)\.\s*Relancer$/.test(((await state.textContent()) ?? '').trim()), 8000, what);
+      await waitFor(async () => /^Workflow arrêté\. Personne n'y travaille\. Relance-la avec le workflow relire : l'équipe la reprend \(utilise Claude\)\.\s*Relancer\s*Rapide$/.test(((await state.textContent()) ?? '').trim()), 8000, what);
       assert.equal((await page.locator('#drawer .td-state [data-key="tp-launch"]').textContent())?.trim(), 'Relancer');
       assert.match((await page.locator('#drawer .td-prop .td-wf').textContent()) ?? '', /dernier lancement : annulé$/);
     };

@@ -6,6 +6,9 @@ import { makeHub, settle, waitFor, agentTask, branchExists, stubCalls, events, s
 import { createHub } from '../src/hub.ts';
 import { StartLater } from '../src/runs.ts';
 
+/** L'appel du faux claude dont la consigne est exactement celle-ci, suivie de ce que le hub y ajoute (commandes permises). */
+const callsOf = (t: TestHub, prompt: string) => stubCalls(t.sb).filter(c => c.args[c.args.indexOf('-p') + 1]?.startsWith(`${prompt}\n\n## Commandes permises\n`));
+
 describe('RunManager (nœud local + faux claude)', () => {
   let t: TestHub;
   before(() => { t = makeHub({ nodes: [{ id: 'dev', caps: ['build'], max_parallel: 2 }] }); });
@@ -24,8 +27,9 @@ describe('RunManager (nœud local + faux claude)', () => {
   it('transmet les outils autorisés et le rôle au claude du nœud (flags du CLI)', async () => {
     const id = t.hub.runs.launch({ nodeId: 'dev', task: agentTask('x', { tools: ['Edit', 'Bash(git *)'] }) });
     await settle(t.hub, id);
-    const call = stubCalls(t.sb).find(c => c.args.includes('x') && c.args.includes('--allowedTools'))!;
+    const call = callsOf(t, 'x')[0]!;
     assert.ok(call, 'appel du faux claude retrouvé');
+    assert.match(call.args[call.args.indexOf('-p') + 1]!, /- Lancer : `git …`\./, 'ses commandes, dites d\'avance');
     assert.equal(call.args[call.args.indexOf('--allowedTools') + 1], 'Edit,Bash(git *)');
     assert.ok(call.args.includes('--permission-prompts') && call.args[call.args.indexOf('--permission-prompts') + 1] === 'none');
     assert.ok(call.args.includes('--output-format') && call.args.includes('stream-json') && call.args.includes('--verbose'));
@@ -321,7 +325,7 @@ describe('reprise après redémarrage du hub', () => {
       t.hub.start();
       const r = await settle(t.hub, id);
       assert.equal(r.state, 'done');
-      assert.equal(stubCalls(t.sb).filter(c => c.args.includes('STUB say reprise')).length, 1, 'le faux claude n\'a tourné qu\'une fois');
+      assert.equal(callsOf(t, 'STUB say reprise').length, 1, 'le faux claude n\'a tourné qu\'une fois');
     } finally { await t.close(); }
   });
 });

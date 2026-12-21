@@ -92,7 +92,7 @@ describe('agents: la session reçoit les skills et les dépôts de SON rôle', (
   it('plugin de session avec le skill, outil Skill autorisé, consignes complétées', async () => {
     const id = t.hub.runs.launch({ nodeId: 'dev', task: agentTask('skills', { tools: ['Edit'] }) });
     const r = await settle(t.hub, id); assert.equal(r.state, 'done');
-    const call = stubCalls(t.sb).find(c => c.args.includes('skills') && c.args.includes('--plugin-dir'))!;
+    const call = stubCalls(t.sb).find(c => c.args.some(x => x.startsWith('skills\n\n## Commandes permises\n')) && c.args.includes('--plugin-dir'))!;
     assert.ok(call, '--plugin-dir passé à claude');
     const plugin = call.args[call.args.indexOf('--plugin-dir') + 1]!;
     assert.ok(existsSync(join(plugin, 'skills', 'mon-skill', 'SKILL.md')), 'le skill est dans le plugin');

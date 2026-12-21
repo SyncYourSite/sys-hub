@@ -118,6 +118,9 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 - **Sauter des étapes pour une tâche** : la ligne « Étapes » du panneau d'une tâche liste celles de son workflow. Décoche
   Test et Sécurité, par exemple, pour tester toi-même l'application à la relecture. Le choix reste sur la tâche pour ses
   prochains lancements ; pendant un lancement, il vaut pour les étapes qui n'ont pas encore commencé.
+- **Lancement rapide d'une petite tâche** : « Rapide », à côté de « Lancer », donne toute la demande à un seul dev, puis à
+  ta relecture. Le manager, le test et la sécurité sont sautés (une vérification reste quand aucune relecture humaine ne
+  la suit), la consigne est courte et l'effort `medium` au plus. Le lancement suivant de la tâche redevient normal.
 - **L'application de la relecture se construit pendant le test** : dès que l'étape de test démarre (et si rien ne change
   le code d'ici la relecture), le hub lance l'application de la branche. Le testeur au navigateur est prévenu : il teste
   celle-là au lieu d'en construire une 2e. À l'ouverture de la relecture, elle tourne déjà. Si une correction change le
@@ -177,7 +180,11 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 ### L'humain reste aux commandes
 
 - **Questions** : quand un agent a besoin d'une décision, il te la pose (`.hub/question.json`) et s'arrête. Tu réponds depuis l'interface, et sa session reprend.
-- **Autorisations** : une commande refusée devient une demande d'autorisation. « Autoriser et reprendre » ajoute la règle et relance la session.
+- **Autorisations** : chaque agent sait dès le départ quelles commandes il peut lancer. Si l'une est refusée et que
+  l'agent rend quand même son travail (ses commits sans rien d'oublié, son verdict, sa liste de tâches), le workflow
+  continue, et le refus reste dans le journal. Sinon, elle devient une demande d'autorisation : « Autoriser et reprendre »
+  ajoute la règle et relance la session. Quand un agent pose une question après un refus, ta réponse peut lui accorder ce
+  qui a été refusé, ou non. Sur une étape, `on_denied: pause` te demande toujours, et `on_denied: ignore` jamais.
 - **Des captures dans tes retours** : colle ou dépose des images dans un commentaire de relecture, une réponse ou un
   message à un agent. L'agent les reçoit en fichiers qu'il peut ouvrir. Une correction repart toujours vers un agent (le
   manager, pour une équipe), et la tâche repasse tout de suite *En cours*.

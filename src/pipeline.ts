@@ -4,7 +4,7 @@ import { okBase } from './projectconf.ts';
 import { randomBytes } from 'node:crypto';
 import { parse as parseYaml, parseDocument, isMap, isSeq } from 'yaml';
 import type { Db } from './db.ts';
-import type { RunManager } from './runs.ts';
+import { COMMITS, type OnDenied, type RunManager } from './runs.ts';
 import type { NodeConf, RunRow, TaskSpec } from './types.ts';
 import { extBlock, type ExtItem } from './plane.ts';
 import { IMAGES_ONLY, RUN_IMAGES, runAttachments, type UploadRow } from './uploads.ts';
@@ -16,7 +16,10 @@ export type StepType = 'input' | 'agent' | 'script' | 'gate' | 'command' | 'team
 export interface Step {
   id: string; type: StepType; repo?: string; node_cap?: string; role?: string; script?: string;
   tools?: string[]; prompt?: string; push?: boolean; detach?: boolean; branch_from?: string;
-  verdict?: string; command?: string; join?: 'any' | 'all'; on_denied?: 'pause' | 'ignore';
+  verdict?: string; command?: string; join?: 'any' | 'all';
+  /** Des actions ont été refusées à l'agent. Absent (« auto »): le workflow ne s'arrête que si le travail attendu manque
+   *  (verdict, tâches de l'équipe, commits). « pause »: il demande toujours. « ignore »: jamais. */
+  on_denied?: OnDenied;
   mcp?: string[] | 'none'; resume_on_loop?: boolean; model?: string;
   /** Niveau d'effort de l'agent (ou de chaque dev d'une équipe): low, medium, high, xhigh, max. Absent: celui du compte. */
   effort?: string;
@@ -66,6 +69,31 @@ export function verdictName(step: Step): string | null {
   const v = step.verdict ?? (step.type === 'script' ? '.hub/verdict.json' : undefined);
   return v ? v.replace(/^\.hub\//, '') : null;
 }
+
+const tasksFile = (team: Step) => (team.tasks ?? '.hub/tasks.json').replace(/^\.hub\//, '');
+
+/** « Rapide », pour une petite tâche: les étapes que ce lancement saute. Restent celles qui font le changement et tes
+ *  relectures. Sautés: l'agent qui découpe le travail d'une équipe (un seul dev prend toute la demande), celui qui analyse
+ *  (plan) ou écrit la connaissance du projet, et ceux qui vérifient (verdict), seulement si une relecture humaine vient après
+ *  eux: un workflow sans relecture garde ses vérifications. */
+export function fastSkips(p: { steps: Step[]; edges: Edge[] }): string[] {
+  const changes = new Set(codeChangers(p.steps)); const step = (id: string) => p.steps.find(s => s.id === id);
+  const next = (id: string) => p.edges.filter(e => e.from === id && ['always', 'pass'].includes(e.when ?? 'always')).map(e => e.to);
+  const readByYou = (id: string) => {
+    const seen = new Set<string>([id]); const todo = [id];
+    while (todo.length) for (const n of next(todo.pop()!)) { if (seen.has(n)) continue; seen.add(n); if (step(n)?.type === 'gate') return true; todo.push(n); }
+    return false;
+  };
+  return p.steps.filter(s => s.type === 'agent' && (p.edges.some(e => e.from === s.id && step(e.to)?.type === 'team')
+    || (!changes.has(s.id) && (s.plan || s.knowledge || (verdictName(s) !== null && readByYou(s.id)))))).map(s => s.id);
+}
+/** La consigne d'un lancement rapide, pour l'agent qui fait le changement. */
+const FAST_BRIEF = `## Petite tâche : va droit au but
+L'utilisateur a choisi le mode rapide : il relit et teste lui-même juste après toi.
+- Cherche tout de suite les fichiers concernés (Grep), ne lis que ceux-là, et fais le plus petit changement qui répond à la demande.
+- Vérifie seulement ce que tu as touché (le test de ces fichiers, les types), pas toute la suite de tests ni un build complet.
+- Pas de plan, pas de documentation, pas de nettoyage à côté.
+- Commite, puis termine en deux ou trois phrases : ce qui change, et où le voir.`;
 
 export function validatePipeline(raw: unknown, ctx: ValidationCtx = {}): Validation {
   const errors: string[] = []; const warnings: string[] = [];
@@ -138,7 +166,7 @@ export function validatePipeline(raw: unknown, ctx: ValidationCtx = {}): Validat
       }
     }
     if (st.join !== undefined && !['any', 'all'].includes(st.join)) err(`${s.id}.join: any ou all`);
-    if (st.on_denied !== undefined && !['pause', 'ignore'].includes(st.on_denied)) err(`${s.id}.on_denied: pause ou ignore`);
+    if (st.on_denied !== undefined && !['auto', 'pause', 'ignore'].includes(st.on_denied)) err(`${s.id}.on_denied: auto, pause ou ignore`);
     steps.push(st);
   }
   const byId = new Map(steps.map(s => [s.id, s]));
@@ -254,6 +282,8 @@ interface PRow {
   base: string | null;
   /** Application de la prochaine relecture, lancée dès l'étape d'avant (test): un run « preview » sans relecture encore. */
   app_run: string | null;
+  /** Lancement rapide (« Rapide »): voir fastSkips. */
+  fast: number | null;
 }
 /** Entrée d'une étape qui n'a pas pu partir (aucun agent, aucun serveur): gardée avec l'arrêt, « Relancer » repart d'elle.
  *  images: celles de l'humain (décision de relecture, lancement) qui devaient partir avec elle. */
@@ -461,8 +491,9 @@ export class PipelineEngine extends EventEmitter {
   // ---- démarrage ----
   /** opts.branch: travailler dans une branche qui existe déjà (créée pour la tâche depuis le hub), au lieu de hub/<id>. */
   /** opts.images: identifiants d'uploads (pièces jointes et images des commentaires d'une tâche), donnés aux premiers agents. */
-  /** base: la branche de base de ce lancement seulement (une tâche peut en choisir une autre que celle du projet). */
-  async start(yamlText: string, task: string, opts: { repo?: string; skip?: string[]; external?: ExtItem[]; branch?: string; images?: string[]; base?: string } = {}): Promise<string> {
+  /** base: la branche de base de ce lancement seulement (une tâche peut en choisir une autre que celle du projet).
+   *  fast: lancement rapide d'une petite tâche (fastSkips en plus des étapes à sauter, consigne courte, effort moyen au plus). */
+  async start(yamlText: string, task: string, opts: { repo?: string; skip?: string[]; external?: ExtItem[]; branch?: string; images?: string[]; base?: string; fast?: boolean } = {}): Promise<string> {
     const images = this.imageIds(opts.images, RUN_IMAGES);
     // le projet choisi au lancement donne le dépôt (workflow commun): une étape sans « repo » le prend
     const v = parsePipelineText(yamlText, { ...this.ctx(), ...(opts.repo ? { repoAtLaunch: true } : {}) });
@@ -477,11 +508,11 @@ export class PipelineEngine extends EventEmitter {
     if (base !== null && !okBase(base)) throw new Error('branche de base invalide');
     if (base !== null && base === opts.branch) throw new Error('la branche de travail ne peut pas être la branche de base');
     const p = v.pipeline; if (opts.repo) p.repo = String(opts.repo);
-    const skip = this.checkSkip(p, opts.skip);
+    const skip = [...new Set([...this.checkSkip(p, opts.skip), ...(opts.fast ? fastSkips(p) : [])])];
     const id = `p_${randomBytes(6).toString('hex')}`;
     const repo = p.repo ?? '';
-    this.db.run(`INSERT INTO pipeline_runs(id,pipeline,spec,task,repo,branch,state,created_at,skip,base) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-      id, p.name, JSON.stringify(p), task.trim().slice(0, TASK_MAX), repo, opts.branch ?? taskBranch(task, id), 'running', Date.now(), JSON.stringify(skip), base);
+    this.db.run(`INSERT INTO pipeline_runs(id,pipeline,spec,task,repo,branch,state,created_at,skip,base,fast) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+      id, p.name, JSON.stringify(p), task.trim().slice(0, TASK_MAX), repo, opts.branch ?? taskBranch(task, id), 'running', Date.now(), JSON.stringify(skip), base, opts.fast ? 1 : null);
     for (const e of ext) this.db.run('INSERT OR IGNORE INTO pipeline_ext(pipeline_run_id,source,ext_id,ext_key,ext_url,title) VALUES(?,?,?,?,?,?)', id, e.source, e.id, e.key, e.url, e.title);
     await this.enqueue(async () => {
       for (const s of p.steps.filter(x => x.type === 'input')) await this.fire(id, s.id, 'always', null, undefined, images);
@@ -813,14 +844,15 @@ export class PipelineEngine extends EventEmitter {
     // l'application de la relecture qui suit: lancée dès maintenant (pendant le test), plus à l'ouverture de la relecture
     const app = changes ? null : this.prepareApp(prId, step);
     if (app && step.type === 'agent' && step.browser && this.seesApp(app, nodeId)) prompt += appBrief(app);
-    const model = step.model === 'auto' ? await this.autoModel(prId, step) : step.model;
-    const attachments = step.type === 'agent' ? this.attachmentsFor(images) : undefined;
+    if (pr.fast && changes && step.type === 'agent' && !resume) prompt += `\n\n${FAST_BRIEF}`;
+    const model = step.model === 'auto' ? await this.autoModel(prId, step) : step.model; const effort = this.effortOf(pr, step);
+    const attachments = step.type === 'agent' ? this.attachmentsFor(images) : undefined; const expects = this.expectsOf(p, step);
     const task: TaskSpec = step.type === 'script'
       ? { kind: 'script', script: step.script, repo, branch: pr.branch, ...this.baseSpec(pr), wt_of: wtOf, detach: !!step.detach, prompt: '' }
-      : { kind: 'agent', role: step.role, repo, branch: pr.branch, ...this.baseSpec(pr), prompt, allowedTools: step.tools ?? [], resume, wt_of: wtOf, detach: !!step.detach, ...(model ? { model } : {}), ...(step.effort ? { effort: step.effort } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}), ...(step.browser ? { browser: true } : {}), ...(attachments ? { attachments } : {}) };
+      : { kind: 'agent', role: step.role, repo, branch: pr.branch, ...this.baseSpec(pr), prompt, allowedTools: step.tools ?? [], resume, wt_of: wtOf, detach: !!step.detach, ...(expects.length ? { expects } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}), ...(step.browser ? { browser: true } : {}), ...(attachments ? { attachments } : {}) };
     // le run est noté à son étape (et son worktree au workflow) AVANT que son « run:state » parte: le suivi des tâches voit
     // tout de suite l'étape qui repart (une correction remet la carte « En cours » sans attendre le démarrage de l'agent)
-    const runId = this.runs.launch({ task, nodeId, pipelineRunId: prId, stepId: step.id, onDenied: step.on_denied ?? 'pause' }, id => {
+    const runId = this.runs.launch({ task, nodeId, pipelineRunId: prId, stepId: step.id, onDenied: step.on_denied ?? 'auto' }, id => {
       this.addVisit(prId, step.id, id);
       if (!wtOf && !step.detach) { const cur = this.row(prId)!; const w = JSON.parse(cur.worktrees); w[`${repo}@${nodeId}`] = id; this.save(prId, { worktrees: w }); }
       // un script ne regarde pas les images: elles attendent sa fin, puis partent avec ses flèches (onFinishedInner)
@@ -828,6 +860,17 @@ export class PipelineEngine extends EventEmitter {
     });
     this.db.run('INSERT INTO edge_events(pipeline_run_id,edge_id,ts,from_run,to_run,prompt) VALUES(?,?,?,?,?,?)', prId, via.id, Date.now(), fromRun, runId, prompt.slice(0, 100_000));
   }
+
+  /** Ce qu'une étape agent doit avoir rendu pour être finie (task.expects): son verdict, les tâches de l'équipe qu'elle
+   *  nourrit, son analyse, ses commits; à défaut, les fichiers que ses flèches transmettent. Vide: rien qui se vérifie. */
+  private expectsOf(p: Pipeline, step: Step): string[] {
+    if (step.type !== 'agent') return [];
+    const vn = verdictName(step); const team = this.nextTeam(p, step);
+    const out = [...(vn ? [vn] : []), ...(team ? [tasksFile(team)] : []), ...(step.plan ? ['plan.json'] : []), ...(step.push ? [COMMITS] : [])];
+    return [...new Set(out.length ? out : p.edges.filter(e => e.from === step.id).flatMap(e => e.handoff?.files ?? []))];
+  }
+  /** L'effort d'une étape: le sien, moyen au plus pour un lancement rapide. */
+  private effortOf(pr: PRow, step: Step): string | undefined { return pr.fast && step.effort !== 'low' ? 'medium' : step.effort; }
 
   // ───────────── équipe: un manager découpe, plusieurs agents dev en parallèle, le hub fusionne ─────────────
   /** Nombre de devs d'une équipe: celui des réglages du projet, sinon celui de l'étape (3 par défaut). */
@@ -916,12 +959,13 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
   private teamBrief(p: Pipeline, step: Step, pr: PRow): string {
     const team = this.nextTeam(p, step);
     if (!team) return '';
-    const n = this.agentsOf(team, this.repoOf(team, pr)); const file = team.tasks ?? '.hub/tasks.json';
+    const n = this.agentsOf(team, this.repoOf(team, pr)); const file = `.hub/${tasksFile(team)}`;
     return `\n\n## Ton équipe\nL'étape suivante (« ${team.id} ») confie chaque tâche à un agent dev (rôle « ${team.role} »), jusqu'à ${n} en même temps, chacun dans sa propre branche ; le hub fusionne ensuite leurs branches.\n` +
       `Découpe le travail et écris ce découpage dans ${file} (jamais commité), au format :\n` +
       `{"tasks":[{"id":"invoices-page","title":"titre court","details":"ce qu'il faut faire, fichiers concernés, critère de fin"}]}\n` +
       `Règles : « id » est le nom court de la tâche, en minuscules avec des tirets (24 caractères au plus, ex. « invoices-page ») : il finit le nom de la branche du dev ; ` +
-      `1 à ${TEAM_MAX_TASKS} tâches, idéalement ${n} ou moins ; des tâches indépendantes qui touchent des fichiers différents (sinon conflits de fusion) ; ` +
+      `petite demande (un seul changement, ou des fichiers qui vont ensemble) : UNE seule tâche, écrite tout de suite, sans explorer tout le dépôt (le dev le fera) ; ` +
+      `sinon 1 à ${TEAM_MAX_TASKS} tâches, idéalement ${n} ou moins ; des tâches indépendantes qui touchent des fichiers différents (sinon conflits de fusion) ; ` +
       `chaque « details » se suffit à lui-même (un dev ne voit que sa tâche et le titre des autres). Si une tâche vient d'un outil externe (Plane…), recopie son identifiant dans "ref".`;
   }
 
@@ -929,7 +973,7 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
     const pr = this.row(prId)!;
     // aucun agent dans les réglages: l'équipe attend (le travail du manager est gardé), « Relancer » repart de cette entrée
     if (this.agentsOf(step, this.repoOf(step, pr)) === 0) { this.stuck(prId, this.noAgents(step), step.id, { step: step.id, edge: via.id, fromRun, ...(human !== undefined ? { human } : {}), ...(images?.length ? { images } : {}) }); return; }
-    const file = (step.tasks ?? '.hub/tasks.json').replace(/^\.hub\//, '');
+    const file = tasksFile(step);
     // correction envoyée tout droit à l'équipe (depuis une relecture): le découpage de l'agent qui l'a nourrie la dernière fois,
     // sinon les tâches de sa dernière manche (chaque dev reprend la sienne, avec la correction en mission commune)
     const sp = this.spec(pr);
@@ -941,9 +985,16 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
       const prev = txt === null ? this.teamMeta(prId, step.id) : undefined;
       if (prev) txt = JSON.stringify({ tasks: this.teamTasks(prId, step.id, prev.round).map(t => ({ id: t.key, title: t.title, details: t.details ?? '', ...(t.ref ? { ref: t.ref } : {}) })) });
     }
-    if (txt === null) { this.stuck(prId, `${via.from} n'a pas écrit .hub/${file} (la liste des tâches de l'équipe ${step.id})`, via.from); return; }
     let tasks: ParsedTask[];
-    try { tasks = parseTeamTasks(txt); } catch (e) { this.stuck(prId, `liste des tâches illisible (.hub/${file}) : ${(e as Error).message}`, via.from); return; }
+    if (txt === null) {
+      // celui qui découpe a été sauté (lancement rapide, étape décochée ou passée): un seul dev prend toute la demande, ou
+      // la correction que tu as demandée à la relecture
+      if ((JSON.parse(pr.step_runs) as Record<string, string[]>)[via.from]?.at(-1) !== 'skip') { this.stuck(prId, `${via.from} n'a pas écrit .hub/${file} (la liste des tâches de l'équipe ${step.id})`, via.from); return; }
+      const fix = human?.trim();
+      tasks = [{ key: 'dev', title: fix ? 'Correction demandée à la relecture' : (pr.task.trim().split('\n')[0] ?? '').slice(0, 200), details: fix || pr.task }];
+    } else {
+      try { tasks = parseTeamTasks(txt); } catch (e) { this.stuck(prId, `liste des tâches illisible (.hub/${file}) : ${(e as Error).message}`, via.from); return; }
+    }
     const round = (this.teamMeta(prId, step.id)?.round ?? 0) + 1; const now = Date.now();
     const mission = [via.label, step.prompt].filter((x): x is string => !!x).join('\n\n');
     const rendered = mission ? await this.render(prId, mission, human) : '';
@@ -970,8 +1021,10 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
   private teamPrompt(pr: PRow, step: Step, t: TeamTask, all: TeamTask[], mission: string, slot: number): string {
     const others = all.filter(x => x.key !== t.key);
     return [mission || null,
-      `## Ta tâche (${t.key}, tu es le dev ${slot} d'une équipe de ${Math.min(this.agentsOf(step, this.repoOf(step, pr)), all.length)})\n**${t.title}**${t.details ? `\n\n${t.details}` : ''}${t.ref ? `\n\nRéférence externe : ${t.ref}` : ''}`,
-      `## Contexte\nDemande d'origine :\n${pr.task.slice(0, 4000)}` + (others.length ? `\n\nLes autres devs travaillent en même temps sur :\n${others.map(x => `- ${x.key} : ${x.title}`).join('\n')}` : ''),
+      `## Ta tâche${others.length ? ` (${t.key}, tu es le dev ${slot} d'une équipe de ${Math.min(this.agentsOf(step, this.repoOf(step, pr)), all.length)})` : ''}\n**${t.title}**${t.details ? `\n\n${t.details}` : ''}${t.ref ? `\n\nRéférence externe : ${t.ref}` : ''}`,
+      // un seul dev qui a toute la demande: elle est déjà au-dessus
+      t.details === pr.task ? null : `## Contexte\nDemande d'origine :\n${pr.task.slice(0, 4000)}` + (others.length ? `\n\nLes autres devs travaillent en même temps sur :\n${others.map(x => `- ${x.key} : ${x.title}`).join('\n')}` : ''),
+      pr.fast ? FAST_BRIEF : null,
       `Ne fais que ta tâche. Tu es dans ta propre branche (${t.branch}) : commit ton travail, le hub pousse ta branche puis fusionne celles de l'équipe. Termine par un court résumé de ce que tu as changé.`,
     ].filter(Boolean).join('\n\n');
   }
@@ -1005,16 +1058,16 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
         try { again = this.runs.retry(prev.id); } catch (e) { this.log(`${step.id}: reprise de la tâche ${t.key} impossible (${(e as Error).message}), elle repart de zéro`); }
         if (again) { this.setTask(t, { state: 'running', agent: slot, note: null }); continue; }
       }
-      const model = step.model === 'auto' ? await this.autoModel(prId, step) : step.model;
+      const model = step.model === 'auto' ? await this.autoModel(prId, step) : step.model; const effort = this.effortOf(pr, step);
       let ids: string[] = []; try { ids = JSON.parse(meta.images ?? '[]'); } catch { /* images illisibles: la manche part sans */ }
       const attachments = this.attachmentsFor(Array.isArray(ids) ? ids.map(String) : []);
       const task: TaskSpec = { kind: 'agent', role: step.role, repo, branch: t.branch, ...this.baseSpec(pr, base), prompt: this.teamPrompt(pr, step, t, tasks, meta.mission ?? '', slot) + this.contextBlock(repo),
-        allowedTools: step.tools ?? [], detach: false, ...(model ? { model } : {}), ...(step.effort ? { effort: step.effort } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}), ...(step.browser ? { browser: true } : {}), ...(attachments ? { attachments } : {}) };
+        allowedTools: step.tools ?? [], detach: false, expects: [COMMITS], ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(step.mcp !== undefined ? { mcp: step.mcp === 'none' ? [] : step.mcp } : {}), ...(step.browser ? { browser: true } : {}), ...(attachments ? { attachments } : {}) };
       let nodeId: string;
       try { ({ nodeId } = this.chooseNode(prId, { ...step, detach: true }, repo)); }     // une branche par dev: jamais le worktree d'un autre
       catch (e) { if (!(e as { noNode?: boolean }).noNode) throw e; this.stuck(prId, `${step.id} : ${(e as Error).message}`, step.id); return; }
       // la tâche et l'étape connaissent le run avant son « run:state » (suivi des tâches, carte « En cours »)
-      this.runs.launch({ task, nodeId, pipelineRunId: prId, stepId: step.id, onDenied: step.on_denied ?? 'pause' }, id => {
+      this.runs.launch({ task, nodeId, pipelineRunId: prId, stepId: step.id, onDenied: step.on_denied ?? 'auto' }, id => {
         this.setTask(t, { state: 'running', agent: slot, run_id: id, note: null });
         this.addVisit(prId, step.id, id);
       });
@@ -1128,7 +1181,7 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
       const r = this.latestRun(t.run_id);
       return { key: t.key, title: t.title, details: (t.details ?? '').slice(0, 800), ref: t.ref, state: r?.state === 'waiting_human' ? 'waiting_human' : t.state === 'running' && r?.state === 'pending' ? 'queued' : t.state,
         agent: t.agent, runId: r?.id ?? null, branch: t.branch, node: r?.node_id ?? null, cost: r?.cost_usd ?? null, note: t.note,
-        waitingFor: r?.state === 'waiting_human' ? r.waiting_for ?? null : null, question: r?.question ? JSON.parse(r.question) : null, ext: t.ext_id ? { source: t.ext_source, id: t.ext_id, url: t.ext_url, key: this.db.get<{ ext_key: string }>('SELECT ext_key FROM pipeline_ext WHERE pipeline_run_id=? AND source=? AND ext_id=?', prId, t.ext_source, t.ext_id)?.ext_key ?? null } : null };
+        waitingFor: r?.state === 'waiting_human' ? r.waiting_for ?? null : null, question: r?.question ? JSON.parse(r.question) : null, approvals: r?.state === 'waiting_human' ? this.runs.pendingApprovals(r.id) : [], ext: t.ext_id ? { source: t.ext_source, id: t.ext_id, url: t.ext_url, key: this.db.get<{ ext_key: string }>('SELECT ext_key FROM pipeline_ext WHERE pipeline_run_id=? AND source=? AND ext_id=?', prId, t.ext_source, t.ext_id)?.ext_key ?? null } : null };
     });
     const m = meta.merge_run ? this.runs.get(meta.merge_run) : undefined;
     return { round: meta.round, agents: this.agentsOf(step, repo), state: meta.state, tasks, mergeRun: m ? { id: m.id, state: m.state, result: m.result_text } : null };
@@ -1510,7 +1563,7 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
     });
     return {
       id: pr.id, pipeline: pr.pipeline, task: pr.task, repo: pr.repo, branch: pr.branch, state: pr.state,
-      stuckReason: pr.stuck_reason, stuckStep: pr.stuck_step ?? null, skip: JSON.parse(pr.skip ?? '[]'), iterations: JSON.parse(pr.iterations), created_at: pr.created_at,
+      stuckReason: pr.stuck_reason, stuckStep: pr.stuck_step ?? null, skip: JSON.parse(pr.skip ?? '[]'), fast: !!pr.fast, iterations: JSON.parse(pr.iterations), created_at: pr.created_at,
       spec: { ...p, steps: undefined, edges: p.edges }, steps,
       edgeEvents: this.db.all('SELECT edge_id, ts, from_run, to_run FROM edge_events WHERE pipeline_run_id=? ORDER BY ts', prId),
     };

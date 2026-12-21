@@ -57,6 +57,9 @@ export interface TaskSpec {
    *  juste avant le start (commande attach), la consigne envoyée les cite. id: l'upload; name: nom sûr choisi par le hub
    *  (« 1-<id>.png »); title: nom d'origine, pour l'affichage. */
   attachments?: { id: string; name: string; title?: string }[];
+  /** Ce que l'étape attend de cette session pour être finie (lu par le hub seulement): « @commits » (son travail enregistré
+   *  dans Git) et des fichiers de .hub/ (verdict, tâches d'une équipe…). Voir LaunchSpec.onDenied « auto ». */
+  expects?: string[];
 }
 
 export interface RunRow {

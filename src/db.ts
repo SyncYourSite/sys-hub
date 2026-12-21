@@ -121,6 +121,8 @@ const MIGRATIONS: [table: string, column: string, ddl: string][] = [
   ['pipeline_runs', 'knowledge', 'TEXT'], ['pipeline_runs', 'knowledge_at', 'INT'], ['pipeline_runs', 'knowledge_step', 'TEXT'],
   // application de la prochaine relecture, construite pendant l'étape d'avant (run « preview » sans relecture encore)
   ['pipeline_runs', 'app_run', 'TEXT'],
+  // lancement rapide d'une petite tâche (« Rapide »): un seul dev, puis ta relecture
+  ['pipeline_runs', 'fast', 'INT'],
 ];
 
 export class Db {

@@ -32,7 +32,8 @@ describe('reprise des sessions d\'un projet (même projet, même machine, même 
   const get = (id: string) => t.hub.runs.get(id)!;
   /** Appels du faux claude dans le worktree propre à ce run (session neuve ou reprise en copie). */
   const callsOf = (id: string) => stubCalls(t.sb).filter(c => c.cwd.endsWith(`/${id}`));
-  const promptOf = (c: { args: string[] }) => c.args[c.args.indexOf('-p') + 1]!;
+  /** La consigne reçue par claude, sans les commandes permises que le hub ajoute à la fin de chaque nouvelle session. */
+  const promptOf = (c: { args: string[] }) => c.args[c.args.indexOf('-p') + 1]!.split('\n\n## Commandes permises\n')[0]!;
   const resumeOf = (c: { args: string[] }) => (c.args.includes('--resume') ? c.args[c.args.indexOf('--resume') + 1] : undefined);
   async function go(prompt: string, o: { node?: string; role?: string; repo?: string; branch?: string; reuse?: boolean } = {}) {
     const id = t.hub.runs.launch({ nodeId: o.node ?? 'dev', task: agentTask(prompt, { role: o.role, repo: o.repo, branch: o.branch, reuse: o.reuse ?? true }) });

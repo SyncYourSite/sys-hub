@@ -7,7 +7,7 @@
 // sa description, l'avancement du workflow, ses sous-tâches, ses pièces jointes, sa branche; à droite l'activité: commentaires,
 // réponses des agents, événements, et l'envoi d'un message à l'agent qui y travaille.
 import { S, $, h, fill, api, toast, act, confirmDialog, showModal, typing, token, imagePicker, uploadImage, thumbs, openLightbox } from './core.js';
-import { icon, order, explainStuck, pipesOf, isCommon } from './flow.js';
+import { icon, order, explainStuck, pipesOf, isCommon, FAST_TIP } from './flow.js';
 import { teamModel, activityOf, GROUPS, confOf, knownRuns } from './team.js';
 import { openDiff, newBranchDialog, prDialog, commitDialog, loadGit, reposText, loadBranches, baseSelect } from './gitview.js';
 import { shotButton, shotImg } from './observer.js';
@@ -568,7 +568,7 @@ async function requestMove(t, status, position, { via = 'drag', msg } = {}) {
     if (wf) {
       const c = await launchChoice(t, wf);
       if (!c) { S.hooks.render(); return false; }
-      if (c === 'launch') return launchMove(t, wf, position);
+      if (c === 'launch' || c === 'fast') return launchMove(t, wf, position, c === 'fast');
     }
   }
   return applyMove(t, status, position, { via, msg });
@@ -584,13 +584,13 @@ async function applyMove(t, status, position, { via, msg } = {}) {
   catch (err) { Object.assign(t, old); resort(); toast(`Erreur : ${err.message}`); return false; }
   finally { await loadTasks(t.project).catch(() => {}); S.hooks.render(); }
 }
-async function launchMove(t, wf, position) {
+async function launchMove(t, wf, position, fast = false) {
   const old = { status: t.status, position: t.position };
   t.status = 'doing'; t.position = position; resort(); S.hooks.render();
   try {
-    await api(`/api/tasks/${t.id}/launch`, 'POST', { pipeline: wf });
+    await api(`/api/tasks/${t.id}/launch`, 'POST', { pipeline: wf, ...(fast ? { fast } : {}) });
     await api(`/api/tasks/${t.id}`, 'PATCH', { position }).catch(() => {});
-    toast(`${t.key} lancée avec le workflow ${wfName(wf)} : l'équipe la prend.`);
+    toast(fast ? `${t.key} lancée en rapide : un seul dev, puis ta relecture.` : `${t.key} lancée avec le workflow ${wfName(wf)} : l'équipe la prend.`);
     return true;
   } catch (e) { Object.assign(t, old); resort(); toast(`Erreur : ${e.message}`); return false; }
   finally { await loadTasks(t.project).catch(() => {}); S.hooks.refresh(); }
@@ -620,10 +620,11 @@ function launchChoice(t, wf) {
       h('h3', { text: `Mettre ${t.key} en cours` }),
       h('p', { text: `Lancer avec le workflow ${wfName(wf)} confie la tâche à ses agents, étape par étape. Cela utilise Claude sur tes serveurs.` }),
       steps,
-      h('p', { class: 'muted', text: 'Juste déplacer : la carte change de colonne, personne n\'y travaille tant que tu ne la lances pas.' }),
+      h('p', { class: 'muted', text: 'Rapide, pour une petite tâche : un seul dev, puis ta relecture. Juste déplacer : la carte change de colonne, personne n\'y travaille tant que tu ne la lances pas.' }),
       h('div', { class: 'row end' },
         h('button', { type: 'button', class: 'ghost', id: 'tk-launch-cancel', onclick: () => close() }, 'Annuler'),
-        h('button', { type: 'button', id: 'tk-launch-move', onclick: () => { v = 'move'; close(); } }, 'Juste déplacer'), go)), () => resolve(v));
+        h('button', { type: 'button', id: 'tk-launch-move', onclick: () => { v = 'move'; close(); } }, 'Juste déplacer'),
+        h('button', { type: 'button', id: 'tk-launch-fast', title: FAST_TIP, onclick: () => { v = 'fast'; close(); } }, icon('bolt', 'xs'), 'Rapide'), go)), () => resolve(v));
     go.focus();
   });
 }
@@ -952,7 +953,8 @@ function panel(d, t0) {
     if (S.tab === 'canvas') { S.cvKey = ''; S.hooks.render(); S.hooks.refresh(); } else S.hooks.goTab('canvas');
   };
   const openConsole = (w) => { S.hooks.closeDrawer(); if (w.slot && S.hooks.focusAgent) S.hooks.focusAgent(w.slot); else S.hooks.openDrawer({ type: 'run', id: w.runId }); };
-  const launch = (t, wf) => act(async () => { await api(`/api/tasks/${t.id}/launch`, 'POST', { pipeline: wf }); await loadTasks(t.project); }, `Workflow ${wfName(wf)} lancé : l'équipe prend ${t.key}.`);
+  const launch = (t, wf, fast = false) => act(async () => { await api(`/api/tasks/${t.id}/launch`, 'POST', { pipeline: wf, ...(fast ? { fast } : {}) }); await loadTasks(t.project); },
+    fast ? `${t.key} lancée en rapide : un seul dev, puis ta relecture.` : `Workflow ${wfName(wf)} lancé : l'équipe prend ${t.key}.`);
   const setStatus = async (t, s) => {
     if (s === t.status) return;
     const it = items().find((x) => x.id === t.id) || t;
@@ -1019,7 +1021,7 @@ function panel(d, t0) {
   }
   function stateLine(t) {
     const x = sentence(t);
-    const btn = (a) => { const b = h('button', { type: 'button', class: a.primary ? 'primary' : '', 'data-key': a.key, id: a.key === 'tp-launch' ? 'tp-launch' : null }, icon(a.icon, 'xs'), a.label); offClick(b, a.run); return b; };
+    const btn = (a) => { const b = h('button', { type: 'button', class: a.primary ? 'primary' : '', 'data-key': a.key, id: a.key === 'tp-launch' ? 'tp-launch' : null, title: a.title || null }, icon(a.icon, 'xs'), a.label); offClick(b, a.run); return b; };
     return h('div', { class: `td-state tone-${x.tone}` },
       h('span', { class: 'td-state-ic', 'aria-hidden': 'true' }, x.spin ? h('span', { class: 'td-spin' }) : icon(x.icon, 'xs')),
       // ce que fait l'agent (x.act: sa session) change souvent: mis à jour sur place (liveTexts)
@@ -1049,6 +1051,8 @@ function panel(d, t0) {
       stuck ? `« ${name} » passée : le workflow repart.` : `« ${name} » passée : l'agent s'arrête, puis le workflow continue.`);
     refresh(true);
   }
+  /** Des actions refusées attendent-elles ta décision avec la question de cet agent ? */
+  const refusedTo = (w) => S.state.inbox.some((i) => i.type === 'question' && i.runId === w.runId && (i.approvals || []).length);
   /** Ce qui se passe, et ce que TU dois faire, en une phrase (et le bouton qui va avec). */
   function sentence(t) {
     const l = t.live || {}; const ws = workersOf(t);
@@ -1056,6 +1060,8 @@ function panel(d, t0) {
     // une étape agent ou script se passe pendant qu'elle tourne; arrêtée, une équipe aussi
     const passable = (s, stuck) => !!s && !!t.pipelineRunId && (s.type === 'agent' || s.type === 'script' || (stuck && s.type === 'team'));
     const pass = (s, stuck = false) => (passable(s, stuck) ? [A('Passer cette étape', 'chevrons', 'tp-pass', () => passStep(t, s, stuck), false)] : []);
+    // confier la tâche aux agents: tout le workflow, ou « Rapide » pour une petite tâche
+    const start = (label, icon, wf) => [A(label, icon, 'tp-launch', () => launch(t, wf)), { ...A('Rapide', 'bolt', 'tp-fast', () => launch(t, wf, true), false), title: FAST_TIP }];
     const cur = st.snap ? currentStep(st.snap) : null;
     if (t.status === 'done') { const by = t.parentId ? devName(t) : null; return { tone: 'ok', icon: 'check', lead: t.doneAt ? `Terminé le ${dayFr(t.doneAt)}.` : 'Terminé.', text: by ? `Fait par ${by}.` : '' }; }
     if (l.pipelineState === 'stuck') {
@@ -1083,7 +1089,9 @@ function panel(d, t0) {
     if (waiting) {
       const q = (waiting.slot && waiting.slot.run && waiting.slot.run.waitingFor) || l.waitingFor;
       return q === 'question'
-        ? { tone: 'wait', icon: 'comment', lead: `${waiting.label} te pose une question.`, text: 'Réponds-lui dans l\'activité.', acts: [A('Répondre', 'comment', 'tp-answer', () => cmp.focus()), ...pass(cur)] }
+        // des actions lui ont été refusées: sa console montre lesquelles, et les deux réponses (en les autorisant, ou sans)
+        ? refusedTo(waiting) ? { tone: 'wait', icon: 'shield', lead: `${waiting.label} te pose une question.`, text: 'Il bute sur une action refusée : réponds-lui en l\'autorisant, ou sans.', acts: [A('Répondre', 'comment', 'tp-answer', () => openConsole(waiting)), ...pass(cur)] }
+        : { tone: 'wait', icon: 'comment', lead: `${waiting.label} te pose une question.`, text: 'Réponds-lui dans l\'activité.', acts: [A('Répondre', 'comment', 'tp-answer', () => cmp.focus()), ...pass(cur)] }
         : { tone: 'wait', icon: 'shield', lead: `${waiting.label} attend ton autorisation.`, text: '', acts: [A('Voir la demande', 'eye', 'tp-approve', () => openConsole(waiting)), ...pass(cur)] };
     }
     if (ws.length) {
@@ -1099,7 +1107,7 @@ function panel(d, t0) {
     if (!t.parentId && (t.blocked === 'workflow annulé' || (!t.blocked && l.pipelineState === 'cancelled'))) {
       const wf = wfFor(t);
       return { tone: 'idle', icon: 'stop', lead: 'Workflow arrêté.', text: wf ? `Personne n'y travaille. Relance-la avec le workflow ${wfName(wf)} : l'équipe la reprend (utilise Claude).` : 'Personne n\'y travaille.',
-        acts: wf ? [A('Relancer', 'play', 'tp-launch', () => launch(t, wf))] : [] };
+        acts: wf ? start('Relancer', 'play', wf) : [] };
     }
     if (t.blocked && !t.parentId) return { tone: 'bad', icon: 'x', lead: 'Bloqué :', text: t.blocked };
     // le dev d'avant (assignee: le numéro du hub) n'y travaille plus: le prochain dev libre la prend
@@ -1107,8 +1115,8 @@ function panel(d, t0) {
     const wf = wfFor(t);
     if (!wf) return { tone: 'idle', icon: 'person', lead: 'Personne n\'y travaille.', text: 'Ce projet n\'a pas encore de workflow : crée-le dans Workflows pour confier la tâche aux agents.' };
     const was = l.pipelineState === 'done';
-    return { tone: 'idle', icon: 'play', lead: was ? 'Le workflow a fini.' : 'Pas encore confiée aux agents.', text: `${was ? 'Relance-la' : 'Lance-la'} avec le workflow ${wfName(wf)} : l'équipe la prend (utilise Claude).`,
-      acts: [A(was ? 'Relancer' : 'Lancer', 'play', 'tp-launch', () => launch(t, wf))] };
+    return { tone: 'idle', icon: 'play', lead: was ? 'Le workflow a fini.' : 'Pas encore confiée aux agents.', text: `${was ? 'Relance-la' : 'Lance-la'} avec le workflow ${wfName(wf)} : l'équipe la prend (utilise Claude). Petite tâche : « Rapide » la donne à un seul dev, puis à toi.`,
+      acts: start(was ? 'Relancer' : 'Lancer', 'play', wf) };
   }
 
   // ---- propriétés, comme une fiche: icône, libellé, valeur ----
@@ -1351,7 +1359,7 @@ function panel(d, t0) {
       return h('label', { class: `vs-chip${off ? ' off' : ''}${done ? ' done' : ''}`,
         title: done ? `${name} : déjà commencée` : off ? `${name} sera sautée : coche pour la lancer` : `Décoche pour sauter ${name}` },
       h('input', { type: 'checkbox', checked: !off, disabled: done, 'data-key': `tp-skip:${s.id}`, onchange: () => toggle(s, name) }), h('span', { text: name }));
-    }), skip.size ? null : muted('décoche une étape pour la sauter'));
+    }), snap && snap.fast ? muted('lancement rapide') : skip.size ? null : muted('décoche une étape pour la sauter'));
   }
   // ---- branche de base de la tâche: celle du projet, ou une autre pour elle seule (ses branches en partent, sa pull
   // request la vise; un lancement en cours garde la sienne) ----

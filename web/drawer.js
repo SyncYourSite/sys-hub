@@ -151,7 +151,7 @@ const openWorkflow = (prId) => { S.tab = 'canvas'; S.runId = prId; S.snap = null
 const consoleBtn = (runId) => h('button', { class: 'ghost sm', 'data-key': `run:${runId}`, text: 'Voir la console', onclick: () => openDrawer({ type: 'run', id: runId }) });
 /** Ce qu'on peut faire depuis la carte: l'action principale d'abord. */
 function actsOf(i) {
-  if (i.type === 'question') return [questionUI(i.runId, i.question, `${i.runId}:q`), h('div', { class: 'ibx-more' }, consoleBtn(i.runId))];
+  if (i.type === 'question') return [questionUI(i.runId, i.question, `${i.runId}:q`, i.approvals), h('div', { class: 'ibx-more' }, consoleBtn(i.runId))];
   if (i.type === 'approval') return [approvalUI(i.runId, i.approvals, `${i.runId}:a`), h('div', { class: 'ibx-more' }, consoleBtn(i.runId))];
   if (i.type === 'gate') {
     const relire = h('button', { class: 'primary', 'data-key': `open:${i.gateId}`, text: 'Relire', title: 'L\'application de test, le guide laissé par l\'agent, ta décision', onclick: () => openDrawer({ type: 'gate', id: i.gateId }) });
@@ -377,7 +377,7 @@ async function runPanel(el, d) {
     const sig = JSON.stringify([r.id, r.state, r.waitingFor, (r.approvals || []).length]);
     if (sig !== actSig) {
       actSig = sig; let a = null;
-      if (r.state === 'waiting_human' && r.waitingFor === 'question') a = questionUI(r.id, r.question, `${r.id}:q`);
+      if (r.state === 'waiting_human' && r.waitingFor === 'question') a = questionUI(r.id, r.question, `${r.id}:q`, r.approvals);
       else if (r.state === 'waiting_human') a = approvalUI(r.id, r.approvals, `${r.id}:a`);
       else if (['running', 'starting'].includes(r.state)) a = h('div', { class: 'row' }, h('button', { class: 'danger', text: 'Arrêter l\'agent', onclick: async () => { if (await confirmDialog({ title: 'Arrêter cet agent ?', text: 'La session Claude Code est arrêtée; son travail non commité est perdu.', ok: 'Arrêter', danger: true })) act(() => api(`/api/runs/${r.id}/cancel`, 'POST', {}), 'Agent arrêté.'); } }));
       else if (['failed', 'lost', 'cancelled'].includes(r.state)) a = retryUI(r.id);

@@ -288,7 +288,7 @@ function updateWindow(w, s, live) {
   let node = null;
   if (w.board && s.type === 'gate') node = gateCard(s, prev, key('gate'), w.when);
   else if (s.type === 'gate' && s.gate && s.gate.state === 'pending') node = h('div', {}, h('button', { class: 'primary', text: 'Ouvrir la relecture', title: 'Application de test, guide de l\'agent, validation', onclick: () => S.hooks.openDrawer({ type: 'gate', id: s.gate.id }) }), gateUI(s.gate.id, key('gate')));
-  else if (s.waitingFor === 'question' && s.question) node = questionUI(s.runId, s.question, key('q'));
+  else if (s.waitingFor === 'question' && s.question) node = questionUI(s.runId, s.question, key('q'), s.approvals);
   else if (s.waitingFor === 'approval' && s.approvals.length) node = approvalUI(s.runId, s.approvals, key('a'));
   else if (['failed', 'lost', 'cancelled'].includes(s.state) && s.runId) node = retryUI(s.runId);
   else if ((s.type === 'agent' || s.type === 'script') && ['pending', 'starting', 'running'].includes(s.state) && S.snap && !['done', 'cancelled'].includes(S.snap.state)) node = passBtn(s);
@@ -315,7 +315,7 @@ function updateTeam(w, s) {
   const card = (t) => {
     const st = t.state; const who = t.agent ? `dev ${t.agent}` : `attend qu'un des ${v.agents} devs se libère`;
     const ask = st === 'waiting_human' && t.runId
-      ? (t.waitingFor === 'question' && t.question ? questionUI(t.runId, t.question, `${t.runId}:q`) : h('button', { class: 'primary sm', text: 'Voir ce qu\'il demande', onclick: () => S.hooks.openDrawer({ type: 'run', id: t.runId, step: s.id }) }))
+      ? (t.waitingFor === 'question' && t.question ? questionUI(t.runId, t.question, `${t.runId}:q`, t.approvals) : h('button', { class: 'primary sm', text: 'Voir ce qu\'il demande', onclick: () => S.hooks.openDrawer({ type: 'run', id: t.runId, step: s.id }) }))
       : null;
     return h('div', { class: `tcard ${st}`, 'data-task': t.key },
       h('div', { class: 'tc-top' }, bot(TASK_BOT[st] || 'idle', s.role, 'sm'),

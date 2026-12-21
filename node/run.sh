@@ -25,6 +25,22 @@ git_ident() {
   export GIT_COMMITTER_NAME="${GIT_COMMITTER_NAME:-$GIT_AUTHOR_NAME}" GIT_COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL:-$GIT_AUTHOR_EMAIL}"
 }
 
+# Le travail d'un agent à la fin de sa session, ses dépôts liés compris: ses commits pas encore poussés, et les fichiers
+# changés qu'il n'a pas enregistrés. Le hub sait ainsi si une commande refusée l'a empêché de finir. Rien pour un script ou
+# une copie détachée (testeur), ni si git ne répond pas.
+work() {
+  local d n c=0 m=0
+  [[ "$(jq -r '"\(.kind // "agent") \(.detach // false)"' "$RUN/task.json" 2>/dev/null)" == "agent false" ]] || return 0
+  while IFS= read -r d; do
+    [[ -n "$d" && -d "$d" ]] || continue
+    n=$(git -C "$d" rev-list --count HEAD --not --remotes=origin -- 2>/dev/null) || return 0
+    c=$((c + n))
+    n=$(git -C "$d" status --porcelain 2>/dev/null | wc -l) || return 0
+    m=$((m + n))
+  done < <(wt; cut -f2 "$RUN/links" 2>/dev/null || true)
+  printf ',"work":{"commits":%d,"dirty":%d}' "$c" "$m"
+}
+
 status() {
   [[ -d "$RUN" ]] || { echo '{"state":"unknown"}'; return; }
   # seule la marque d'une annulation arrivée avant le start: rien n'a jamais tourné ici
@@ -40,7 +56,7 @@ status() {
   if [[ -f "$RUN/exit_code" ]]; then
     code=$(cat "$RUN/exit_code"); [[ "$code" =~ ^[0-9]+$ ]] || code=1
     st=$([[ "$code" == 0 ]] && echo done || echo failed)
-    echo "{\"state\":\"$st\",\"exit_code\":$code,\"bytes\":$bytes,\"err_bytes\":$eb$ru}"
+    echo "{\"state\":\"$st\",\"exit_code\":$code,\"bytes\":$bytes,\"err_bytes\":$eb$ru$(work)}"
   elif (( alive )); then
     echo "{\"state\":\"running\",\"bytes\":$bytes,\"err_bytes\":$eb$ru}"
   else

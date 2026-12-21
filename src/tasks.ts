@@ -68,8 +68,8 @@ export interface TaskOpts {
   /** Lance un workflow (id Brains « projet/fichier.yml ») sur une demande; renvoie l'id du lancement. images: identifiants
    *  d'uploads (pièces jointes et images des commentaires), donnés aux premiers agents. */
   /** base: la branche de base choisie pour la tâche (vide: celle du projet). */
-  /** skip: les étapes à sauter (celles que ce workflow n'a pas sont ignorées). */
-  start: (pipeline: string, task: string, repo: string, branch?: string, images?: string[], base?: string, skip?: string[]) => Promise<string>;
+  /** skip: les étapes à sauter (celles que ce workflow n'a pas sont ignorées). fast: lancement rapide d'une petite tâche. */
+  start: (pipeline: string, task: string, repo: string, branch?: string, images?: string[], base?: string, skip?: string[], fast?: boolean) => Promise<string>;
   /** Images envoyées par l'humain: pièces jointes des tâches, images des commentaires. */
   uploads?: Uploads;
   /** Identifiant Brains d'un workflow d'après son nom (cartes des workflows lancés ailleurs). */
@@ -340,8 +340,9 @@ export class TaskBoard extends EventEmitter {
     if (this.o.files) for (const t of taskIds) { try { rmSync(join(this.o.files, t), { recursive: true, force: true }); } catch { /* déjà parti */ } }
   }
 
-  /** Lance un workflow sur la tâche: la demande = clé + titre + description; la tâche suit ensuite les agents. */
-  async launch(id: string, pipeline: string) {
+  /** Lance un workflow sur la tâche: la demande = clé + titre + description; la tâche suit ensuite les agents. fast: « Rapide »,
+   *  pour ce lancement seulement (un seul dev, puis ta relecture; les étapes à sauter de la tâche ne changent pas). */
+  async launch(id: string, pipeline: string, opts: { fast?: boolean } = {}) {
     const r = this.need(id);
     if (r.parent_id) throw new Error('lance la tâche parente : ses sous-tâches suivent');
     // réservée tout de suite (avant le premier await): un double clic ne lance pas deux équipes
@@ -363,7 +364,7 @@ export class TaskBoard extends EventEmitter {
     // le serveur (git refuserait de l'ouvrir une 2e fois), comme ses branches d'équipe <branche>-<tâche>.
     const mine = r.branch && !r.branch.startsWith('hub/') && okBranch(r.branch) ? r.branch : undefined;
     const own = mine && !this.db.get('SELECT 1 AS x FROM pipeline_runs WHERE repo=? AND branch=? LIMIT 1', r.project, mine) ? mine : undefined;
-    try { prId = await this.o.start(pipeline, text, r.project, own, images.length ? images : undefined, r.base ?? undefined, skipOf(r.skip)); }
+    try { prId = await this.o.start(pipeline, text, r.project, own, images.length ? images : undefined, r.base ?? undefined, skipOf(r.skip), opts.fast === true); }
     finally { this.launching--; this.launchingIds.delete(id); }
     // chaque lancement reste à sa carte: un ancien (relancée depuis) ne crée jamais de carte « auto » ni ne change son statut
     for (const p of [r.pipeline_run_id, prId]) if (p) this.db.run('INSERT OR IGNORE INTO task_runs(pipeline_run_id, task_id, created_at) VALUES(?,?,?)', p, id, Date.now());
@@ -372,7 +373,7 @@ export class TaskBoard extends EventEmitter {
     const pr = this.db.get<{ pipeline: string; branch: string }>('SELECT pipeline, branch FROM pipeline_runs WHERE id=?', prId);
     // l'identifiant Brains (« demo/vite.yml »): c'est lui qu'ouvre « Voir le workflow »
     this.touch(id, { pipeline, pipeline_run_id: prId, branch: pr?.branch ?? null, status: 'doing', blocked: null }, 'hub');
-    this.o.log(`tâche ${key} lancée avec le workflow ${pr?.pipeline ?? pipeline} (branche ${pr?.branch ?? '?'})`);
+    this.o.log(`tâche ${key} lancée ${opts.fast ? 'en rapide ' : ''}avec le workflow ${pr?.pipeline ?? pipeline} (branche ${pr?.branch ?? '?'})`);
     this.sync(prId);
     return { id, pipelineRunId: prId, branch: pr?.branch ?? null };
   }

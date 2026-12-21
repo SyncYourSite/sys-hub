@@ -262,12 +262,12 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     pubQ = job; return job;
   };
   const tasks = new TaskBoard({ db, engine, runs, confOf, uploads,
-    start: async (pipeline, task, repo, branch, images, base, skip) => {
+    start: async (pipeline, task, repo, branch, images, base, skip, fast) => {
       const yaml = readPipeline(cfg.brains, pipeline);
       // les étapes à sauter de la tâche: seulement celles de ce workflow (choisies pour un autre, elles ne bloquent pas le lancement)
       const ids = new Set((parsePipelineText(yaml).pipeline?.steps ?? []).filter(s => s.type !== 'input').map(s => s.id));
       const sk = (skip ?? []).filter(x => ids.has(x));
-      return engine.start(yaml, task, { repo, ...(branch ? { branch } : {}), ...(images?.length ? { images } : {}), ...(base ? { base } : {}), ...(sk.length ? { skip: sk } : {}) });
+      return engine.start(yaml, task, { repo, ...(branch ? { branch } : {}), ...(images?.length ? { images } : {}), ...(base ? { base } : {}), ...(sk.length ? { skip: sk } : {}), ...(fast ? { fast } : {}) });
     },
     pipelineId: (project, name) => pipelineIdFor(cfg.brains, project, name),
     log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'tasks', text }); }, files: join(cfg.data, 'task-files') });

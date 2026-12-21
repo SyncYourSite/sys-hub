@@ -39,6 +39,10 @@ describe('flux stream-json', () => {
     assert.deepEqual(a.map(i => [i.kind, i.text]), [['text', 'salut'], ['tool', 'Edit a.ts'], ['tool', 'Bash npm test']]);
     assert.equal(toFeed(line({ type: 'user', message: { content: [{ type: 'tool_result', content: 'ok', is_error: true }] } }))[0]!.meta!.error, true);
     assert.equal(toFeed(line({ type: 'result', total_cost_usd: 1.5, is_error: false }))[0]!.kind, 'final');
+    // en erreur: la raison, pas seulement « Terminé avec erreur »
+    assert.equal(toFeed(line({ type: 'result', total_cost_usd: 1.5, is_error: true, result: 'API Error: 529 Overloaded' }))[0]!.text, 'Terminé avec erreur : API Error: 529 Overloaded · 1.5000 $');
+    assert.equal(toFeed(line({ type: 'result', is_error: true, errors: ['trop de tours', 'fin'] }))[0]!.text, 'Terminé avec erreur : trop de tours ; fin');
+    assert.equal(toFeed(line({ type: 'result', is_error: true }))[0]!.text, 'Terminé avec erreur');
   });
   it('lignes inconnues ou non JSON: jamais perdues (texte brut, ou le type d\'un événement JSON inconnu)', () => {
     assert.equal(toFeed(parseLine('pas du json'))[0]!.kind, 'raw');

@@ -97,6 +97,18 @@ describe('scripts de nœud (entry.sh / run.sh / sync.sh / health.sh / clone.sh)'
     assert.match(ssh(`cleanup ${a}`).out, /cleaned/);
   });
 
+  it('status d\'une session finie: ce qu\'elle laisse (commits pas poussés, fichiers pas enregistrés); rien pour un script ou un testeur', () => {
+    const work = (id: string) => { waitDone(id); return JSON.parse(ssh(`status ${id}`).out).work; };
+    const go = (s: string, o: Record<string, unknown>) => { const id = ID(s); const r = ssh(`start ${id}`, task(o)); assert.equal(r.code, 0, r.err); return id; };
+    const a = go('worka', { branch: 'n/work', prompt: 'STUB write a.txt 1\nSTUB commit un\nSTUB write b.txt 2\nSTUB commit deux' });
+    assert.deepEqual(work(a), { commits: 2, dirty: 0 });
+    // une fois poussés, ses commits ne sont plus « à lui »: une reprise sans rien de neuf n'a rien fait
+    assert.equal(ssh(`push ${a}`).code, 0); assert.deepEqual(JSON.parse(ssh(`status ${a}`).out).work, { commits: 0, dirty: 0 });
+    assert.deepEqual(work(go('workb', { branch: 'n/work2', prompt: 'STUB write a.txt 1\nSTUB commit un\nSTUB write oublie.txt x' })), { commits: 1, dirty: 1 });
+    assert.deepEqual(work(go('workc', { branch: 'n/work3', prompt: 'rien' })), { commits: 0, dirty: 0 });
+    assert.equal(work(go('workd', { branch: 'n/work', detach: true, prompt: 'STUB write c.txt 3' })), undefined, 'copie détachée (testeur)');
+  });
+
   it('health: JSON complet, charge numérique, dépôts joignables', () => {
     const j = JSON.parse(ssh('health').out);
     assert.equal(j.claude_login, 'unknown'); assert.equal(j.repos.demo, 'ok');
