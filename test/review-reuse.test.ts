@@ -1,6 +1,7 @@
 // Relecture: l'application que le testeur a lancée sur la VM Docker (front, API, base…) et laissée en marche sert telle
 // quelle, sans rien reconstruire: son adresse est dans le guide (.hub/review.json « app »). Seulement si elle tourne sur une
-// VM Docker du hub, si le code n'a pas changé depuis le test et si elle répond; sinon l'application de la branche est lancée.
+// VM Docker du hub, si le code n'a pas changé depuis le test et si elle répond; sinon celle que le hub a lancée pendant le test
+// (ou, à défaut, l'application de la branche est lancée).
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
@@ -57,15 +58,19 @@ describe('relecture: l\'application du test réutilisée', () => {
   });
   after(async () => { app.closeAllConnections(); await new Promise(r => app.close(r)); await t.close(); });
 
-  it('elle répond et le code n\'a pas changé: son lien tout de suite, aucune application lancée; décidée, plus de lien', async () => {
+  it('elle répond et le code n\'a pas changé: son lien tout de suite, celle préparée par le hub pendant le test est arrêtée; décidée, plus de lien', async () => {
     const pr = await t.hub.engine.start(flow('reutilise', url), 'Factures');
     const g = await gateOf(t, pr);
     const i = await waitFor(() => { const x = t.hub.previews.info(g.id); return x?.state === 'ready' && x; }, 20_000, 'application du test prête');
     assert.equal(i.url, url); assert.equal(i.open, '/dashboard'); assert.deepEqual(i.reused, { from: 'test' }); assert.equal(i.host, 'vm');
     assert.match(i.how ?? '', /conteneurs du test réutilisés/);
     assert.ok(hits > 0, 'le hub a vérifié qu\'elle répond');
-    assert.equal(t.hub.db.get<{ p: string | null }>('SELECT preview_run p FROM gates WHERE id=?', g.id)!.p, null, 'aucun run « preview »');
-    assert.equal(t.hub.runs.list(100).filter(r => r.pipeline_run_id === pr && r.purpose === 'preview').length, 0);
+    assert.equal(t.hub.db.get<{ p: string | null }>('SELECT preview_run p FROM gates WHERE id=?', g.id)!.p, null, 'aucun run « preview » pour la relecture');
+    // le hub avait lancé l'application de la branche dès le test: celle du testeur sert, la sienne est arrêtée (plus utilisée)
+    const prepared = t.hub.runs.list(100).filter(r => r.pipeline_run_id === pr && r.purpose === 'preview');
+    assert.equal(prepared.length, 1, 'une seule, lancée pendant le test');
+    await waitFor(() => !['pending', 'starting', 'running'].includes(t.hub.runs.get(prepared[0]!.id)!.state) || null, 20_000, 'application préparée arrêtée');
+    assert.equal(t.hub.db.get<{ a: string | null }>('SELECT app_run a FROM pipeline_runs WHERE id=?', pr)!.a, null);
     await t.hub.engine.decideGate(g.id, 'ok');
     assert.equal(t.hub.previews.info(g.id)!.state, 'stopped');
   });

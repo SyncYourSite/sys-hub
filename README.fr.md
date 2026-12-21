@@ -118,6 +118,11 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 - **Sauter des étapes pour une tâche** : la ligne « Étapes » du panneau d'une tâche liste celles de son workflow. Décoche
   Test et Sécurité, par exemple, pour tester toi-même l'application à la relecture. Le choix reste sur la tâche pour ses
   prochains lancements ; pendant un lancement, il vaut pour les étapes qui n'ont pas encore commencé.
+- **L'application de la relecture se construit pendant le test** : dès que l'étape de test démarre (et si rien ne change
+  le code d'ici la relecture), le hub lance l'application de la branche. Le testeur au navigateur est prévenu : il teste
+  celle-là au lieu d'en construire une 2e. À l'ouverture de la relecture, elle tourne déjà. Si une correction change le
+  code entre-temps, elle est arrêtée et une nouvelle part avec le test suivant. Si le testeur laisse sa propre application
+  (ci-dessous), c'est elle qui sert, et celle du hub est arrêtée.
 - **La relecture réutilise l'application du test** : quand le testeur laisse l'application en marche sur la VM Docker
   (front, API, base…) et donne son adresse dans `.hub/review.json` (`"app": "http://<VM>:<port>"`), la relecture ouvre
   celle-là, sans rien reconstruire, si le code n'a pas changé depuis le test et si elle répond. Sinon le hub lance

@@ -160,7 +160,8 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     previewTarget: repo => { const c = confIf(repo); return c ? reviewTarget(c, nodes) : 'no-host'; },
     baseOf: (project, repo) => PROJECT_RE.test(project) ? baseFor(project, repo) : null,
     // l'application laissée en marche par le test (previews créé plus bas, appelé seulement après)
-    reusePreview: (gateId): Promise<boolean> | null => previews.reuse(gateId),
+    reusePreview: (gateId, prepared): Promise<boolean> | null => previews.reuse(gateId, prepared),
+    trackPreview: (runId: string) => previews.track(runId),
   } });
   // l'observateur se branche sur le relais de l'aperçu: chaque page de l'application testée passe par lui (tasks: créé plus bas)
   const observer = new Observer({ db, data: cfg.data, runs, nodes: () => nodes, confOf, tasks: () => tasks, exposed: () => relays.exposed,

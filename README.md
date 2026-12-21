@@ -114,6 +114,11 @@ forced command carries the orders, and a single journal records everything.
 - **Skip steps for one task**: the « Étapes » row of a task's panel lists its workflow's steps. Untick Test and Security,
   for example, to test the application yourself at review. The choice stays on the task for its next launches; during a
   launch, it applies to the steps that have not started yet.
+- **The review app builds during the test**: as soon as the test step starts (and if nothing changes the code before the
+  review), the hub starts the branch's application. The browser tester is told to test that one instead of building a
+  second copy. When the review opens, it is already running. If a fix changes the code in between, it is stopped and a
+  new one starts with the next test. If the tester leaves its own application (below), that one is used and the hub's is
+  stopped.
 - **The review reuses the tested application**: when the tester leaves the application running on the Docker VM (front
   end, API, database…) and gives its address in `.hub/review.json` (`"app": "http://<VM>:<port>"`), the review opens
   that one, rebuilding nothing, as long as the code has not changed since the test and it answers. Otherwise the hub

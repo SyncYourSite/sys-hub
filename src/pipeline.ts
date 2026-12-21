@@ -9,6 +9,7 @@ import type { NodeConf, RunRow, TaskSpec } from './types.ts';
 import { extBlock, type ExtItem } from './plane.ts';
 import { IMAGES_ONLY, RUN_IMAGES, runAttachments, type UploadRow } from './uploads.ts';
 import { redact } from './redactor.ts';
+import { changedAfter, codeChangers } from './preview.ts';
 
 // ───────────────────────────── schéma ─────────────────────────────
 export type StepType = 'input' | 'agent' | 'script' | 'gate' | 'command' | 'team';
@@ -251,6 +252,8 @@ interface PRow {
   knowledge: string | null; knowledge_at: number | null; knowledge_step: string | null;
   /** Branche de base choisie pour ce lancement (une tâche peut en choisir une autre); null: celle du projet. */
   base: string | null;
+  /** Application de la prochaine relecture, lancée dès l'étape d'avant (test): un run « preview » sans relecture encore. */
+  app_run: string | null;
 }
 /** Entrée d'une étape qui n'a pas pu partir (aucun agent, aucun serveur): gardée avec l'arrêt, « Relancer » repart d'elle.
  *  images: celles de l'humain (décision de relecture, lancement) qui devaient partir avec elle. */
@@ -358,14 +361,30 @@ export interface EngineHooks {
    *  machines; null si personne ne la connaît encore. */
   baseOf?: (project: string, repo: string) => string | null;
   /** La relecture s'ouvre: l'application laissée en marche par le test, si un agent en a donné une. null: aucune, le moteur
-   *  lance tout de suite celle de la branche; sinon la vérification (true: réutilisée; false: celle de la branche est lancée). */
-  reusePreview?: (gateId: string) => Promise<boolean> | null;
+   *  prend tout de suite celle préparée pendant le test, sinon lance celle de la branche; sinon la vérification (true:
+   *  réutilisée; false: la préparée ou celle de la branche). prepared: l'application préparée, si l'adresse du testeur est
+   *  la sienne, ce n'en est pas une autre (false). */
+  reusePreview?: (gateId: string, prepared?: string | null) => Promise<boolean> | null;
+  /** La relecture reprend l'application préparée pendant l'étape d'avant: le hub la suit dès maintenant. */
+  trackPreview?: (runId: string) => void;
   /** Connaissance du projet (Brains: projects/<projet>/knowledge.md): la version actuelle, donnée à l'étape qui la réécrit. */
   knowledge?: (project: string) => string;
   /** Enregistre (et publie) la connaissance du projet approuvée à une relecture. */
   saveKnowledge?: (project: string, text: string, why: string) => Promise<unknown>;
 }
 export interface PreviewTarget { host: string; node: string; app: string }
+/** Pour l'agent qui teste dans le navigateur: l'application de la branche que le hub construit déjà, celle que la personne
+ *  relira ensuite (pile Docker « hub-<run> » de la VM, même accès Docker que l'agent). */
+export function appBrief(runId: string): string {
+  const k = `hub-${runId}`;
+  return `\n\n## Application de la branche : déjà lancée par le hub
+Le hub construit et lance lui-même l'application de la branche : c'est la pile Docker « ${k} » de la VM Docker, celle que la personne relira ensuite. Teste-la au lieu d'en lancer une autre : pas de \`docker compose up\` de l'application (une 2e construction, longue, pour rien).
+- Où elle en est : \`docker compose -p ${k} ps\`. Vide ou en démarrage : elle se construit encore (plusieurs minutes possibles). En attendant, fais ce qui n'a pas besoin d'elle (lecture du code, tests unitaires), puis revérifie (\`sleep 30\` entre deux essais).
+- Son adresse, la même que pour la personne : \`docker compose -p ${k} port <service> <port>\` donne le port publié sur la VM ($HUB_DOCKER_ADDR). Ou relie ton navigateur au réseau de la pile (\`docker network connect ${k}_default <ton navigateur>\`) et ouvre \`http://<service>:<port>\`.
+- Ne l'arrête pas, ne la reconstruis pas, ne la modifie pas : le hub l'arrête quand la relecture est décidée.
+- Ne mets pas son adresse dans « app » de \`.hub/review.json\` : le hub la connaît déjà (« summary » et « open » restent utiles).
+- Si elle ne démarre pas, dis-le dans ton résultat avec la fin de \`docker compose -p ${k} logs\` : c'est un défaut à corriger.`;
+}
 const PREVIEW_WHY = {
   disabled: 'cette relecture n\'a pas d\'application de test (preview: false dans le workflow)',
   'no-repo': 'ce workflow n\'a pas de projet : pas d\'application à lancer',
@@ -712,6 +731,9 @@ export class PipelineEngine extends EventEmitter {
       await this.fire(prId, step.id, step.type === 'gate' ? 'ok' : 'pass', fromRun, human, images);   // les images vont à l'étape suivante
       return;
     }
+    // le code va changer (équipe de devs, correction, fusion…): l'application préparée pour la relecture n'est plus la bonne
+    const changes = !['gate', 'command', 'input'].includes(step.type) && codeChangers(p.steps).includes(step.id);
+    if (changes) this.dropApp(prId, `${step.id} va changer le code`);
     if (step.type === 'gate' || step.type === 'command') {          // la flèche s'allume aussi vers une porte ou une commande
       this.db.run('INSERT INTO edge_events(pipeline_run_id,edge_id,ts,from_run,to_run,prompt) VALUES(?,?,?,?,?,?)', prId, via.id, Date.now(), fromRun, null, via.label ?? '');
     }
@@ -724,15 +746,26 @@ export class PipelineEngine extends EventEmitter {
       if (!open) {
         this.db.run('INSERT INTO gates(id,pipeline_run_id,step_id,state,created_at) VALUES(?,?,?,?,?)', id, prId, step.id, 'pending', Date.now());
         this.addVisit(prId, step.id, id);
-        // l'application de la branche, pour toute relecture (sauf preview: false): celle que le test a laissée en marche si
-        // elle convient (rien à reconstruire), sinon lancée en même temps que la porte s'ouvre
+        // l'application de la branche, pour toute relecture (sauf preview: false): celle que le hub a lancée dès le test (rien à
+        // attendre si elle tourne déjà), sinon celle que le test a laissée en marche si elle convient, sinon lancée maintenant
         const launch = () => { try { this.launchPreview(prId, step, id); } catch (e) { this.log(`aperçu ${step.id}: ${(e as Error).message}`); } };
-        const check = step.preview === false ? null : this.hooks.reusePreview?.(id) ?? null;
-        if (!check) launch();
+        // l'application lancée par le hub pendant le test (une même construction pour le testeur et la relecture)
+        const take = (): boolean => {
+          const ready = this.takeApp(prId, step); if (!ready) return false;
+          this.db.run('UPDATE gates SET preview_run=? WHERE id=?', ready, id);
+          try { this.hooks.trackPreview?.(ready); } catch (e) { this.log(`aperçu ${step.id}: ${(e as Error).message}`); }
+          return true;
+        };
+        const prep = step.preview === false ? (this.dropApp(prId, 'relecture sans application'), null) : this.peekApp(prId, step);
+        const check = step.preview === false ? null : this.hooks.reusePreview?.(id, prep) ?? null;
+        if (!check) { if (!take()) launch(); }
         else void check.catch(() => false).then(ok => {
           try {
             const g = this.db.get<{ state: string; preview_run: string | null }>('SELECT state, preview_run FROM gates WHERE id=?', id);
-            if (!ok && g?.state === 'pending' && !g.preview_run) launch();
+            if (g?.state !== 'pending' || g.preview_run) { if (prep) this.dropApp(prId, 'relecture décidée pendant la vérification', prep); return; }
+            // celle du testeur, reprise: la préparée ne sert plus
+            if (ok) { if (prep) this.dropApp(prId, 'la relecture reprend l\'application laissée par le test', prep); return; }
+            if (!take()) launch();
           } catch { /* hub arrêté pendant la vérification */ }
         });
         this.emit('gate:opened', { prId, gateId: id });
@@ -773,6 +806,9 @@ export class PipelineEngine extends EventEmitter {
       prompt += `\n\n## Fichier ${f} (étape ${via.from})\n${src === null ? '(absent)' : src.slice(0, FILE_CAP)}`;
     }
     if (step.type === 'agent' && note?.trim()) prompt += `\n\nConsigne de l'utilisateur:\n${note.trim().slice(0, 4000)}`;
+    // l'application de la relecture qui suit: lancée dès maintenant (pendant le test), plus à l'ouverture de la relecture
+    const app = changes ? null : this.prepareApp(prId, step);
+    if (app && step.type === 'agent' && step.browser) prompt += appBrief(app);
     const model = step.model === 'auto' ? await this.autoModel(prId, step) : step.model;
     const attachments = step.type === 'agent' ? this.attachmentsFor(images) : undefined;
     const task: TaskSpec = step.type === 'script'
@@ -1143,17 +1179,84 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
   /** L'application de la branche, démarrée pour la relecture humaine: un run « preview » hors du déroulé du workflow. Par
    *  défaut, sur la machine du projet qui a l'accès à la VM Docker: elle y construit et lance le conteneur (au nom de ce run). */
   private launchPreview(prId: string, step: Step, gateId: string): boolean {
-    const pr = this.row(prId)!; const plan = this.planOf(pr, step); const pv = step.preview;
-    const base = { kind: 'script' as const, branch: pr.branch, ...this.baseSpec(pr), detach: true, prompt: '' };
-    let runId: string;
-    if (plan.mode === 'explicit' && pv && typeof pv === 'object') {
-      runId = this.runs.launch({ task: { ...base, script: pv.script ?? 'preview', repo: plan.project }, cap: pv.node_cap, pipelineRunId: prId, stepId: step.id, purpose: 'preview', onDenied: 'ignore' });
-    } else if (plan.mode === 'auto') {
-      const t = plan.target;
-      runId = this.runs.launch({ task: { ...base, script: 'preview', repo: plan.project, app: t.app, docker_host: t.host }, nodeId: t.node, pipelineRunId: prId, stepId: step.id, purpose: 'preview', onDenied: 'ignore' });
-    } else return false;
+    const runId = this.launchApp(prId, step); if (!runId) return false;
     this.db.run('UPDATE gates SET preview_run=? WHERE id=?', runId, gateId);
     return true;
+  }
+  /** Lance l'application de la relecture « step » (run « preview »); son id, ou null si la relecture n'en a pas. */
+  private launchApp(prId: string, step: Step): string | null {
+    const pr = this.row(prId)!; const plan = this.planOf(pr, step); const pv = step.preview;
+    const base = { kind: 'script' as const, branch: pr.branch, ...this.baseSpec(pr), detach: true, prompt: '' };
+    if (plan.mode === 'explicit' && pv && typeof pv === 'object') {
+      return this.runs.launch({ task: { ...base, script: pv.script ?? 'preview', repo: plan.project }, cap: pv.node_cap, pipelineRunId: prId, stepId: step.id, purpose: 'preview', onDenied: 'ignore' });
+    }
+    if (plan.mode === 'auto') {
+      const t = plan.target;
+      return this.runs.launch({ task: { ...base, script: 'preview', repo: plan.project, app: t.app, docker_host: t.host }, nodeId: t.node, pipelineRunId: prId, stepId: step.id, purpose: 'preview', onDenied: 'ignore' });
+    }
+    return null;
+  }
+
+  // ───────────── application de la relecture préparée pendant le test ─────────────
+  /** La relecture qu'atteint cette étape si tout réussit, sans passer par une étape qui change la branche poussée (d'où
+   *  l'application est construite): l'application qu'on y relira peut se construire dès maintenant. Sinon null. */
+  private gateAhead(p: Pipeline, from: Step): Step | null {
+    const changers = new Set(codeChangers(p.steps)); if (changers.has(from.id)) return null;
+    const seen = new Set<string>([from.id]); let todo = [from.id];
+    while (todo.length) {
+      const next: string[] = [];
+      for (const id of todo) for (const e of p.edges) {
+        if (e.from !== id || !['always', 'pass'].includes(e.when ?? 'always') || seen.has(e.to)) continue;
+        const s = p.steps.find(x => x.id === e.to); if (!s) continue; seen.add(s.id);
+        if (s.type === 'gate') return s;
+        if (!changers.has(s.id) && (s.type === 'agent' || s.type === 'script')) next.push(s.id);
+      }
+      todo = next;
+    }
+    return null;
+  }
+  /** L'application de la relecture qui suit cette étape (si rien ne change le code d'ici là), lancée maintenant: elle se
+   *  construit pendant le test, et le testeur peut s'en servir. Celle déjà en préparation sert telle quelle; celle qui a
+   *  échoué sur ce code n'est pas reconstruite (la relecture montre pourquoi, « Relancer » est là). Son run, ou null. */
+  private prepareApp(prId: string, step: Step): string | null {
+    try {
+      const pr = this.row(prId)!; const p = this.spec(pr);
+      const cur = pr.app_run ? this.runs.get(pr.app_run) : undefined;
+      if (cur && ACTIVE_RUN.includes(cur.state)) return cur.id;                       // test puis sécurité: la même
+      if (cur?.state === 'failed' && !changedAfter(this.db, prId, cur.created_at)) return null;
+      const gate = this.gateAhead(p, step); if (!gate) return null;
+      if ((JSON.parse(pr.skip ?? '[]') as string[]).includes(gate.id)) return null;   // relecture sautée
+      if (this.planOf(pr, gate).mode === 'none') return null;
+      const runId = this.launchApp(prId, gate); if (!runId) return null;
+      this.db.run('UPDATE pipeline_runs SET app_run=? WHERE id=?', runId, prId);
+      this.log(`${gate.id}: application lancée dès ${step.id} (${runId})`);
+      return runId;
+    } catch (e) { this.log(`aperçu préparé (${step.id}): ${(e as Error).message}`); return null; }
+  }
+  /** L'application préparée n'est plus la bonne (le code change, workflow fini) ou ne sert pas: arrêtée. only: seulement si
+   *  c'est encore celle-là (une autre a pu être préparée depuis). */
+  private dropApp(prId: string, why: string, only?: string) {
+    const id = this.row(prId)?.app_run; if (!id || (only && id !== only)) return;
+    this.db.run('UPDATE pipeline_runs SET app_run=NULL WHERE id=?', prId);
+    const r = this.runs.get(id);
+    if (r && ACTIVE_RUN.includes(r.state)) void this.runs.cancel(id).catch(() => {});
+    this.log(`application préparée ${id} arrêtée: ${why}`);
+  }
+  /** La relecture s'ouvre: l'application préparée pour elle, si le code n'a pas changé depuis son lancement (en marche, ou
+   *  en échec: la raison se voit tout de suite, « Relancer » est là). Son run, ou null (rien de préparé, ou plus la bonne). */
+  private takeApp(prId: string, gate: Step): string | null {
+    const id = this.peekApp(prId, gate); if (!id) return null;
+    this.db.run('UPDATE pipeline_runs SET app_run=NULL WHERE id=?', prId);
+    this.log(`${gate.id}: reprend l'application lancée pendant le test (${id})`);
+    return id;
+  }
+  /** Comme takeApp, sans la prendre encore (le hub vérifie d'abord celle du testeur); plus la bonne: arrêtée. */
+  private peekApp(prId: string, gate: Step): string | null {
+    const id = this.row(prId)?.app_run; if (!id) return null;
+    const r = this.runs.get(id);
+    if (r && r.step_id === gate.id && (ACTIVE_RUN.includes(r.state) || r.state === 'failed') && !changedAfter(this.db, prId, r.created_at)) return id;
+    this.dropApp(prId, `plus la bonne pour ${gate.id}`, id);
+    return null;
   }
 
   /** Workflow bloqué: relance l'étape où il s'est arrêté. Run en échec/perdu/annulé → relancé tel quel; agent terminé sans
@@ -1350,6 +1453,7 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
     else state = 'done';
     if (state !== pr.state) {
       this.db.run('UPDATE pipeline_runs SET state=?, finished_at=? WHERE id=?', state, state === 'done' ? Date.now() : null, prId);
+      if (state === 'done') this.dropApp(prId, 'workflow terminé');
       this.emit('pipeline:state', { prId, state });
     }
   }

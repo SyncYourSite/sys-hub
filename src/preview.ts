@@ -189,6 +189,7 @@ export class PreviewService extends EventEmitter {
 
   private async onRun(r: RunRow) {
     const g = this.gateOf(r.id);
+    if (!g && ACTIVE.includes(r.state) && this.prepared(r)) return;   // préparée: sa relecture n'est pas encore ouverte
     // plus personne ne la relit: relancée depuis (la relecture suit une autre application), relecture décidée ou workflow
     // annulé pendant son démarrage (l'arrêt ne l'a pas atteinte). En marche, elle est arrêtée: son état « running » arrive
     // toujours après son lien à la relecture (lancement et lien sans attente entre les deux)
@@ -456,20 +457,20 @@ export class PreviewService extends EventEmitter {
    *  telle quelle, sans rien reconstruire. Seulement si elle tourne sur une VM Docker du hub, si aucune étape n'a changé le
    *  code depuis ce test (équipe, étape avec push), et si elle répond depuis le hub. true: servie; false: le hub lance
    *  l'application de la branche comme avant. Pendant la recherche, la relecture dit qu'elle la cherche. */
-  reuse(gateId: string): Promise<boolean> | null {
+  reuse(gateId: string, prepared?: string | null): Promise<boolean> | null {
     let g: { pipeline_run_id: string; state: string; preview_run: string | null } | undefined;
     try { g = this.gateRow(gateId); } catch { return null; }                                    // base fermée: le hub s'arrête
     const cand = g && this.apps.get(g.pipeline_run_id);
     if (!g || !cand || g.state !== 'pending' || g.preview_run || this.live.has(gateId)) return null;
     const cur: Live = { info: { gateId, runId: '', state: 'starting', step: 'Vérifie l\'application laissée en marche par le test…', reused: {} } };
     this.live.set(gateId, cur); this.emit('change', gateId);
-    return this.adopt(gateId, g.pipeline_run_id, cand, cur);
+    return this.adopt(gateId, g.pipeline_run_id, cand, cur, prepared);
   }
   private gateRow(gateId: string) { return this.o.db.get<{ pipeline_run_id: string; state: string; preview_run: string | null }>('SELECT pipeline_run_id, state, preview_run FROM gates WHERE id=?', gateId); }
-  private async adopt(gateId: string, prId: string, cand: { runId: string; app: string; from?: string }, cur: Live): Promise<boolean> {
+  private async adopt(gateId: string, prId: string, cand: { runId: string; app: string; from?: string }, cur: Live, prepared?: string | null): Promise<boolean> {
     const mine = () => { const g = this.gateRow(gateId); return this.live.get(gateId) === cur && !!g && !g.preview_run && g.state === 'pending'; };
     const give = (why: string) => {
-      try { this.o.log(`relecture ${gateId} : application du test pas réutilisée (${why}), la branche est lancée`); } catch { /* hub arrêté */ }
+      try { this.o.log(`relecture ${gateId} : application du test pas réutilisée (${why}), ${prepared ? 'celle préparée par le hub sert' : 'la branche est lancée'}`); } catch { /* hub arrêté */ }
       if (this.live.get(gateId) === cur) { this.live.delete(gateId); this.emit('change', gateId); }
       return false;
     };
@@ -480,6 +481,11 @@ export class PreviewService extends EventEmitter {
       const run = this.o.runs.get(cand.runId); if (!run) return give('test introuvable');
       const changed = this.changedSince(prId, run);
       if (changed) return give(`le code a changé depuis le test (étape ${changed})`);
+      // le testeur a donné l'adresse de l'application que le hub a préparée: c'est elle, la relecture la prend telle quelle
+      if (prepared) {
+        const j = await this.o.runs.artifact(prepared, 'preview.json').then(t => (t ? JSON.parse(t) : null), () => null).catch(() => null);
+        if (j && appOrigin(j.url) === appOrigin(cand.app)) return give('c\'est l\'application préparée par le hub pendant le test');
+      }
       const up = await fetch(cand.app + '/', { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(this.o.reuseWaitMs ?? 5000) })
         .then(r => { void r.body?.cancel().catch(() => {}); return true; }, () => false);
       if (!up) return give(`${cand.app} ne répond pas`);
@@ -494,22 +500,15 @@ export class PreviewService extends EventEmitter {
       return true;
     } catch (e) { return give((e as Error).message.slice(0, 200)); }
   }
-  /** Une étape qui change la branche (équipe de devs, étape avec push, script comme la fusion) a-t-elle démarré après ce
-   *  test? Son id, sinon null. */
-  private changedSince(prId: string, test: RunRow): string | null {
-    let steps: { id: string; type?: string; push?: boolean; script?: string; tools?: string[] }[] = [];
-    try { steps = JSON.parse(this.o.db.get<{ spec: string }>('SELECT spec FROM pipeline_runs WHERE id=?', prId)?.spec ?? '{}').steps ?? []; } catch { return 'workflow illisible'; }
-    // L'application de la branche (launchPreview) est construite dans une copie à part, depuis la branche POUSSÉE: seul ce
-    // qui est poussé après le test compte. Un commit local d'un agent sans push (même dans l'espace partagé du workflow)
-    // n'y entre pas plus que dans l'application du test; un agent qui peut pousser lui-même, si.
-    const pushes = (t: string) => /^Bash(\((\*|git \*|git push.*)\))?$/.test(t.trim());
-    const ids = steps.filter(s => s.type === 'team' || s.push || (s.type === 'script' && !['scan', 'preview'].includes(s.script ?? ''))
-      || (s.type !== 'gate' && (s.tools ?? []).some(pushes))).map(s => s.id);
-    if (!ids.length) return null;
-    const r = this.o.db.get<{ step_id: string }>(`SELECT step_id FROM runs WHERE pipeline_run_id=? AND created_at>? AND (purpose IS NULL OR purpose<>'preview')
-      AND step_id IN (${ids.map(() => '?').join(',')}) ORDER BY created_at LIMIT 1`, prId, test.created_at, ...ids);
-    return r?.step_id ?? null;
+  /** Une étape qui change la branche a-t-elle démarré après ce test? Son id, sinon null. */
+  private changedSince(prId: string, test: RunRow): string | null { return changedAfter(this.o.db, prId, test.created_at); }
+  /** Application préparée pendant l'étape d'avant une relecture (pas encore de relecture): personne ne la suit encore, elle
+   *  n'est pas arrêtée pour autant. */
+  private prepared(r: RunRow): boolean {
+    return !!r.pipeline_run_id && this.o.db.get<{ app_run: string | null }>('SELECT app_run FROM pipeline_runs WHERE id=?', r.pipeline_run_id)?.app_run === r.id;
   }
+  /** Une relecture vient de reprendre l'application préparée: le hub la suit dès maintenant (prête ou encore en construction). */
+  track(runId: string) { const r = this.o.runs.get(runId); if (r) void this.onRun(r); }
 
   /** reqHost: l'en-tête Host de la page du hub: le lien prend la même adresse quand les relais sont publiés. */
   info(gateId: string, reqHost?: string): PreviewInfo | null {
@@ -559,4 +558,22 @@ export class PreviewService extends EventEmitter {
     }
   }
   stop() { for (const c of this.live.values()) c.server?.close(); this.live.clear(); }
+}
+
+/** Étapes qui changent la branche POUSSÉE, d'où l'application d'une relecture est construite (copie à part): équipe de
+ *  devs, étape avec push, script comme la fusion, agent qui peut pousser lui-même (git push). Un commit local d'un agent
+ *  sans push n'y entre pas plus que dans l'application du test. */
+export function codeChangers(steps: { id: string; type?: string; push?: boolean; script?: string; tools?: string[] }[]): string[] {
+  const pushes = (t: string) => /^Bash(\((\*|git \*|git push.*)\))?$/.test(t.trim());
+  return steps.filter(s => s.type === 'team' || s.push || (s.type === 'script' && !['scan', 'preview'].includes(s.script ?? ''))
+    || (s.type !== 'gate' && (s.tools ?? []).some(pushes))).map(s => s.id);
+}
+/** Une étape qui change la branche a-t-elle démarré après « since » dans ce workflow? Son id, sinon null. */
+export function changedAfter(db: Db, prId: string, since: number): string | null {
+  let steps: { id: string; type?: string; push?: boolean; script?: string; tools?: string[] }[] = [];
+  try { steps = JSON.parse(db.get<{ spec: string }>('SELECT spec FROM pipeline_runs WHERE id=?', prId)?.spec ?? '{}').steps ?? []; } catch { return 'workflow illisible'; }
+  const ids = codeChangers(steps); if (!ids.length) return null;
+  const r = db.get<{ step_id: string }>(`SELECT step_id FROM runs WHERE pipeline_run_id=? AND created_at>? AND (purpose IS NULL OR purpose<>'preview')
+    AND step_id IN (${ids.map(() => '?').join(',')}) ORDER BY created_at LIMIT 1`, prId, since, ...ids);
+  return r?.step_id ?? null;
 }

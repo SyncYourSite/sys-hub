@@ -117,6 +117,8 @@ const MIGRATIONS: [table: string, column: string, ddl: string][] = [
   ['tasks', 'skip', 'TEXT'],
   // connaissance du projet proposée par une étape « knowledge: true », en attente de la relecture humaine qui la suit
   ['pipeline_runs', 'knowledge', 'TEXT'], ['pipeline_runs', 'knowledge_at', 'INT'], ['pipeline_runs', 'knowledge_step', 'TEXT'],
+  // application de la prochaine relecture, construite pendant l'étape d'avant (run « preview » sans relecture encore)
+  ['pipeline_runs', 'app_run', 'TEXT'],
 ];
 
 export class Db {
