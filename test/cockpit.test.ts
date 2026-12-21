@@ -1087,7 +1087,8 @@ describe('cockpit: boutons de fenêtre des panneaux, poignée entre les rangées
     assert.equal(await formOf('git'), 'open');
     assert.ok(Math.abs((await sizeOf('#ck .ck-git')).w - git0) <= 2, 'sa largeur d\'avant');
     await gitShown();
-    assert.ok((await sizeOf('#ck-git-body > *')).w >= git0 - 40, 'redessiné à la taille du panneau');
+    // l'arbre suit la taille du panneau à l'image d'après (ResizeObserver): on attend ce dessin, pas une mesure prise avant lui
+    await waitFor(async () => (await sizeOf('#ck-git-body > *')).w >= git0 - 40, 5000, 'redessiné à la taille du panneau');
     assert.equal((await saved()).pan?.git, undefined);
     assert.deepEqual(errors, []);
   });

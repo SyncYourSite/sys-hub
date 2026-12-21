@@ -671,7 +671,12 @@ export class RunManager extends EventEmitter {
   private decide(pend: { id: string }[], yes: { id: string }[]) {
     for (const a of pend) this.db.run('UPDATE approvals SET state=?, decided_at=? WHERE id=?', yes.includes(a) ? 'approved' : 'ignored', Date.now(), a.id);
   }
-  pendingApprovals(runId: string) { return this.db.all<{ id: string; rule: string; tool: string }>(`SELECT id, rule, tool FROM approvals WHERE run_id=? AND state='pending'`, runId); }
+  /** Les actions refusées en attente de ta décision. Jamais un outil entier (« Bash » sans commande, noté par les versions
+   *  d'avant à côté de l'action précise): l'autoriser donnerait toutes les commandes. */
+  pendingApprovals(runId: string) {
+    return this.db.all<{ id: string; rule: string; tool: string }>(`SELECT id, rule, tool FROM approvals WHERE run_id=? AND state='pending'`, runId)
+      .filter(a => !/^(Bash|Read|Edit|MultiEdit|Write|NotebookEdit)$/.test(a.rule));
+  }
 
   approve(runId: string, rules?: string[]): string {
     const r = this.get(runId); if (!r) throw new Error('run inconnu');

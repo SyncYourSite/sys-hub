@@ -130,6 +130,9 @@ describe('petites tâches (faux claude)', () => {
     const ask = 'STUB deny Bash(git merge x)\nSTUB deny Bash(git merge y)\nSTUB deny Bash(curl x)\nSTUB ask Je fusionne ?|oui|non';
     const [a, b] = [0, 1].map(() => t.hub.runs.launch({ nodeId: 'dev', task: agentTask(ask, { tools: ['Edit'] }) })) as [string, string];
     await settle(t.hub, a); await settle(t.hub, b);
+    // noté par une version d'avant: « Bash » en entier, jamais proposé ni accordé
+    t.hub.db.run('INSERT INTO approvals(id,run_id,rule,tool,state) VALUES(?,?,?,?,?)', `${a}:vieux`, a, 'Bash', 'Bash', 'pending');
+    assert.throws(() => t.hub.runs.answer(a, 'oui', undefined, ['Bash']), /aucune autorisation en attente/);
     const inbox = (await req('GET', '/api/state')).body.inbox.find((i: any) => i.runId === a);
     assert.equal(inbox.type, 'question'); assert.deepEqual(inbox.approvals.map((x: any) => x.rule).sort(), ['Bash(curl x)', 'Bash(git merge x)', 'Bash(git merge y)']);
     // seulement ce qui lui a été refusé pendant cette session: jamais une règle de plus
