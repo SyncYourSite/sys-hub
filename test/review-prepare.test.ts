@@ -51,6 +51,9 @@ describe('relecture: application lancée dès le test', () => {
       const pv = await waitFor(() => previews(t, pr)[0], 10_000, 'application lancée pendant le test');
       assert.equal(pv.step_id, 'review', 'pour la relecture qui suit');
       assert.equal(appRun(t, pr), pv.id);
+      // sans cela, la VM Docker supprimait ses conteneurs après quelques minutes (« plus aucun agent actif »): la relecture
+      // devait tout reconstruire
+      assert.ok(t.hub.docker.activeOwners().includes(pv.id), 'protégée du nettoyage de la VM dès le test, avant sa relecture');
       assert.ok(pv.created_at >= test.created_at - 1000, 'lancée avec le test, pas avant');
       // la relecture s'ouvre: elle reprend cette application, sans en lancer une autre
       const g = await waitFor(() => t.hub.db.get<{ id: string; preview_run: string | null }>(`SELECT id, preview_run FROM gates WHERE pipeline_run_id=? AND state='pending'`, pr), 40_000, 'relecture ouverte');
@@ -61,6 +64,7 @@ describe('relecture: application lancée dès le test', () => {
       assert.equal(previews(t, pr).length, 1, 'une seule construction');
       await t.hub.engine.decideGate(g.id, 'ok', '');
       await waitFor(() => t.hub.runs.get(pv.id)!.state !== 'running' || null, 30_000, 'arrêtée après la décision');
+      assert.ok(!t.hub.docker.activeOwners().includes(pv.id), 'relecture décidée: la VM peut la supprimer');
     } finally { await t.close(); }
   });
 
@@ -73,6 +77,7 @@ describe('relecture: application lancée dès le test', () => {
       // la correction démarre: la 1re application n'est plus la bonne
       await waitFor(() => t.hub.db.get(`SELECT 1 FROM runs WHERE pipeline_run_id=? AND step_id='fix'`, pr), 40_000, 'correction lancée');
       await waitFor(() => !['pending', 'starting', 'running'].includes(t.hub.runs.get(first.id)!.state) || null, 30_000, '1re application arrêtée');
+      assert.ok(!t.hub.docker.activeOwners().includes(first.id), 'remplacée: la VM peut la supprimer');
       // 2e test: une nouvelle application, que la relecture reprend
       const second = await waitFor(() => previews(t, pr)[1], 40_000, '2e application (2e test)');
       assert.notEqual(second.id, first.id);

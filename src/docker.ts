@@ -53,7 +53,8 @@ export class DockerHosts {
     const out = new Set<string>();
     for (const p of this.o.db.all<{ id: string }>(`SELECT id FROM pipeline_runs WHERE state IN ('running','waiting')`)) out.add(p.id);
     for (const r of this.o.db.all<{ id: string; pipeline_run_id: string | null; task: string }>(`SELECT id, pipeline_run_id, task FROM runs WHERE state IN ('pending','starting','running','waiting_human')
-        AND (purpose IS NOT 'preview' OR id IN (SELECT preview_run FROM gates WHERE state='pending' AND preview_run IS NOT NULL))`)) {
+        AND (purpose IS NOT 'preview' OR id IN (SELECT preview_run FROM gates WHERE state='pending' AND preview_run IS NOT NULL)
+          OR id IN (SELECT app_run FROM pipeline_runs WHERE state IN ('running','waiting') AND app_run IS NOT NULL))`)) {   // app_run: application préparée pendant le test, avant sa relecture
       let owner = r.pipeline_run_id ?? r.id; try { const t = JSON.parse(r.task); if (typeof t.owner === 'string') owner = t.owner; } catch { /* tâche illisible */ }
       if (OWNER.test(owner)) out.add(owner);
     }
