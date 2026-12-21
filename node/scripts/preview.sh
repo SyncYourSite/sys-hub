@@ -111,20 +111,27 @@ ignore_in() {   # $1 = contexte de construction, $2 = Dockerfile
   [[ -f "$f" && -n "$(tail -c 1 "$f")" ]] && printf '\n' >>"$f"
   for x in .hub .git; do grep -qxF -- "$x" "$f" 2>/dev/null || printf '%s\n' "$x" >>"$f"; done
 }
+# Numéro du cache de chaque front (absent: le premier), changé par fresh_next quand un cache est abîmé
+NEXT_KEPT=(); NEXT_GEN="${HUB_HOME:-$HOME/hub}/docker/next"
+next_name() { slug "${HUB_PROJECT:-projet}-$1"; }
+next_num() { head -c 6 "$NEXT_GEN/$(next_name "$1")" 2>/dev/null | tr -cd '0-9'; }
+next_id() { local n; n=$(next_num "$1"); printf 'syshub-next-%s%s' "$(next_name "$1")" "${n:+.$n}"; }
 # Front Next.js: son cache de construction (.next/cache: types déjà vérifiés, code déjà compilé) gardé d'une relecture à
 # l'autre dans un cache de Docker, quand le Dockerfile du projet ne le fait pas. Sans lui, une seule ligne changée
 # refaisait toute la vérification des types (plus de 2 minutes sur un gros front). Le Dockerfile n'est changé que dans
 # cette copie de travail, jetée ensuite. Laissé tel quel au moindre doute: dossier inconnu (WORKDIR avec variable),
-# construction sans droits root ou image de départ inconnue (le dossier créé par Docker lui serait fermé), pas de Next.js.
+# construction sans droits root ou image de départ inconnue (le dossier créé par Docker lui serait fermé), pas de Next.js,
+# construction qui efface elle-même .next (un cache monté ne s'efface pas: elle échouerait).
 keep_next_cache() {  # $1 = contexte de construction, $2 = Dockerfile, $3 = service
   local ctx df
   ctx=$(cd "$1" 2>/dev/null && pwd -P) || return 0; ours "$ctx" in || return 0
   df="$2"; [[ "$df" == /* ]] || df="$ctx/$df"; [[ -f "$df" && ! -L "$df" && "$df" == "$ctx"/* && "$df" != *..* ]] || return 0
-  jq -e '(.dependencies.next // .devDependencies.next) != null and ((.scripts.build // "") | test("next build"))' "$ctx/package.json" >/dev/null 2>&1 || return 0
-  awk -v id="syshub-next-$(slug "${HUB_PROJECT:-projet}-$3")" '
+  jq -e '(.dependencies.next // .devDependencies.next) != null and ((.scripts.build // "") | test("next build"))
+    and ("\(.scripts.prebuild // "") \(.scripts.build)" | test("(^|[^a-z])(rm|rimraf|del|del-cli|shx|clean)([^a-z]|$)") | not)' "$ctx/package.json" >/dev/null 2>&1 || return 0
+  awk -v id="$(next_id "$3")" '
     function flush(   i) {
       if (!n) return
-      if (first ~ /^[ \t]*[Rr][Uu][Nn][ \t]/ && full !~ /\.next\/cache/ && full !~ /<</ && wd != "" && root &&
+      if (first ~ /^[ \t]*[Rr][Uu][Nn][ \t]/ && full !~ /\.next\/cache/ && full !~ /(rm|rimraf) .*\.next/ && full !~ /<</ && wd != "" && root &&
           full ~ /(^|[^A-Za-z0-9_-])(next build|(npm|pnpm|yarn|bun)( run)? build)([^A-Za-z0-9_:-]|$)/)
         sub(/^[ \t]*[Rr][Uu][Nn][ \t]+/, "RUN --mount=type=cache,id=" id ",target=" wd "/.next/cache,sharing=private ", line[1])
       for (i = 1; i <= n; i++) print line[i]
@@ -149,9 +156,27 @@ keep_next_cache() {  # $1 = contexte de construction, $2 = Dockerfile, $3 = serv
     }
     END { flush() }' "$df" >"$df.syshub" 2>/dev/null || { rm -f "$df.syshub"; return 0; }
   if [[ -s "$df.syshub" ]] && ! cmp -s "$df" "$df.syshub"; then
-    cat "$df.syshub" >"$df"; say "Front Next.js ($3) : son cache de construction est gardé d'une relecture à l'autre."
+    cat "$df.syshub" >"$df"; NEXT_KEPT+=("$df"$'\t'"$3"); say "Front Next.js ($3) : son cache de construction est gardé d'une relecture à l'autre."
   fi
   rm -f "$df.syshub"
+}
+# Compilateur de Next.js planté (Turbopack), pas une erreur du code: le plus souvent, un cache abîmé par une construction
+# coupée net, qui ferait échouer toutes les suivantes. On repart d'un cache neuf, une seule fois par relecture. Toute autre
+# erreur (types, code, mémoire) est rendue tout de suite. Sortie 0: à reconstruire.
+fresh_next() {
+  local x df svc old n redo=1
+  (( ${#NEXT_KEPT[@]} )) || return 1
+  tail -n 400 .hub/preview-docker.log 2>/dev/null | grep -qE 'TurbopackInternalError|unexpected Turbopack error|panicked at .*turbo|\.next/cache/turbopack' || return 1
+  mkdir -p "$NEXT_GEN" 2>/dev/null
+  for x in "${NEXT_KEPT[@]}"; do
+    IFS=$'\t' read -r df svc <<<"$x"; old=$(next_id "$svc"); n=$(next_num "$svc")
+    { echo $(( 10#${n:-0} + 1 )) >"$NEXT_GEN/$(next_name "$svc")"; } 2>/dev/null || continue
+    sed "s|id=$old,|id=$(next_id "$svc"),|" "$df" >"$df.syshub" 2>/dev/null && cat "$df.syshub" >"$df" && redo=0
+    rm -f "$df.syshub"
+  done
+  NEXT_KEPT=()
+  (( redo == 0 )) && say "Le compilateur du front a planté, sans doute à cause de son cache de construction : nouvel essai avec un cache neuf (une seule fois, plus long)."
+  return $redo
 }
 ready_builds() {  # $1 = fichier compose (JSON): chaque service construit
   local svc ctx df
@@ -235,8 +260,10 @@ docker_image() {
   how="Dockerfile"
   step "Construction de l'image (Dockerfile) sur la VM Docker… cela peut prendre quelques minutes"
   ignore_in "$PWD" Dockerfile; keep_next_cache "$PWD" Dockerfile "$app"
-  to 1800 docker build -t "$image" --label "syshub.owner=$owner" --label "syshub.app=$app" . >.hub/preview-docker.log 2>&1 \
-    || fail "construction de l'image impossible : $(last .hub/preview-docker.log)"
+  : >.hub/preview-docker.log
+  until to 1800 docker build -t "$image" --label "syshub.owner=$owner" --label "syshub.app=$app" . >>.hub/preview-docker.log 2>&1; do
+    fresh_next || fail "construction de l'image impossible : $(last .hub/preview-docker.log)"
+  done
   cache_images
   exp=$(to 60 docker image inspect -f '{{json .Config.ExposedPorts}}' "$image" 2>/dev/null)
   [[ -z "$exp" || "$exp" == null || "$exp" == '{}' ]] && env=(-e PORT=8080 --expose 8080)     # rien d'exposé: 8080, annoncé par $PORT
@@ -260,6 +287,11 @@ COMPOSE_CLEAN='.services |= with_entries(.value |= (
     | (if .volumes then .volumes |= map(select(if type == "object" then .type != "bind" else (tostring | test("^[./~]") | not) end)) else . end)
     | .labels = ((.labels // {}) + {"syshub.owner": $o, "syshub.app": $a, "syshub.preview": $b})
     | (if .build then .build.labels = ((.build.labels // {}) + {"syshub.owner": $o, "syshub.app": $a}) else . end)))'
+compose_up() {   # construit et démarre la pile (cache d'un front abîmé: une deuxième fois, fresh_next)
+  until to 1800 docker compose -p "$project" -f .hub/preview-compose.json --project-directory "$PWD" up -d --build >>.hub/preview-docker.log 2>&1; do
+    fresh_next || return 1
+  done
+}
 docker_compose() {
   local cf="$1" ids
   how="docker compose ($cf)"
@@ -270,8 +302,7 @@ docker_compose() {
     .hub/preview-compose.src.json >.hub/preview-compose.json 2>>.hub/preview-docker.log || fail "fichier $cf : adaptation impossible pour la VM partagée"
   step "Construction et démarrage des services (docker compose) sur la VM Docker… cela peut prendre quelques minutes"
   ready_builds .hub/preview-compose.json
-  to 1800 docker compose -p "$project" -f .hub/preview-compose.json --project-directory "$PWD" up -d --build >>.hub/preview-docker.log 2>&1 \
-    || { cache_images; fail "docker compose up a échoué : $(last .hub/preview-docker.log)"; }
+  compose_up || { cache_images; fail "docker compose up a échoué : $(last .hub/preview-docker.log)"; }
   cache_images
   ids=$(to 60 docker ps -q --filter "label=com.docker.compose.project=$project" 2>/dev/null)
   [[ -n "$ids" ]] || fail "docker compose n'a démarré aucun service"
@@ -313,7 +344,7 @@ docker_stack() {
       .hub/preview-compose.src.json >.hub/preview-compose.json 2>>.hub/preview-docker.log || fail "recette de relecture : adaptation impossible pour la VM partagée"
     ready_builds .hub/preview-compose.json
     (( try == 1 )) && step "Construction et démarrage de l'application complète (recette de relecture) sur la VM Docker… cela peut prendre plusieurs minutes"
-    if to 1800 docker compose -p "$project" -f .hub/preview-compose.json --project-directory "$PWD" up -d --build >>.hub/preview-docker.log 2>&1; then cache_images; break; fi
+    if compose_up; then cache_images; break; fi
     cache_images
     # port pris entre le choix et le démarrage (autre machine, conteneur d'un agent): un autre lot, sans reconstruire l'API
     if (( try < 3 )) && tail -n 40 .hub/preview-docker.log | grep -qE 'port is already allocated|address already in use'; then

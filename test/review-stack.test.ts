@@ -138,6 +138,10 @@ services:
       inconnue: { df: 'FROM exemple/node-maison\nWORKDIR /app\nRUN pnpm build\n', want: null },
       variable: { df: 'FROM node:22\nARG D=/app\nWORKDIR $D\nRUN pnpm build\n', want: null },
       vite: { df: `${base}RUN pnpm build\n`, pkg: '{"dependencies":{"vite":"7"},"scripts":{"build":"vite build"}}', want: null },
+      // une construction qui efface elle-même .next échouerait sur un cache monté
+      efface: { df: `${base}RUN pnpm build\n`, pkg: '{"dependencies":{"next":"16"},"scripts":{"build":"rm -rf .next && next build"}}', want: null },
+      avant: { df: `${base}RUN pnpm build\n`, pkg: '{"dependencies":{"next":"16"},"scripts":{"prebuild":"rimraf .next","build":"next build"}}', want: null },
+      ligne: { df: `${base}RUN rm -rf .next && pnpm build\n`, want: null },
     };
     const files = Object.entries(cases).flatMap(([k, c]) => [`STUB write ${k}/Dockerfile ${c.df.replace(/\n/g, '\\n')}`, `STUB write ${k}/package.json ${c.pkg ?? NEXT}`, `STUB write ${k}/index.html <p>${k}</p>`]);
     const yml = flow.replace(/prompt: "STUB write index\.html.*?" \}/, () => `prompt: ${JSON.stringify(['STUB write index.html <h1>Monorepo</h1>', ...files, 'STUB commit feat'].join('\n'))} }`);
@@ -163,6 +167,38 @@ services:
       const wt = execFileSync('git', ['show', `origin/${br}:web/Dockerfile`], { cwd: join(dir, '..'), encoding: 'utf8' }); assert.equal(wt, cases.web!.df);
       await t.hub.engine.decideGate(g.id, 'ok', '');
       await waitFor(() => t.hub.previews.info(g.id)?.state === 'stopped', 30_000, 'arrêtée');
+    } finally { await t.close(); }
+  });
+
+  it('front Next.js: compilateur planté (cache abîmé) → un cache neuf, une seule fois, gardé ensuite; erreur du code → rendue tout de suite', async () => {
+    const t = makeHub({ nodes: NODES });
+    const yml = flow.replace(/prompt: "STUB write index\.html.*?" \}/, () => `prompt: ${JSON.stringify(['STUB write index.html <h1>Front</h1>',
+      'STUB write Dockerfile FROM node:22-alpine\\nWORKDIR /app\\nCOPY . .\\nRUN pnpm build\\n', 'STUB write package.json {"dependencies":{"next":"16"},"scripts":{"build":"next build"}}', 'STUB commit feat'].join('\n'))} }`);
+    const f = join(t.sb.stubState, 'docker.json'); const set = (x: object) => writeFileSync(f, JSON.stringify({ containers: [], networks: [], volumes: [], images: [], ...dockerState(t), ...x }));
+    const review = async (want: 'ready' | 'failed') => {
+      const pr = await t.hub.engine.start(yml, 'Front');
+      const g = await waitFor(() => t.hub.db.get<{ id: string; preview_run: string | null }>(`SELECT id, preview_run FROM gates WHERE pipeline_run_id=? AND state='pending'`, pr), 40_000, 'porte de relecture');
+      const info = await waitFor(() => { const i = t.hub.previews.info(g.id); return (i?.state === 'ready' || i?.state === 'failed') && i; }, 90_000, 'application prête ou en échec');
+      assert.equal(info.state, want, info.note ?? ''); const says = JSON.stringify(t.hub.runs.feed(g.preview_run!, 0));
+      await t.hub.engine.decideGate(g.id, 'ok', ''); await waitFor(() => t.hub.previews.info(g.id)?.state !== 'ready', 30_000, 'arrêtée');
+      return { says, note: info.note ?? '' };
+    };
+    try {
+      grantDocker(t, 'qa1');
+      const p = join(t.sb.brains, 'projects', 'demo'); mkdirSync(p, { recursive: true });
+      writeFileSync(join(p, 'team.yml'), 'hosts: [{ node: vm, mode: test-host }]\n'); t.hub.forgetConf('demo');
+      writeFileSync(join(p, 'review.compose.yaml'), 'services:\n  web:\n    build: { context: "${HUB_REPO_DEMO}" }\n    ports: ["3000"]\n');
+      mkdirSync(t.sb.stubState, { recursive: true }); set({ nextCrash: ['syshub-next-demo-web'] });
+      const a = await review('ready');
+      assert.deepEqual(dockerState(t).ups, ['syshub-next-demo-web', 'syshub-next-demo-web.1']); assert.match(a.says, /nouvel essai avec un cache neuf/);
+      const b = await review('ready');                     // la relecture suivante garde le cache neuf, sans repasser par l'abîmé
+      assert.deepEqual(dockerState(t).ups.slice(2), ['syshub-next-demo-web.1']); assert.doesNotMatch(b.says, /nouvel essai/);
+      set({ nextError: true });
+      const c = await review('failed');
+      assert.deepEqual(dockerState(t).ups.slice(3), ['syshub-next-demo-web.1'], 'une seule construction'); assert.match(c.note, /docker compose up a échoué/); assert.doesNotMatch(c.says, /nouvel essai/);
+      // planté même avec un cache neuf: l'échec est rendu, pas de boucle
+      set({ nextError: false, nextCrash: ['syshub-next-demo-web.1', 'syshub-next-demo-web.2'] });
+      const d = await review('failed'); assert.deepEqual(dockerState(t).ups.slice(4), ['syshub-next-demo-web.1', 'syshub-next-demo-web.2']); assert.match(d.note, /docker compose up a échoué/);
     } finally { await t.close(); }
   });
 

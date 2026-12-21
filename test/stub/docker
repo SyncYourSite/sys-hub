@@ -93,6 +93,13 @@ switch (a[0]) {
     }
     if (sub === 'up') {
       if (st.composeFail) { process.stderr.write('compose up: échec simulé\n'); process.exit(1); }
+      // construction d'un front Next.js: ups = identifiants de cache vus, nextCrash = caches abîmés (le compilateur plante), nextError = erreur du code
+      for (const sv of Object.values(y.services ?? {})) {
+        if (!sv.build) continue; const ctx = resolve(base, typeof sv.build === 'string' ? sv.build : sv.build.context ?? '.'); const id = existsSync(join(ctx, 'Dockerfile')) && /id=(syshub-next-[^,]+),/.exec(readFileSync(join(ctx, 'Dockerfile'), 'utf8'))?.[1];
+        if (!id) continue; (st.ups ||= []).push(id); save();
+        if ((st.nextCrash ?? []).includes(id)) { process.stderr.write('#36 4.1 FATAL: An unexpected Turbopack error occurred. A panic log has been written to /tmp/next-panic-1.log.\n#36 4.1 TurbopackInternalError: Failed to open database\nfailed to solve: process "/bin/sh -c pnpm build" did not complete successfully: exit code: 1\n'); process.exit(17); }
+        if (st.nextError) { process.stderr.write("#36 90.2 Failed to type check.\n#36 90.2 ./src/app/page.tsx:3:7 Type error: Type 'string' is not assignable to type 'number'.\nfailed to solve: process \"/bin/sh -c pnpm build\" did not complete successfully: exit code: 1\n"); process.exit(17); }
+      }
       project ||= y.name || basename(base).toLowerCase(); const net = `${project}_default`; const P = 'com.docker.compose.project';
       if (!st.networks.some((n) => n.name === net)) st.networks.push({ name: net, labels: { [P]: project } });
       for (const [svc, sv] of Object.entries(y.services ?? {})) {
