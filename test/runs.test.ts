@@ -1,6 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeHub, settle, waitFor, agentTask, branchExists, stubCalls, events, sleep, gitOut, type TestHub } from './helpers.ts';
 import { createHub } from '../src/hub.ts';
@@ -120,6 +120,31 @@ describe('RunManager (nœud local + faux claude)', () => {
       const again = await settle(t.hub, t.hub.runs.retry(b));
       assert.equal(again.state, 'done', again.note ?? ''); assert.equal(JSON.parse(again.task).wt_of, undefined, 'pas de worktree à reprendre');
     } finally { t.hub.runs.prepare = prep; release(); }
+  });
+
+  it('session arrêtée avant d\'avoir écrit une ligne (aucun flux sur la machine): le run se termine quand même, jamais « en cours » pour toujours', async () => {
+    const tr = (t.hub.runs as any).transport, exec = tr.exec;
+    // juste après le start, avant que le hub ne suive ce run: ce que laisse un lancement arrêté dans ses tout premiers instants
+    const cut = async (tag: string, leave: (run: string) => void, cancel: boolean) => {
+      tr.exec = async function (node: any, cmd: string, ...rest: any[]) {
+        const r = await exec.call(tr, node, cmd, ...rest); const m = /^start (\S+)/.exec(cmd);
+        if (m && t.hub.runs.get(m[1]!)?.task.includes(tag)) {
+          const run = join(t.sb.root, 'nodes', 'dev', 'hub', 'runs', m[1]!);
+          try { process.kill(-Number(readFileSync(join(run, 'pid'), 'utf8')), 'SIGKILL'); } catch { /* déjà fini */ }
+          rmSync(join(run, 'stream.jsonl'), { force: true }); rmSync(join(run, 'exit_code'), { force: true }); leave(run);
+          if (cancel) t.hub.db.run('UPDATE runs SET cancelling=1 WHERE id=?', m[1]!);
+        }
+        return r;
+      };
+      try { const id = t.hub.runs.launch({ nodeId: 'dev', task: agentTask(`${tag}\nSTUB sleep 20`) }); return await settle(t.hub, id, 6_000); }
+      finally { tr.exec = exec; }
+    };
+    const a = await cut('flux-absent-annulé', run => writeFileSync(join(run, 'exit_code'), '130\n'), true);
+    assert.equal(a.state, 'cancelled'); assert.equal(a.exit_code, 130);
+    const b = await cut('flux-absent-tué', () => {}, true); assert.equal(b.state, 'cancelled', 'arrêtée avant son propre piège: aucun code de sortie');
+    const c = await cut('flux-absent-perdu', () => {}, false); assert.equal(c.state, 'lost');
+    const d = await cut('dossier-absent', run => rmSync(run, { recursive: true, force: true }), false);
+    assert.equal(d.state, 'lost'); assert.match(d.note ?? '', /dossier de run absent/);
   });
 
   it('« interrompre et envoyer »: annule le tour puis reprend la session avec le message', async () => {

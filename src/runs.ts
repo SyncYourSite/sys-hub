@@ -85,7 +85,7 @@ export class RunManager extends EventEmitter {
   start() {
     if (this.timer) return;
     this.stopped = false;
-    const loop = () => { this.current = this.tick(); };
+    const loop = () => { if (!this.ticking) this.current = this.tick(); };   // stop() attend le passage en cours, pas un appel rendu aussitôt
     this.timer = setInterval(loop, this.pollMs); loop();
     if (this.healthMs > 0) {
       this.healthTimer = setInterval(() => { for (const n of this.getNodes()) void this.health(n.id).catch(() => {}); }, this.healthMs);
@@ -386,7 +386,7 @@ export class RunManager extends EventEmitter {
     try {
       const active = this.db.all<RunRow>(`SELECT id FROM runs WHERE state IN ('starting','running')`);
       await Promise.allSettled(active.map(r => this.pollRun(r.id)));
-      await this.schedule();
+      if (!this.stopped) await this.schedule();
     } finally { this.ticking = false; }
   }
 
@@ -416,7 +416,7 @@ export class RunManager extends EventEmitter {
         this.setState(id, row.state, { reused_from: null, reuse_ctx: null, note: 'session précédente refusée par claude : nouvelle session' });
       }
       const terminal = ['done', 'failed', 'lost'].includes(st.state);
-      await this.drain(row, node, terminal);
+      await this.drain(row, node, terminal, terminal && !(Number(st.bytes) > 0));
       if (Number(st.err_bytes) > (this.get(id)?.err_offset ?? 0)) await this.drainStderr(row, node).catch(() => {});
       if (terminal) await this.finalize(id, st);
     } catch (e) {
@@ -437,10 +437,13 @@ export class RunManager extends EventEmitter {
     this.emit('run:stderr', { runId: row.id, nodeId: row.node_id, lines });
   }
 
-  private async drain(row: RunRow, node: NodeConf, flush: boolean) {
+  /** noStream: session finie sans rien avoir écrit (arrêtée dans ses premiers instants, dossier disparu): la machine n'a
+   *  peut-être aucun flux à lire. Ce n'est pas une erreur: sans cela, le run ne se terminait jamais. Une machine
+   *  injoignable (ssh: 255), elle, reste une erreur: on relit au passage suivant. */
+  private async drain(row: RunRow, node: NodeConf, flush: boolean, noStream = false) {
     const fresh = this.get(row.id)!;
     const r = await this.transport.exec(node, `tail ${row.id} ${fresh.stream_offset}`);
-    if (r.code !== 0) throw new Error(`tail: ${r.stderr.trim()}`);
+    if (r.code !== 0) { if (noStream && r.code > 0 && r.code !== 255) return; throw new Error(`tail: ${r.stderr.trim()}`); }
     const text = r.stdout; if (!text) return;
     const cut = text.lastIndexOf('\n');
     const consumed = flush ? text : (cut >= 0 ? text.slice(0, cut + 1) : '');
