@@ -142,7 +142,9 @@ start() {
     if [[ -f "$RUN/pid" || -f "$RUN/exit_code" ]]; then status; return; fi
     # annulé avant que ce start ne tourne (marque de cancel): rien n'est lancé, la marque reste (un start rejoué la revoit)
     if [[ -f "$RUN/cancel" ]]; then cat >/dev/null; rm -rf "$STAGE"; echo '{"error":"annulé avant le démarrage"}'; exit 65; fi
-    rm -rf "$RUN"                                          # reste d'un start interrompu avant le lancement: on repart propre
+    # reste d'un start interrompu avant le lancement: on repart propre. Sauf la marque de cancel: écrite à cet instant même,
+    # elle serait effacée et l'agent partirait malgré l'annulation; gardée, elle est relue juste avant le lancement
+    find "$RUN" -mindepth 1 -maxdepth 1 ! -name cancel -exec rm -rf {} +
   fi
   mkdir -p "$RUN"; trap 'rm -rf "$RUN" "$STAGE"' ERR      # un start qui échoue ne laisse rien
   cat >"$RUN/task.json"
@@ -466,7 +468,9 @@ BROW
       mkargs "$RUN/prompt.txt" "$reuse_sid"
       # secrets des serveurs MCP: fichier LOCAL a la machine (jamais envoye par le hub), charge seulement sil existe
       if [[ -n "$mcp_cfg" && -f "$HUB/mcp.env" ]]; then set -a; . "$HUB/mcp.env"; set +a; fi
-      claude "${args[@]}" >"$RUN/stream.jsonl" 2>"$RUN/stderr.log"; code=$?
+      # annulé pendant cette préparation: le SIGINT est déjà passé (ignoré par ce wrapper), claude ne doit pas partir
+      if [[ -f "$RUN/cancel" ]]; then : >"$RUN/stream.jsonl"; code=130; reuse_sid=""
+      else claude "${args[@]}" >"$RUN/stream.jsonl" 2>"$RUN/stderr.log"; code=$?; fi
       # session copiée refusée par claude (introuvable…) avant même de démarrer (code 1, pas de init): rien n a été fait,
       # on repart d une session neuve avec la consigne d origine; status dira alors reuse none. Flux en ajout: le hub a pu
       # déjà lire ce que le premier essai avait écrit (ses positions de lecture restent justes)

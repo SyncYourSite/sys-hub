@@ -34,6 +34,39 @@ describe('démarrages qui se chevauchent, branche déjà là', () => {
     assert.ok(!existsSync(join(home(), 'locks', `start-${id}`)), 'verrou rendu');
   });
 
+  /** entry.sh lancé à la main, avec une fausse commande devant les vraies ($R: le dossier du run) */
+  const entry = (cmd: string, input: string, bin?: string) => new Promise<{ code: number | null; out: string }>(ok => {
+    const l = (t.hub.runs as any).node('dev').local;
+    const c = spawn('bash', [join(l.hub_home, 'bin', 'entry.sh')], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...(l.env ?? {}), HUB_HOME: l.hub_home, WORK_HOME: l.work_home, BRAINS_HOME: l.brains_home, SSH_ORIGINAL_COMMAND: cmd, PATH: `${bin ? `${bin}:` : ''}${l.path_prepend ? `${l.path_prepend}:` : ''}${process.env.PATH}` } });
+    let out = ''; c.stdout.on('data', d => { out += d; }); c.stderr.on('data', d => { out += d; });
+    c.on('close', code => ok({ code, out })); c.stdin.on('error', () => {}); c.stdin.end(input);
+  });
+  const shim = (dir: string, names: string[], body: string) => {
+    const d = join(t.sb.root, dir); mkdirSync(d);
+    for (const n of names) { writeFileSync(join(d, n), `#!/bin/bash\nPATH="\${PATH#*:}"\n${body}\nexec ${n} "$@"\n`); chmodSync(join(d, n), 0o755); }
+    return d;
+  };
+
+  it('annulation écrite pendant que le start nettoie le dossier: la marque reste, claude ne part pas', async () => {
+    const id = 'r_cancel0001ab'; const run = join(home(), 'runs', id); mkdirSync(run, { recursive: true });   // le mkdir de cancel
+    const bin = shim('markbin', ['rm', 'find'], `[[ " $* " == *" ${run} "* && ! -e "${run}/task.json" ]] && : >"${run}/cancel"`);
+    await entry(`start ${id}`, JSON.stringify(agentTask('STUB say malgré-annulation-1', { branch: 't/annule1' })), bin);
+    await waitFor(() => existsSync(join(run, 'exit_code')), 10_000, 'fin du run');
+    assert.equal(readFileSync(join(run, 'exit_code'), 'utf8').trim(), '130');
+    assert.equal(calls('malgré-annulation-1').length, 0);
+  });
+
+  it('annulation pendant que le wrapper prépare la commande: claude ne part pas', async () => {
+    const id = 'r_cancel0002ab'; const run = join(home(), 'runs', id); const flag = join(t.sb.root, 'prep');
+    const bin = shim('slowcat', ['cat'], `[[ "$*" == "${run}/prompt.txt" ]] && { : >"${flag}"; sleep 1; }`);
+    const before = stubCalls(t.sb).length;
+    await entry(`start ${id}`, JSON.stringify(agentTask('STUB say malgré-annulation-2', { branch: 't/annule2' })), bin);
+    await waitFor(() => existsSync(flag), 10_000, 'préparation en cours');
+    await entry(`cancel ${id}`, '');
+    await waitFor(() => existsSync(join(run, 'exit_code')), 10_000, 'fin du run');
+    assert.equal(stubCalls(t.sb).filter(c => !c.args.includes('--help')).length, before, 'claude jamais lancé');
+  });
+
   /** un agent a commité sans pousser, puis son dossier de run a disparu de la machine */
   const orphan = async (branch: string) => {
     const id = t.hub.runs.launch({ nodeId: 'dev', task: agentTask('STUB write a.txt 1\nSTUB commit travail', { branch }) });
