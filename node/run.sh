@@ -100,7 +100,44 @@ reuse_prep() {
   return 0
 }
 
+# Un seul start à la fois pour un run. Sur une machine chargée, un start peut dépasser le délai du hub, qui le renvoie alors
+# que le premier tourne encore ici: sans verrou, le second effaçait le dossier de run du premier, dont l'agent partait quand
+# même; le hub le croyait perdu (« dossier de run absent ») et sa relance butait sur sa branche. Lien symbolique vers le pid
+# de son propriétaire (création atomique, sans flock): celui d'un start mort est repris. Rendu à la sortie du script.
+start_lock() {
+  local l="$HUB/locks/start-$id" p
+  mkdir -p "$HUB/locks"
+  until ln -s "$$" "$l" 2>/dev/null; do
+    p=$(readlink "$l" 2>/dev/null || true)
+    if [[ -n "$p" ]] && ! kill -0 "$p" 2>/dev/null; then rm -f "$l"; fi
+    sleep 0.2
+  done
+  trap 'rm -f "$HUB/locks/start-$id"' EXIT
+}
+
+# Le worktree du dépôt $1 qui tient la branche $2 (vide: aucun)
+wt_holding() { git -C "$1" worktree list --porcelain | awk -v b="branch refs/heads/$2" '/^worktree /{w=substr($0,10)} $0==b{print w; exit}'; }
+# Met en $3 un worktree du dépôt $1 sur sa branche LOCALE $2, telle quelle: ses commits, peut-être jamais poussés, ne sont
+# jamais remis à zéro. Si un worktree du hub la tient encore alors que son run n'existe plus ici (dossier effacé), il est
+# déplacé en $3 avec ses fichiers pas encore enregistrés; jamais celui d'un run connu, ni d'un agent qui tourne encore.
+take_branch() {
+  local g="$1" b="$2" to="$3" w old f
+  w=$(wt_holding "$g" "$b")
+  if [[ -n "$w" && ! -d "$w" ]]; then git -C "$g" worktree prune; w=""; fi
+  if [[ -z "$w" ]]; then git -C "$g" worktree add "$to" "$b"; return; fi
+  if [[ "$w" -ef "$to" ]]; then return 0; fi
+  old=${w#*/.wt/}; old=${old#.links/}; old=${old%%/*}
+  [[ "$w" == */.wt/* && "$old" =~ ^[A-Za-z0-9_-]{8,64}$ ]] || start_fail "la branche $b est ouverte dans un autre dossier de cette machine : $w"
+  for f in "$HUB"/runs/*/wt; do
+    if [[ -f "$f" && "$(basename "$(cat "$f")")" == "$old" ]]; then start_fail "la branche $b est deja celle de la session $old sur cette machine"; fi
+  done
+  # l'agent d'un run effacé: sa ligne de commande cite encore son dossier (runs/<id>/role.md)
+  if pgrep -f "/runs/$old/" >/dev/null 2>&1; then start_fail "un agent travaille encore sur la branche $b (session $old) : attends qu'il finisse, puis relance"; fi
+  git -C "$g" worktree move "$w" "$to"
+}
+
 start() {
+  start_lock
   if [[ -d "$RUN" ]]; then                                # idempotent
     if [[ -f "$RUN/pid" || -f "$RUN/exit_code" ]]; then status; return; fi
     # annulé avant que ce start ne tourne (marque de cancel): rien n'est lancé, la marque reste (un start rejoué la revoit)
@@ -202,16 +239,23 @@ start() {
     # références complètes: une branche locale nommée « origin/… » (créée à la main) ne peut pas les masquer.
     # --no-track puis le suivi réglé au mieux: il s'écrit dans .git/config, que les runs voisins écrivent au même instant
     # (push -u d'un dev, worktree d'un autre): « could not lock config file » ne doit pas faire échouer le démarrage
-    if git -C "$WORK/$repo" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+    if [[ "$detach" != true && -n "$(wt_holding "$WORK/$repo" "$branch")" ]]; then
+      take_branch "$WORK/$repo" "$branch" "$WT"           # worktree resté d'un start interrompu ou d'un run effacé
+      git -C "$WT" merge -q --ff-only "refs/remotes/origin/$branch" >/dev/null 2>&1 || true   # en retard sur origin: rattrapée
+    elif git -C "$WORK/$repo" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
       if [[ "$detach" == true ]]; then git -C "$WORK/$repo" worktree add --detach "$WT" "refs/remotes/origin/$branch"
       else git -C "$WORK/$repo" worktree add --no-track -B "$branch" "$WT" "refs/remotes/origin/$branch"
         git -C "$WT" branch -q --set-upstream-to="refs/remotes/origin/$branch" 2>/dev/null || true; fi
     else
       [[ "$detach" == true ]] && start_fail "branche absente (detach)"   # ne jamais tester la base à la place du code
+      if git -C "$WORK/$repo" show-ref --verify --quiet "refs/heads/$branch"; then
+        take_branch "$WORK/$repo" "$branch" "$WT"         # déjà là mais jamais poussée: reprise telle quelle
+      else
       # branche de tâche jamais poussée: elle part de la branche de base de ce dépôt
       from=$(from_ref "$WORK/$repo" "$repo"); [[ "$from" == refs/* ]] || start_fail "${from:0:300}"
       git -C "$WORK/$repo" worktree add --no-track -b "$branch" "$WT" "$from"
       git -C "$WT" branch -q --set-upstream-to="$from" 2>/dev/null || true
+      fi
     fi
   fi
   echo "$WT" >"$RUN/wt"
@@ -226,13 +270,16 @@ start() {
       LW="$WORK/.wt/.links/$id/$L"; from="${lfrom[$i]:-none}"; i=$((i + 1))
       if [[ ! -e "$LW/.git" ]]; then                       # un start rejoué retrouve le sien
         mkdir -p "$WORK/.wt/.links/$id"
-        if git -C "$WORK/$L" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+        if [[ "$detach" != true && -n "$(wt_holding "$WORK/$L" "$branch")" ]]; then
+          take_branch "$WORK/$L" "$branch" "$LW"
+          git -C "$LW" merge -q --ff-only "refs/remotes/origin/$branch" >/dev/null 2>&1 || true
+        elif git -C "$WORK/$L" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
           if [[ "$detach" == true ]]; then git -C "$WORK/$L" worktree add --detach "$LW" "refs/remotes/origin/$branch"
           else git -C "$WORK/$L" worktree add --no-track -B "$branch" "$LW" "refs/remotes/origin/$branch"
             git -C "$LW" branch -q --set-upstream-to="refs/remotes/origin/$branch" 2>/dev/null || true; fi
         elif [[ "$detach" != true ]] && git -C "$WORK/$L" show-ref --verify --quiet "refs/heads/$branch"; then
           # branche déjà là mais jamais poussée (aucun commit dans ce dépôt): reprise telle quelle, jamais remise à zéro
-          git -C "$WORK/$L" worktree add "$LW" "$branch"
+          take_branch "$WORK/$L" "$branch" "$LW"
         else
           # la branche de base de CE dépôt (la sienne, pas forcément celle du projet), choisie avant tout worktree
           [[ "$from" != none ]] || start_fail "branche de base de $L inconnue"
