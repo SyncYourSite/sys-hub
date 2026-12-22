@@ -321,7 +321,7 @@ export class RunManager extends EventEmitter {
         // annulé pendant l'envoi: la machine a vu la marque d'annulation avant de lancer quoi que ce soit
         if (this.abortStart(id)) return;
         this.startFailures.delete(id);
-        this.setState(id, 'failed', { note: `démarrage refusé: ${j.error ?? r.stderr.trim() ?? r.code}`, finished_at: Date.now() });
+        this.setState(id, 'failed', { note: `démarrage refusé: ${j.error ?? (r.stderr.trim() || `code ${r.code}, sans message de la machine`)}`, finished_at: Date.now() });
         this.emit('run:finished', this.get(id));
         return;
       }

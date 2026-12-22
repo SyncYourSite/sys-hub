@@ -65,6 +65,10 @@ async function closeHub(t: TestHub) {
 const ZERO = /^devs : les réglages du projet ne prévoient aucun agent pour cette équipe/;
 
 describe('bandeau « workflow bloqué » (explainStuck): étape qui n\'a pas pu partir', () => {
+  it('dev refusé avec une erreur git sur deux lignes: reconnue, « Relancer » proposé', () => {
+    const x = explainStuck("tâche dev (« REME-41 — date ») : run failed (démarrage refusé: Preparing worktree (new branch 'x')\nfatal: a branch named 'x' already exists)", 'devs');
+    assert.equal(x.retry, true); assert.equal(x.step, 'devs'); assert.match(x.text, /already exists/);
+  });
   it('aucun agent, aucun serveur: « Relancer » sur l\'étape arrêtée (sans étape notée: celle du message)', () => {
     const zero = 'devs : les réglages du projet ne prévoient aucun agent pour cette équipe (0) : mets-en au moins un dans Réglages du projet';
     let x = explainStuck(zero, 'manager');

@@ -85,6 +85,15 @@ describe('démarrages qui se chevauchent, branche déjà là', () => {
     assert.ok(!existsSync(wtOf(old)));
   });
 
+  it('machine avec beaucoup de worktrees (git écrit encore sa liste quand la branche est trouvée): reprise quand même', async () => {
+    const old = await orphan('t/liste'); const id = 'r_liste00001ab';
+    const bin = shim('slowlist', ['git'], '[[ "$*" == *"worktree list"* ]] && { git "$@" || exit; sleep 0.3; echo; exit; }');
+    const r = await entry(`start ${id}`, JSON.stringify(agentTask('STUB say liste', { branch: 't/liste' })), bin);
+    assert.equal(r.code, 0, `code ${r.code} ${r.out}`);
+    await waitFor(() => existsSync(join(home(), 'runs', id, 'exit_code')), 10_000, 'fin du run');
+    assert.equal(gitOut(wtOf(id), 'log', '--format=%s', '-1'), 'travail'); assert.ok(!existsSync(wtOf(old)));
+  });
+
   it('l\'agent du run effacé tourne encore: refus clair, rien n\'est déplacé', async () => {
     const old = await orphan('t/vivant');
     const ghost = spawn('bash', ['-c', 'sleep 30; :', `${home()}/runs/${old}/role.md`], { stdio: 'ignore' });

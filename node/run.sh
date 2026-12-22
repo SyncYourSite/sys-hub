@@ -116,7 +116,9 @@ start_lock() {
 }
 
 # Le worktree du dépôt $1 qui tient la branche $2 (vide: aucun)
-wt_holding() { git -C "$1" worktree list --porcelain | awk -v b="branch refs/heads/$2" '/^worktree /{w=substr($0,10)} $0==b{print w; exit}'; }
+# awk lit TOUTE la liste: s'il s'arrêtait à la branche trouvée, git (beaucoup de worktrees) mourrait en écrivant la suite, et
+# pipefail ferait échouer le démarrage sans un mot
+wt_holding() { git -C "$1" worktree list --porcelain | awk -v b="branch refs/heads/$2" '/^worktree /{w=substr($0,10)} $0==b && !n++{print w}'; }
 # Met en $3 un worktree du dépôt $1 sur sa branche LOCALE $2, telle quelle: ses commits, peut-être jamais poussés, ne sont
 # jamais remis à zéro. Si un worktree du hub la tient encore alors que son run n'existe plus ici (dossier effacé), il est
 # déplacé en $3 avec ses fichiers pas encore enregistrés; jamais celui d'un run connu, ni d'un agent qui tourne encore.

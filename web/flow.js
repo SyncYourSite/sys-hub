@@ -131,7 +131,9 @@ export function order(P) {
 
 /** Raison de blocage du moteur → phrase compréhensible, l'étape concernée et si « relancer l'étape » a du sens. */
 export function explainStuck(reason, stuckStep = null) {
-  const r = String(reason || ''); let m;
+  // une ligne: l'erreur d'une machine en a parfois plusieurs (« Preparing worktree…⏎fatal: … »), et « . » s'arrête à la
+  // première: la raison n'était plus reconnue, et le bouton « Relancer » disparaissait
+  const r = String(reason || '').replace(/\s*\n\s*/g, ' ').trim(); let m;
   if ((m = /^(\S+) n'a pas écrit (\S+) \(la liste des tâches de l'équipe (\S+)\)/.exec(r))) return { step: m[1], retry: true, text: `« ${m[1]} » devait écrire la liste des tâches de l'équipe « ${m[3]} » dans ${m[2]}, et ne l'a pas fait. Relance-le : il reprend sa session avec cette consigne.` };
   if ((m = /^liste des tâches illisible \((\S+)\) : (.*)/.exec(r))) return { step: stuckStep, retry: true, text: `La liste des tâches (${m[1]}) est illisible : ${m[2]}. Relance le manager pour qu'il la corrige.` };
   if ((m = /^tâche (\S+) \(« (.*) »\) : run (\S+)(?: \((.*)\))?$/.exec(r))) return { step: stuckStep, retry: true, text: `Le dev de la tâche « ${m[2]} » ${m[3] === 'lost' ? 'ne répond plus' : m[3] === 'cancelled' ? 'a été annulé' : 's\'est arrêté en erreur'}${m[4] ? ` (${m[4]})` : ''}. Les autres devs continuent ; « Relancer » ne refait que les tâches en échec, puis le hub fusionne.` };
