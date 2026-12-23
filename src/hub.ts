@@ -156,7 +156,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   const reuse = (repo: string) => confIf(repo)?.sessions?.reuse !== false;
   // images envoyées par l'humain (commentaires, relectures, réponses aux agents, pièces jointes des tâches): <data>/uploads
   const uploads = new Uploads({ db, dir: join(cfg.data, 'uploads'), log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'uploads', text }); } });
-  let sweepTimer: ReturnType<typeof setInterval> | undefined;
+  let sweepTimer: ReturnType<typeof setInterval> | undefined; let syncTimer: ReturnType<typeof setInterval> | undefined;
   const runs = new RunManager({ db, transport, nodes: () => nodes, pollMs: cfg.pollMs, healthMs: cfg.healthMs, log, taskHook, reuse, uploads });
   let memory: ProjectMemory | null = null;
   const engine = new PipelineEngine({ db, runs, nodes: () => nodes, ctx, log, hooks: {
@@ -179,6 +179,14 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     trackPreview: (runId: string) => previews.track(runId),
     // livraison (ship): la pull request dans le dépôt et dans chacun de ses dépôts liés (front, back…). Sur GitHub, le titre de
     // la carte (sinon la 1re ligne de la tâche) et une phrase: jamais la description de la tâche
+    baseShas: async (project, base) => {
+      const out: Record<string, string> = {};
+      for (const repo of PROJECT_RE.test(project) ? [project, ...(confIf(project)?.links.map(l => l.name) ?? [])] : []) {
+        const g = await git.graph(repo, true); const b = (repo === project && base) || baseFor(project, repo) || g.base.replace(/^origin\//, '');
+        const x = g.branches.find(y => y.name === b); const sha = x?.remoteSha ?? x?.sha; if (!sha) return null; out[repo] = sha;
+      }
+      return Object.keys(out).length ? out : null;
+    },
     openPrs: async ({ prId, project, branch, base, title, pipeline }) => {
       const card = tasks.cardOf(prId); const head = card ? `${card.key} ${card.title}` : title;
       const body = `${card ? `Tâche ${card.key} : ${card.title}\n\n` : ''}Ouverte par SyS Hub après la relecture validée (workflow « ${pipeline} »).`;
@@ -332,10 +340,12 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     start: () => { indexBrains(db, cfg.brains); mcp.reload(); runs.start(); engine.recover(); previews.recover(); mcp.watch(); docker.start(); if (mcp.cur.exists && mcp.valid) void mcp.pushAll();
       // ménage des images que plus rien ne cite (24 h après leur envoi): au démarrage puis toutes les heures
       const sweep = () => { try { uploads.sweep(); } catch (e) { log(`images : ${(e as Error).message}`); } try { browsers.sweepIdle(); } catch (e) { log(`navigateurs de test : ${(e as Error).message}`); } };
+      // pull requests ouvertes: gardées à jour quand leur base avance
+      clearInterval(syncTimer); syncTimer = setInterval(() => { void engine.syncDelivered().catch(e => log(`synchronisation : ${(e as Error).message}`)); }, 600_000); syncTimer.unref();
       sweep(); clearInterval(sweepTimer); sweepTimer = setInterval(sweep, 3600_000); sweepTimer.unref();
       // VS Code déjà lancé sur une machine (hub redémarré): on relève tout de suite les demandes de son chat Claude
       if (cfg.transport === 'ssh') setTimeout(() => { for (const n of nodes) void vscode.status(n.id).catch(() => {}); }, 1500).unref(); },
-    stop: async () => { clearInterval(sweepTimer); docker.stop(); browsers.stopAll(); logins.stop(); github.stop(); obsidian.stopAll(); vscode.stopAll(); mcp.stop(); previews.stop(); observer.stop(); await runs.stop(); await engine.idle(); db.close(); },
+    stop: async () => { clearInterval(sweepTimer); clearInterval(syncTimer); docker.stop(); browsers.stopAll(); logins.stop(); github.stop(); obsidian.stopAll(); vscode.stopAll(); mcp.stop(); previews.stop(); observer.stop(); await runs.stop(); await engine.idle(); db.close(); },
   };
 }
 
@@ -344,7 +354,7 @@ export function summary(r: RunRow) {
     id: r.id, pipelineRunId: r.pipeline_run_id, stepId: r.step_id, nodeId: r.node_id, repo: r.repo, branch: r.branch,
     role: r.role, state: r.state, waitingFor: r.waiting_for, sessionId: r.session_id, exitCode: r.exit_code,
     parentRunId: r.parent_run_id, wtOwner: r.wt_owner ?? undefined, resolvedBy: r.resolved_by, cost: r.cost_usd, note: r.note,
-    createdAt: r.created_at, finishedAt: r.finished_at, chat: r.purpose === 'chat' || undefined, preview: r.purpose === 'preview' || undefined, merge: r.purpose === 'merge' || undefined,
+    createdAt: r.created_at, finishedAt: r.finished_at, chat: r.purpose === 'chat' || undefined, preview: r.purpose === 'preview' || undefined, merge: ['merge', 'sync', 'sync-pr'].includes(r.purpose ?? '') || undefined,
     browser: /"browser":true/.test(r.task) || undefined,
     previewHost: r.purpose === 'preview' ? dockerHostOf(r.task) : undefined,   // l'application de test tourne sur cette VM Docker
     // reprise de session: le run dont la session est continuée (confirmée par le nœud) et le contexte repris; ctxTokens: contexte

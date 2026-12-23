@@ -35,7 +35,7 @@ ${o.failEdge ? '  - { id: e_conflict, from: devs, to: manager, when: fail, label
 }
 
 const prState = (t: TestHub, id: string) => t.hub.db.get<{ state: string; stuck_reason: string | null; branch: string }>('SELECT state, stuck_reason, branch FROM pipeline_runs WHERE id=?', id)!;
-const stepRuns = (t: TestHub, pr: string, step: string) => t.hub.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? AND step_id=? ORDER BY created_at, id', pr, step);
+const stepRuns = (t: TestHub, pr: string, step: string) => t.hub.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? AND step_id=? AND purpose IS NOT \'sync\' ORDER BY created_at, id', pr, step);
 const waitPipe = (t: TestHub, id: string, st: string, ms = 40_000) => waitFor(() => prState(t, id).state === st && prState(t, id), ms, `pipeline ${id} → ${st} (actuel: ${JSON.stringify(prState(t, id))})`);
 const devsView = (t: TestHub, id: string) => (t.hub.engine.snapshot(id)!.steps.find((s: any) => s.id === 'devs') as any);
 

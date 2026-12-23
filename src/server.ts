@@ -781,7 +781,7 @@ export function createServerFor(hub: Hub): Server {
         if (m === 'POST' && c === 'analyze') return send(res, 200, hub.observer.analyze(b));
       } catch (e) { if (e instanceof HttpError) throw e; const err = e as Error & { code?: number }; throw new HttpError(err.code === 404 ? 404 : 400, err.message); }
     }
-    if (m === 'POST' && a === 'gates' && b) { await engine.decideGate(b, String(body.decision ?? ''), String(body.comment ?? ''), body.images, { knowledge: body.knowledge !== false }); return send(res, 200, { ok: true }); }
+    if (m === 'POST' && a === 'gates' && b) { await engine.decideGate(b, String(body.decision ?? ''), String(body.comment ?? ''), body.images, { knowledge: body.knowledge !== false, direct: body.direct === true }); return send(res, 200, { ok: true }); }
     // ---- nœuds ----
     if (a === 'nodes') {
       if (m === 'GET' && !b) return send(res, 200, runs.nodeRows());

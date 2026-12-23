@@ -95,6 +95,12 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
   sur `main`. Une fois la relecture validée, l'étape `ship` du workflow ouvre la pull request toute seule, dans le dépôt
   du projet et dans chaque dépôt lié que la tâche a changé, et leurs liens apparaissent dans l'activité de la tâche. Si
   GitHub refuse, le workflow s'arrête sur `ship` avec la raison, et « Relancer » réessaie.
+- **Des branches synchronisées par le hub** : avant le test, la relecture et la livraison, la branche de la tâche prend
+  d'abord sa branche de base à jour, dans chaque dépôt. Une pull request ouverte est aussi gardée à jour (vérifiée toutes
+  les 10 minutes) quand une autre tâche est fusionnée. Si Git ne sait pas fusionner seul, le hub confie le conflit à un
+  agent, puis le test et ta relecture repassent. Après 3 essais sans succès, le workflow s'arrête avec les fichiers en cause.
+- **Correction complète ou rapide** : à la relecture, *Demander une correction* refait passer la suite du workflow ;
+  *Correction rapide* la confie au dev seul, puis te rend tout de suite l'application à tester.
 - **Un graphe Git comme celui de VS Code** : des lignes compactes, les étiquettes des branches, et ce qui est **sur
   origin** (☁) ou **pas encore poussé** (↑, avec la machine qui l'a). Une branche qui n'existe que sur la machine d'un
   agent se pousse depuis là, en un clic.
@@ -234,7 +240,7 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 
 - Une étape `team` : un agent **manager** découpe la demande en tâches (`.hub/tasks.json`), et jusqu'à N agents **dev** les font en même temps, chacun dans sa branche.
   N vient des réglages du projet (*devs en parallèle*), et les devs ne tournent que sur les serveurs de l'équipe.
-  Quand toutes les tâches sont faites, le hub fusionne les branches dans celle du workflow. En cas de conflit, le workflow suit sa flèche `fail` (par exemple, retour au manager).
+  Quand toutes les tâches sont faites, le hub fusionne les branches dans celle du workflow. En cas de conflit, le workflow suit sa flèche `fail` (par exemple, retour au manager) ; sans elle, le hub confie le conflit à un agent.
 - Une carte par tâche, avec un robot par dev : qui fait quoi, qui attend une machine libre, qui te pose une question.
 - **Plane** (facultatif) : connecte un projet [Plane](https://plane.so/open-source) dans *Connexions*. Au lancement d'un workflow, choisis des tâches ouvertes : le manager les reçoit, les cartes y renvoient, et le hub les passe *En cours* puis *Terminé*, avec un commentaire à chaque étape.
 

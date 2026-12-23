@@ -32,7 +32,7 @@ edges:
 }
 
 const prState = (t: TestHub, id: string) => t.hub.db.get<{ state: string; stuck_reason: string | null }>('SELECT state, stuck_reason FROM pipeline_runs WHERE id=?', id)!;
-const stepRuns = (t: TestHub, pr: string, step: string) => t.hub.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? AND step_id=? ORDER BY created_at, id', pr, step);
+const stepRuns = (t: TestHub, pr: string, step: string) => t.hub.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? AND step_id=? AND purpose IS NOT \'sync\' ORDER BY created_at, id', pr, step);
 const waitPipe = (t: TestHub, id: string, st: string, ms = 30_000) => waitFor(() => prState(t, id).state === st && prState(t, id), ms, `pipeline ${id} → ${st} (actuel: ${JSON.stringify(prState(t, id))})`);
 const openGate = (t: TestHub, pr: string) => waitFor(() => t.hub.db.get<{ id: string }>(`SELECT id FROM gates WHERE pipeline_run_id=? AND state='pending'`, pr), 30_000, 'porte ouverte');
 
@@ -272,7 +272,7 @@ describe('pipeline: redémarrage du hub', () => {
       const { createHub } = await import('../src/hub.ts');
       hub2 = createHub({ ...t.sb.cfg }); hub2.reload(); hub2.start();
       const g = await waitFor(() => hub2!.db.get<{ id: string }>(`SELECT id FROM gates WHERE pipeline_run_id=? AND state='pending'`, id), 30_000, 'porte après redémarrage');
-      assert.equal(hub2.db.all('SELECT 1 FROM runs WHERE pipeline_run_id=? AND step_id=?', id, 'test').length, 1);
+      assert.equal(hub2.db.all('SELECT 1 FROM runs WHERE pipeline_run_id=? AND step_id=? AND purpose IS NULL', id, 'test').length, 1);
       await hub2.engine.decideGate(g.id, 'ok', '');
       await waitFor(() => hub2!.db.get<{ state: string }>('SELECT state FROM pipeline_runs WHERE id=?', id)!.state === 'done', 20_000, 'pipeline terminé');
     } finally { if (hub2) await hub2.stop(); await (async () => { try { await t.close(); } catch { /* déjà fermé */ } })(); }
@@ -393,7 +393,7 @@ ${edges}
         const gate = t.hub.engine.snapshot(id)!.steps.find(s => s.id === 'review')!.gate;
         assert.equal(gate.fixTarget, null, name);
         // pourquoi, en mots simples: l'infobulle du bouton « Demander une correction » (fixWhy), et le refus
-        assert.equal(gate.fixWhy, NO_FIX_WHY, name); assert.deepEqual(t.hub.engine.fixInfo(g.id), { fixTarget: null, fixWhy: NO_FIX_WHY });
+        assert.equal(gate.fixWhy, NO_FIX_WHY, name); assert.deepEqual(t.hub.engine.fixInfo(g.id), { fixTarget: null, fixWhy: NO_FIX_WHY, direct: null });
         assert.doesNotMatch(NO_FIX_WHY, /« fix »|review|gate/, 'sans jargon');
         await assert.rejects(() => t.hub.engine.decideGate(g.id, 'fix', 'à revoir'), { message: NO_FIX_WHY });
         assert.equal(pending(t, id)?.id, g.id, 'toujours ouverte');

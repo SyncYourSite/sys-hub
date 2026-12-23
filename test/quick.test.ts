@@ -72,7 +72,7 @@ describe('petites tâches (faux claude)', () => {
   };
   const snap = (pr: string) => t.hub.engine.snapshot(pr)!;
   const step = (pr: string, id: string) => snap(pr).steps.find((x: any) => x.id === id) as any;
-  const runsOf = (pr: string, id: string) => t.hub.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? AND step_id=? ORDER BY created_at, rowid', pr, id);
+  const runsOf = (pr: string, id: string) => t.hub.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? AND step_id=? AND purpose IS NOT \'sync\' ORDER BY created_at, rowid', pr, id);
   const taskOf = (r: RunRow) => JSON.parse(r.task) as TaskSpec;
   const atGate = (pr: string) => waitFor(() => step(pr, 'review').state === 'waiting_gate', 30_000, `relecture ouverte (${JSON.stringify(snap(pr).stuckReason)})`);
   const sentTo = (r: RunRow) => { const c = stubCalls(t.sb).find(x => x.cwd.includes(r.wt_owner!)); return c ? c.args[c.args.indexOf('-p') + 1]! : ''; };

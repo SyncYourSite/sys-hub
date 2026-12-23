@@ -760,6 +760,7 @@ button.ta-link:hover { color: var(--ink); }
 .ta-cmp { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px 12px; border-top: 1px solid var(--line); background: var(--panel); }
 .ta-in { min-height: 58px; max-height: 220px; resize: none; font-size: 13px; line-height: 1.45; }
 .ta-btns { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.ta-btns[hidden], .ta-btns button[hidden], .g-btns button[hidden] { display: none; }
 .ta-btns button { height: 30px; font-size: 12.5px; }
 .ta-btns button[aria-busy=true] { opacity: .6; cursor: progress; }
 button.ta-fix { color: color-mix(in oklab, var(--wait) 78%, var(--ink)); border-color: color-mix(in oklab, var(--wait) 50%, var(--line2)); }

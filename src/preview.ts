@@ -174,7 +174,12 @@ export class PreviewService extends EventEmitter {
     if (task.kind !== 'agent' || (r.purpose && r.purpose !== 'chat')) return;
     const t = await this.o.runs.artifact(r.id, 'review.json').catch(() => null); if (t === null) return;
     let app: string | undefined; try { app = sanitizeGuide(JSON.parse(t))?.app; } catch { return; }
-    if (app) this.apps.set(r.pipeline_run_id!, { runId: r.id, app, from: r.step_id ?? undefined });
+    if (!app) return;
+    // une étape qui change le code, dans le même espace que le test, y retrouve le guide du testeur: l'application reste
+    // celle du test (d'avant ce changement), jamais attribuée à cette étape
+    const prev = this.apps.get(r.pipeline_run_id!);
+    if (prev && prev.app === app && r.step_id && prev.from !== r.step_id && changers(this.o.db, r.pipeline_run_id!)?.includes(r.step_id)) return;
+    this.apps.set(r.pipeline_run_id!, { runId: r.id, app, from: r.step_id ?? undefined });
   }
 
   private gateOf(runId: string) { return this.o.db.get<{ id: string; state: string; pipeline_run_id: string; step_id: string }>('SELECT id, state, pipeline_run_id, step_id FROM gates WHERE preview_run=?', runId); }
@@ -573,12 +578,14 @@ export function codeChangers(steps: { id: string; type?: string; push?: boolean;
   return steps.filter(s => s.type === 'team' || s.push || (s.type === 'script' && !['scan', 'preview'].includes(s.script ?? ''))
     || (s.type !== 'gate' && (s.tools ?? []).some(pushes))).map(s => s.id);
 }
-/** Une étape qui change la branche a-t-elle démarré après « since » dans ce workflow? Son id, sinon null. */
+function changers(db: Db, prId: string): string[] | null {
+  try { return codeChangers(JSON.parse(db.get<{ spec: string }>('SELECT spec FROM pipeline_runs WHERE id=?', prId)?.spec ?? '{}').steps ?? []); } catch { return null; }
+}
+/** Une étape qui change la branche a-t-elle démarré après « since » dans ce workflow (ou la branche a-t-elle pris du code de
+ *  sa base)? Son id, sinon null. */
 export function changedAfter(db: Db, prId: string, since: number): string | null {
-  let steps: { id: string; type?: string; push?: boolean; script?: string; tools?: string[] }[] = [];
-  try { steps = JSON.parse(db.get<{ spec: string }>('SELECT spec FROM pipeline_runs WHERE id=?', prId)?.spec ?? '{}').steps ?? []; } catch { return 'workflow illisible'; }
-  const ids = codeChangers(steps); if (!ids.length) return null;
-  const r = db.get<{ step_id: string }>(`SELECT step_id FROM runs WHERE pipeline_run_id=? AND created_at>? AND (purpose IS NULL OR purpose<>'preview')
-    AND step_id IN (${ids.map(() => '?').join(',')}) ORDER BY created_at LIMIT 1`, prId, since, ...ids);
+  const ids = changers(db, prId); if (!ids) return 'workflow illisible'; if (!ids.length) return null;
+  const r = db.get<{ step_id: string }>(`SELECT step_id FROM runs WHERE pipeline_run_id=? AND created_at>? AND ((purpose='sync' AND state='done' AND result_text NOT LIKE '%déjà à jour%')
+    OR (purpose IS NOT 'preview' AND purpose IS NOT 'sync' AND step_id IN (${ids.map(() => '?').join(',')}))) ORDER BY created_at LIMIT 1`, prId, since, ...ids);
   return r?.step_id ?? null;
 }

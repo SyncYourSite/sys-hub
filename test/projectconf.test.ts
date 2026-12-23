@@ -408,7 +408,7 @@ edges:
 `;
 
 const prState = (t: TestHub, id: string) => t.hub.db.get<{ state: string; stuck_reason: string | null }>('SELECT state, stuck_reason FROM pipeline_runs WHERE id=?', id)!;
-const stepRuns = (t: TestHub, pr: string, step: string) => t.hub.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? AND step_id=? ORDER BY created_at, id', pr, step);
+const stepRuns = (t: TestHub, pr: string, step: string) => t.hub.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? AND step_id=? AND purpose IS NOT \'sync\' ORDER BY created_at, id', pr, step);
 const waitPipe = (t: TestHub, id: string, st: string, ms = 40_000) => waitFor(() => prState(t, id).state === st && prState(t, id), ms, `pipeline ${id} → ${st} (actuel: ${JSON.stringify(prState(t, id))})`);
 /** Enregistre des réglages validés comme la page « Réglages du projet », puis vide le cache du hub. */
 function saveConf(t: TestHub, input: unknown): ProjectConf {

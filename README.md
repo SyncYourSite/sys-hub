@@ -92,6 +92,12 @@ forced command carries the orders, and a single journal records everything.
   workflow's `ship` step opens the pull request by itself, in the project's repository and in each linked repository the
   task changed, and their links appear in the task's activity. If GitHub refuses, the workflow stops on `ship` with the
   reason, and « Relancer » tries again.
+- **Branches kept in sync by the hub**: before the test, the review and the delivery, the task's branch first takes its
+  up-to-date base branch, in each repository. An open pull request is also kept up to date (checked every 10 minutes) when
+  another task is merged. If Git cannot merge on its own, the hub gives the conflict to an agent, then the test and your
+  review run again. After 3 failed attempts, the workflow stops and names the files.
+- **Full or quick correction**: at the review, *Demander une correction* runs the rest of the workflow again; *Correction
+  rapide* gives it to the dev alone, then hands you the application to test right away.
 - **A Git graph like VS Code's**: compact lanes, branch labels, and what is **on origin** (☁) or **not pushed yet**
   (↑, with the machine that holds it). A branch that only exists on an agent's machine can be pushed from there in one
   click.
@@ -225,7 +231,7 @@ forced command carries the orders, and a single journal records everything.
 
 - A `team` step: a **manager** agent splits the request into tasks (`.hub/tasks.json`), and up to N **dev** agents work on them at the same time, each on its own branch.
   N comes from the project settings (*devs in parallel*), and the devs only run on the team's servers.
-  When every task is done, the hub merges the branches into the workflow's branch. On a conflict, the workflow follows its `fail` arrow (for example back to the manager).
+  When every task is done, the hub merges the branches into the workflow's branch. On a conflict, the workflow follows its `fail` arrow (for example back to the manager); without one, the hub gives the conflict to an agent.
 - One card per task, with a robot per dev: who works on what, who waits for a free machine, who asks you a question.
 - **Plane** (optional): connect a [Plane](https://plane.so/open-source) project in *Connections*. When you launch a workflow, pick open work items: the manager receives them, the task cards link to them, and the hub moves them to *In progress* and *Done* and comments as the work advances.
 

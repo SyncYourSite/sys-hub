@@ -160,6 +160,9 @@ export class TaskBoard extends EventEmitter {
     this.emit('change', { project: r.project, id });
   }
 
+  /** La branche de la tâche a pris sa base à jour, ou un conflit a été confié à un agent. */
+  noteSync(prId: string, text: string) { const c = this.cardOf(prId); if (c) { this.event(c.id, 'sync', text, 'hub'); this.emit('change', { project: this.row(c.id)!.project, id: c.id }); } }
+
   // ───────────── lecture ─────────────
   list(project: string) {
     if (!PROJECT_RE.test(project)) throw new Error('projet invalide');
@@ -533,13 +536,13 @@ export class TaskBoard extends EventEmitter {
     const prs = this.launchesOf(r);
     for (const p of prs) {
       items.push({ kind: 'event', ts: p.created_at, text: `Workflow « ${p.pipeline} » lancé`, event: 'launched' });
-      for (const g of this.db.all<{ id: string; state: string; decision: string | null; comment: string | null; images: string | null; created_at: number; decided_at: number | null }>(
-        'SELECT id, state, decision, comment, images, created_at, decided_at FROM gates WHERE pipeline_run_id=? ORDER BY created_at', p.id)) {
+      for (const g of this.db.all<{ id: string; state: string; decision: string | null; comment: string | null; images: string | null; direct: number | null; created_at: number; decided_at: number | null }>(
+        'SELECT id, state, decision, comment, images, direct, created_at, decided_at FROM gates WHERE pipeline_run_id=? ORDER BY created_at', p.id)) {
         items.push({ kind: 'event', ts: g.created_at, text: 'Relecture humaine demandée', event: 'review', gateId: g.id });
         if (g.state !== 'decided' || !g.decided_at) continue;
         const c = (g.comment ?? '').trim(); const images = this.images(g.images);
         items.push(g.decision === 'fix'
-          ? { kind: 'event', ts: g.decided_at, text: `Correction demandée${c ? ` : ${c}` : ''}`, event: 'fix', gateId: g.id, ...(images.length ? { images } : {}) }
+          ? { kind: 'event', ts: g.decided_at, text: `Correction ${g.direct ? 'rapide ' : ''}demandée${c ? ` : ${c}` : ''}`, event: 'fix', gateId: g.id, ...(images.length ? { images } : {}) }
           : { kind: 'event', ts: g.decided_at, text: `Relecture validée${c ? ` : ${c}` : ''}`, event: 'validated', gateId: g.id, ...(images.length ? { images } : {}) });
       }
       if (p.state === 'done' && p.finished_at) items.push({ kind: 'event', ts: p.finished_at, text: 'Workflow terminé', event: 'done' });
@@ -568,6 +571,7 @@ export class TaskBoard extends EventEmitter {
     this.safe(() => this.importFiles());
     engine.on('pipeline:state', (e: { prId: string }) => this.safe(() => this.sync(e.prId)));
     engine.on('gate:opened', (e: { prId: string }) => this.safe(() => this.sync(e.prId)));
+    engine.on('sync', (e: { prId: string; text: string }) => this.safe(() => this.noteSync(e.prId, e.text)));
     engine.on('gate:decided', (e: { prId: string }) => this.safe(() => this.sync(e.prId)));   // l'activité de la tâche change
     runs.on('run:state', (r: RunRow) => { if (r.pipeline_run_id) this.safe(() => this.sync(r.pipeline_run_id!)); });
     engine.on('team:round', (e: { prId: string; stepId: string; round: number; tasks: TeamTaskRow[] }) => this.safe(() => this.onRound(e)));

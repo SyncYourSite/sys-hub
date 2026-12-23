@@ -204,7 +204,7 @@ export class ProjectApps {
       const p = this.o.db.get<{ id: string; pipeline: string; state: string; task: string; branch: string | null }>('SELECT id, pipeline, state, task, branch FROM pipeline_runs WHERE id=?', owner);
       if (p) {
         // ses agents au travail (les discussions et la fusion faite par le hub n'en sont pas), et sa relecture en cours
-        const rs = this.o.db.all<R>(`SELECT ${COLS} FROM runs WHERE (pipeline_run_id=? OR instr(task, ?) > 0) AND state IN (${ph}) AND (purpose IS NULL OR purpose NOT IN ('chat','merge','proposal')) ORDER BY created_at, id`,
+        const rs = this.o.db.all<R>(`SELECT ${COLS} FROM runs WHERE (pipeline_run_id=? OR instr(task, ?) > 0) AND state IN (${ph}) AND (purpose IS NULL OR purpose NOT IN ('chat','merge','proposal','sync','sync-pr')) ORDER BY created_at, id`,
           owner, `"owner":"${owner}"`, ...ACTIVE);
         const pv = rs.find(r => r.purpose === 'preview');
         const task = this.taskOf(p.id);

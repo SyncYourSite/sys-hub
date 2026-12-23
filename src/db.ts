@@ -123,6 +123,8 @@ const MIGRATIONS: [table: string, column: string, ddl: string][] = [
   ['pipeline_runs', 'app_run', 'TEXT'],
   // lancement rapide d'une petite tâche (« Rapide »): un seul dev, puis ta relecture
   ['pipeline_runs', 'fast', 'INT'],
+  // correction rapide (le dev seul, puis ta relecture), et synchronisation de la branche avec sa base (voir PRow)
+  ['gates', 'direct', 'INT'], ['pipeline_runs', 'direct', 'TEXT'], ['pipeline_runs', 'sync', 'TEXT'], ['pipeline_runs', 'sync_wait', 'TEXT'], ['pipeline_runs', 'delivered', 'TEXT'],
   // permissions avec lesquelles la session a vraiment démarré (dites par claude): auto | list
   ['runs', 'perm', 'TEXT'],
 ];

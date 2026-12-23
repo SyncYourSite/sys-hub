@@ -284,7 +284,19 @@ interface PRow {
   app_run: string | null;
   /** Lancement rapide (« Rapide »): voir fastSkips. */
   fast: number | null;
+  /** Correction rapide: l'étape qui corrige rend la main à cette relecture, sans repasser par le test. JSON { step, gate }. */
+  direct: string | null;
+  /** Synchronisation avec la branche de base: la dernière (JSON SyncState), et les étapes qui attendent sa fin (JSON Entry[]). */
+  sync: string | null; sync_wait: string | null;
+  /** Livré: les bases déjà prises par ses pull requests encore ouvertes (JSON { dépôt: commit }); null: plus rien à suivre. */
+  delivered: string | null;
 }
+interface SyncState { state: 'ok' | 'conflict'; at: number; tries: number }
+interface SyncVerdict { verdict?: string; merged?: { repo: string; branch: string }[]; conflicts?: { repo: string; branch: string; files: string }[]; open?: number; closed?: number }
+/** Conflits de suite confiés à un agent avant de s'arrêter et de te le dire. */
+const SYNC_TRIES = 3;
+/** Une pull request ouverte est gardée à jour pendant 30 jours. */
+const DELIVERED_MS = 30 * 86_400_000;
 /** Entrée d'une étape qui n'a pas pu partir (aucun agent, aucun serveur): gardée avec l'arrêt, « Relancer » repart d'elle.
  *  images: celles de l'humain (décision de relecture, lancement) qui devaient partir avec elle. */
 interface Entry { step: string; edge: string; fromRun: string | null; human?: string; images?: string[] }
@@ -338,8 +350,32 @@ export function fixTargetOf(p: Pipeline, gateId: string): { stepId: string; labe
   const r = fixRoute(p, gateId); const s = r && p.steps.find(x => x.id === r.edge.to);
   return s ? { stepId: s.id, label: whoOf(s) } : null;
 }
-/** Une flèche du workflow, ou la route implicite d'une correction (__fix:<relecture>). */
+// Flèches du hub, jamais dans la carte: correction confiée à une seule étape (rapide), retour direct à la relecture, conflit
+// de branches confié à un agent. L'identifiant porte l'étape visée: « Relancer » les retrouve.
+export const DIRECT_PREFIX = '__direct:'; const BACK_PREFIX = '__back:'; const SYNC_PREFIX = '__sync:';
+const HUB_EDGE: Record<string, string> = { [DIRECT_PREFIX]: 'Correction demandée à la relecture : {{human.comment}}', [BACK_PREFIX]: '', [SYNC_PREFIX]: '{{human.comment}}' };
+const hubEdge = (prefix: string, to: string): Edge => ({ id: `${prefix}${to}`, from: to, to, when: 'always', ...(HUB_EDGE[prefix] ? { label: HUB_EDGE[prefix] } : {}) });
+/** Une correction ou un conflit donné tout droit à une étape: une équipe n'y met qu'un dev, sans redécoupage. */
+const isSolo = (id: string) => id.startsWith(DIRECT_PREFIX) || id.startsWith(SYNC_PREFIX);
+
+/** Correction rapide: l'étape qui corrige (le dev; l'équipe plutôt que le manager qui la nourrit), et ce qui ne repasse pas
+ *  avant la relecture. null: rien à sauter (la correction revient déjà tout droit), ou personne pour corriger. */
+export function directFix(p: Pipeline, gateId: string): { edge: Edge; stepId: string; label: string; skips: string[] } | null {
+  const r = fixRoute(p, gateId); const first = r && p.steps.find(s => s.id === r.edge.to); if (!r || !first) return null;
+  const team = first.type === 'agent' ? p.edges.filter(e => e.from === first.id).map(e => p.steps.find(s => s.id === e.to)).find(s => s?.type === 'team') : undefined;
+  const to = team ?? first; if (to.type !== 'agent' && to.type !== 'team') return null;
+  const walk = (from: string, back: boolean) => { const seen = new Set<string>(); const q = [from];
+    while (q.length) { const id = q.shift()!; for (const e of p.edges) { if (e.when === 'fix' || e.when === 'fail' || (back ? e.to : e.from) !== id) continue; const n = back ? e.from : e.to; if (n !== gateId && !seen.has(n)) { seen.add(n); q.push(n); } } } return seen; };
+  const after = walk(to.id, false); const before = walk(gateId, true);
+  const skips = p.steps.filter(s => s.id !== to.id && s.type !== 'input' && s.type !== 'gate' && after.has(s.id) && before.has(s.id)).map(whoOf);
+  if (!skips.length) return null;
+  return { edge: team ? hubEdge(DIRECT_PREFIX, to.id) : r.edge, stepId: to.id, label: to.type === 'team' ? 'un dev' : whoOf(to), skips: [...new Set(skips)] };
+}
+export interface DirectInfo { stepId: string; label: string; skips: string[] }
+const directInfo = (p: Pipeline, gateId: string): DirectInfo | null => { const d = directFix(p, gateId); return d && { stepId: d.stepId, label: d.label, skips: d.skips }; };
+/** Une flèche du workflow, ou une du hub (route implicite d'une correction __fix:<relecture>, correction rapide, conflit). */
 function edgeById(p: Pipeline, id: string): Edge | undefined {
+  for (const k of [DIRECT_PREFIX, BACK_PREFIX, SYNC_PREFIX]) if (id.startsWith(k)) { const to = id.slice(k.length); return p.steps.some(s => s.id === to) ? hubEdge(k, to) : undefined; }
   if (id.startsWith(FIX_PREFIX)) { const r = fixRoute(p, id.slice(FIX_PREFIX.length)); return r && !r.explicit ? r.edge : undefined; }
   return p.edges.find(e => e.id === id);
 }
@@ -405,6 +441,9 @@ export interface EngineHooks {
   saveKnowledge?: (project: string, text: string, why: string) => Promise<unknown>;
   /** Livraison (ship): la pull request de la branche dans son dépôt et dans chacun des dépôts liés au projet (front, back…).
    *  title: la 1re ligne de la tâche. Par dépôt: son adresse (exists: déjà ouverte), passé (rien de changé) ou l'erreur. */
+  /** Le commit actuel, sur origin, de la branche de base du projet et de chacun de ses dépôts liés (null: illisible
+   *  maintenant); base: celle choisie pour la tâche. */
+  baseShas?: (project: string, base: string | null) => Promise<Record<string, string> | null>;
   openPrs?: (o: { prId: string; project: string; branch: string; base: string | null; title: string; pipeline: string }) => Promise<PrOutcome[]>;
 }
 export interface PrOutcome { repo: string; url?: string | null; exists?: true; skipped?: true; reason?: string; error?: string }
@@ -599,6 +638,8 @@ export class PipelineEngine extends EventEmitter {
 
   private async onFinishedInner(r: RunRow) {
     if (r.purpose === 'chat') { await this.afterChat(r); return; }   // discussion depuis la console: hors du déroulé
+    if (r.purpose === 'sync') { await this.onSync(r); return; }
+    if (r.purpose === 'sync-pr') { await this.onSyncPr(r); return; }
     if (r.purpose === 'preview') return;                              // aperçu de relecture: hors du déroulé
     const pr = this.row(r.pipeline_run_id!); if (!pr || ['cancelled', 'done'].includes(pr.state)) return;
     const step = this.spec(pr).steps.find(s => s.id === r.step_id); if (!step) return;
@@ -648,6 +689,13 @@ export class PipelineEngine extends EventEmitter {
   /** images: celles de l'humain (décision de relecture, lancement), données aux agents que ces flèches lancent. */
   private async fire(prId: string, fromStep: string, outcome: string, fromRun: string | null, human?: string, images?: string[]) {
     const pr = this.row(prId)!; const p = this.spec(pr);
+    // correction rapide: le dev a fini, retour tout droit à ta relecture (un échec suit les flèches habituelles)
+    const direct = pr.direct ? JSON.parse(pr.direct) as { step: string; gate: string } : null;
+    if (direct?.step === fromStep) {
+      this.save(prId, { direct: null });
+      const gate = outcome === 'fail' ? undefined : p.steps.find(s => s.id === direct.gate);
+      if (gate) { this.log(`${fromStep} : correction rapide faite, retour à ${gate.id}`); await this.enter(prId, gate, hubEdge(BACK_PREFIX, gate.id), fromRun, human, undefined, images); return; }
+    }
     let out = p.edges.filter(e => e.from === fromStep);
     let match = out.filter(e => (e.when ?? 'always') === 'always' || e.when === outcome);
     // correction demandée à une relecture sans flèche « fix » (relecture finale comprise): elle repart toujours vers un agent
@@ -660,6 +708,8 @@ export class PipelineEngine extends EventEmitter {
     // étape terminale. Une relecture dont les seules flèches sont des corrections (« fix »: des retours en arrière, comme la
     // démo d'équipe) est aussi la dernière étape une fois validée: « Valider » termine le workflow, jamais un arrêt
     if (out.length === 0 || (outcome === 'ok' && step?.type === 'gate' && out.every(e => e.when === 'fix'))) return;
+    // fusion d'équipe en conflit et aucune flèche « échec »: un agent règle le conflit, le workflow ne s'arrête pas
+    if (match.length === 0 && outcome === 'fail' && step?.type === 'team' && await this.settleTeam(prId, p, step)) return;
     if (match.length === 0) { this.stuck(prId, `aucune flèche pour le résultat "${outcome}" depuis ${fromStep}`, fromStep); return; }
     for (const e of match) {
       if (fromRun && this.db.get('SELECT 1 FROM edge_events WHERE pipeline_run_id=? AND edge_id=? AND from_run=?', prId, e.id, fromRun)) continue;   // déjà tirée (reprise)
@@ -762,7 +812,7 @@ export class PipelineEngine extends EventEmitter {
 
   /** note: consigne de l'utilisateur ajoutée à la mission d'un agent (relance d'une entrée gardée, depuis sa console).
    *  images: celles de l'humain, jointes au run de l'agent (déposées dans son worktree, citées à la fin de sa consigne). */
-  private async enter(prId: string, step: Step, via: Edge, fromRun: string | null, human?: string, note?: string, images?: string[]) {
+  private async enter(prId: string, step: Step, via: Edge, fromRun: string | null, human?: string, note?: string, images?: string[], synced = false) {
     const pr = this.row(prId)!; const p = this.spec(pr);
     if ((JSON.parse(pr.skip ?? '[]') as string[]).includes(step.id)) {
       this.db.run('INSERT INTO edge_events(pipeline_run_id,edge_id,ts,from_run,to_run,prompt) VALUES(?,?,?,?,?,?)', prId, via.id, Date.now(), fromRun, null, '(étape sautée à ta demande)');
@@ -770,6 +820,8 @@ export class PipelineEngine extends EventEmitter {
       await this.fire(prId, step.id, step.type === 'gate' ? 'ok' : 'pass', fromRun, human, images);   // les images vont à l'étape suivante
       return;
     }
+    // d'abord la branche à jour avec sa base: le test, ta relecture et la livraison portent sur ce qui sera vraiment fusionné
+    if (!synced && this.syncFirst(prId, p, pr, step, { step: step.id, edge: via.id, fromRun, ...(human !== undefined ? { human } : {}), ...(images?.length ? { images } : {}) })) return;
     // le code va changer (équipe de devs, correction, fusion…): l'application préparée pour la relecture n'est plus la bonne
     const changes = !['gate', 'command', 'input'].includes(step.type) && codeChangers(p.steps).includes(step.id);
     if (changes) this.dropApp(prId, `${step.id} va changer le code`);
@@ -840,7 +892,7 @@ export class PipelineEngine extends EventEmitter {
     let prompt = await this.render(prId, mission || 'Exécute ton rôle sur la tâche ci-dessous.', human);
     const h = via.handoff ?? {};
     // correction par la route implicite vers une session neuve: la demande d'origine, sinon l'agent ne saurait pas de quoi il s'agit
-    if (h.task || step.type === 'agent' && (!mission || (via.id.startsWith(FIX_PREFIX) && !resume))) prompt += `\n\n## Tâche\n${pr.task}`;
+    if (h.task || step.type === 'agent' && (!mission || ((via.id.startsWith(FIX_PREFIX) || isSolo(via.id)) && !resume))) prompt += `\n\n## Tâche\n${pr.task}`;
     if (h.summary && fromRun) { const fr = this.runs.get(fromRun); const src = p.steps.find(x => x.id === via.from); prompt += `\n\n## Résumé de l'étape précédente (${via.from})\n${src?.type === 'team' ? this.teamReport(prId, src.id) : fr?.result_text ?? '(aucun)'}`; }
     if (step.type === 'agent') prompt += this.teamBrief(p, step, pr) + this.contextBlock(repo) + (step.knowledge ? this.knowledgeBrief(repo) : '');
     for (const f of h.files ?? []) {
@@ -956,7 +1008,9 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
   private teamBase(prId: string, p: Pipeline, repo: string): string | undefined {
     const pr = this.row(prId)!;
     const own = !pr.branch.startsWith('hub/') && repo === pr.repo;      // branche de la tâche: elle n'existe que dans son projet
-    return own || p.steps.some(s => s.push && this.lastRunOf(prId, s.id)?.state === 'done') ? pr.branch : undefined;
+    // une manche déjà fusionnée (le hub a poussé la branche): la suivante part d'elle, pas d'une base sans ce travail
+    const mergedBefore = !!this.db.get(`SELECT 1 FROM team_rounds WHERE pipeline_run_id=? AND state='done' AND merge_run IS NOT NULL`, prId);
+    return own || mergedBefore || p.steps.some(s => s.push && this.lastRunOf(prId, s.id)?.state === 'done') ? pr.branch : undefined;
   }
 
   /** Ce que le manager doit savoir quand la suite est une équipe: combien de devs, et le format du fichier des tâches. */
@@ -984,8 +1038,9 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
     // correction envoyée tout droit à l'équipe (depuis une relecture): le découpage de l'agent qui l'a nourrie la dernière fois,
     // sinon les tâches de sa dernière manche (chaque dev reprend la sienne, avec la correction en mission commune)
     const sp = this.spec(pr);
-    let txt: string | null = fromRun ? await this.runs.artifact(fromRun, file) : null;
-    if (txt === null && !fromRun && sp.steps.find(s => s.id === via.from)?.type === 'gate') {
+    const solo = isSolo(via.id);                             // correction rapide, conflit: un seul dev, sans redécoupage
+    let txt: string | null = fromRun && !solo ? await this.runs.artifact(fromRun, file) : null;
+    if (txt === null && !solo && !fromRun && sp.steps.find(s => s.id === via.from)?.type === 'gate') {
       const feeder = sp.edges.filter(e => e.to === step.id).map(e => sp.steps.find(s => s.id === e.from)).find((s): s is Step => s?.type === 'agent');
       const fr = feeder ? this.lastRunOf(prId, feeder.id) : undefined;
       txt = fr ? await this.runs.artifact(fr.id, file) : null;
@@ -996,15 +1051,15 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
     if (txt === null) {
       // celui qui découpe a été sauté (lancement rapide, étape décochée ou passée): un seul dev prend toute la demande, ou
       // la correction que tu as demandée à la relecture
-      if ((JSON.parse(pr.step_runs) as Record<string, string[]>)[via.from]?.at(-1) !== 'skip') { this.stuck(prId, `${via.from} n'a pas écrit .hub/${file} (la liste des tâches de l'équipe ${step.id})`, via.from); return; }
+      if (!solo && (JSON.parse(pr.step_runs) as Record<string, string[]>)[via.from]?.at(-1) !== 'skip') { this.stuck(prId, `${via.from} n'a pas écrit .hub/${file} (la liste des tâches de l'équipe ${step.id})`, via.from); return; }
       const fix = human?.trim();
-      tasks = [{ key: 'dev', title: fix ? 'Correction demandée à la relecture' : (pr.task.trim().split('\n')[0] ?? '').slice(0, 200), details: fix || pr.task }];
+      tasks = [{ key: 'dev', title: via.id.startsWith(SYNC_PREFIX) ? 'Conflits de branches à régler' : fix ? 'Correction demandée à la relecture' : (pr.task.trim().split('\n')[0] ?? '').slice(0, 200), details: fix || pr.task }];
     } else {
       try { tasks = parseTeamTasks(txt); } catch (e) { this.stuck(prId, `liste des tâches illisible (.hub/${file}) : ${(e as Error).message}`, via.from); return; }
     }
     const round = (this.teamMeta(prId, step.id)?.round ?? 0) + 1; const now = Date.now();
     const mission = [via.label, step.prompt].filter((x): x is string => !!x).join('\n\n');
-    const rendered = mission ? await this.render(prId, mission, human) : '';
+    const rendered = solo ? step.prompt ? await this.render(prId, step.prompt, human) : '' : mission ? await this.render(prId, mission, human) : '';   // solo: la demande est déjà la tâche
     const suffix = round > 1 ? `-r${round}` : '';
     this.db.tx(() => {
       this.db.run('INSERT INTO team_rounds(pipeline_run_id,step_id,round,mission,state,created_at,images) VALUES(?,?,?,?,?,?,?)', prId, step.id, round, rendered, 'running', now, images?.length ? JSON.stringify(images) : null);
@@ -1117,6 +1172,7 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
       const bad = res.filter(x => x.error);
       if (bad.length) { this.stuck(prId, `ship : pull request impossible dans ${bad.map(x => `${x.repo} (${String(x.error).slice(0, 300)})`).join(', ')}`, step.id, entry); return; }
       const urls = res.filter(x => x.url).map(x => `${x.repo} ${x.url}${x.exists ? ' (déjà ouverte)' : ''}`);
+      if (urls.length && w.repo === (p.repo ?? pr.repo) && w.branch === pr.branch) this.save(prId, { delivered: '{}' });   // suivie jusqu'à sa fusion
       this.log(`ship : ${urls.length ? `pull request ${urls.join(', ')}` : `pas de pull request pour ${w.branch} (rien de changé)`}`);
     }
   }
@@ -1480,8 +1536,9 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
 
   // ---- portes, état, annulation ----
   /** images: identifiants d'uploads (6 au plus), gardés avec la décision et joints aux agents qui reçoivent la correction. */
+  /** opts.direct: correction rapide (le dev seul, puis retour à cette relecture); sans effet s'il n'y a rien à sauter. */
   /** opts.knowledge: false: « Valider » sans enregistrer la connaissance du projet en attente (elle est alors oubliée). */
-  async decideGate(gateId: string, decision: string, comment = '', images?: unknown, opts: { knowledge?: boolean } = {}): Promise<void> {
+  async decideGate(gateId: string, decision: string, comment = '', images?: unknown, opts: { knowledge?: boolean; direct?: boolean } = {}): Promise<void> {
     if (decision !== 'ok' && decision !== 'fix') throw new Error('décision: ok ou fix');
     const g = this.db.get<{ id: string; pipeline_run_id: string; step_id: string; state: string }>('SELECT * FROM gates WHERE id=?', gateId);
     if (!g) throw new Error('porte inconnue'); if (g.state !== 'pending') throw new Error('porte déjà décidée');
@@ -1492,6 +1549,8 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
     const r = this.db.run(`UPDATE gates SET state='decided', decision=?, comment=?, decided_at=?, images=? WHERE id=? AND state='pending'`, decision, String(comment ?? '').slice(0, 20_000), Date.now(), ids.length ? JSON.stringify(ids) : null, gateId);
     if (!Number(r.changes)) throw new Error('porte déjà décidée');                                  // double clic
     if (ids.length) this.runs.uploads?.link(ids, 'gate', gateId);
+    const quick = decision === 'fix' && opts.direct && pr ? directFix(this.spec(pr), g.step_id) : null;
+    if (quick) this.db.run('UPDATE gates SET direct=1 WHERE id=?', gateId);
     const pv = this.db.get<{ preview_run: string | null }>('SELECT preview_run FROM gates WHERE id=?', gateId)?.preview_run;
     if (pv) void this.runs.cancel(pv).catch(() => {});      // l'aperçu n'a plus de raison de tourner
     // connaissance du projet en attente: enregistrée à ta validation (sauf si tu l'as décochée); une correction la garde, l'étape
@@ -1509,7 +1568,9 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
       // les images de ta décision, puis celles qui attendaient à cette relecture (lancement d'une tâche…): vers l'étape suivante
       const carry = this.carryOf(g.pipeline_run_id, g.step_id);
       const imgs = carry ? [...new Set([...ids, ...carry])].slice(0, RUN_IMAGES) : ids;
-      await this.fire(g.pipeline_run_id, g.step_id, decision, null, String(comment ?? ''), imgs);
+      this.save(g.pipeline_run_id, { direct: quick ? { step: quick.stepId, gate: g.step_id } : null });
+      if (quick) await this.enter(g.pipeline_run_id, this.spec(pr!).steps.find(s => s.id === quick.stepId)!, quick.edge, null, String(comment ?? ''), undefined, imgs);
+      else await this.fire(g.pipeline_run_id, g.step_id, decision, null, String(comment ?? ''), imgs);
       if (carry) this.carryDone(g.pipeline_run_id, g.step_id);
       this.refresh(g.pipeline_run_id);
     });
@@ -1521,8 +1582,135 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
   }
   /** Pour l'interface (relecture, « À traiter », activité d'une tâche): où repartirait une correction et, si personne ne peut
    *  la recevoir, pourquoi (la phrase du refus). */
-  fixInfo(gateId: string): { fixTarget: { stepId: string; label: string } | null; fixWhy: string | null } {
-    const fixTarget = this.fixTarget(gateId); return { fixTarget, fixWhy: fixTarget ? null : NO_FIX_WHY };
+  fixInfo(gateId: string): { fixTarget: { stepId: string; label: string } | null; fixWhy: string | null; direct: DirectInfo | null } {
+    const g = this.db.get<{ pipeline_run_id: string; step_id: string }>('SELECT pipeline_run_id, step_id FROM gates WHERE id=?', gateId); const pr = g && this.row(g.pipeline_run_id);
+    const fixTarget = this.fixTarget(gateId); return { fixTarget, fixWhy: fixTarget ? null : NO_FIX_WHY, direct: pr ? directInfo(this.spec(pr), g!.step_id) : null };
+  }
+
+  // ───────────── synchronisation avec la branche de base ─────────────
+  /** Le dernier run qui a poussé la branche du workflow (étape « push », fusion d'équipe): son espace de travail la porte. */
+  private pushedRun(prId: string, p: Pipeline, pr: PRow): RunRow | null {
+    const repo = p.repo ?? pr.repo;
+    const list = p.steps.map(s => {
+      if (s.type === 'team') { const m = this.db.get<{ merge_run: string }>(`SELECT merge_run FROM team_rounds WHERE pipeline_run_id=? AND step_id=? AND state='done' AND merge_run IS NOT NULL ORDER BY round DESC LIMIT 1`, prId, s.id); return m ? this.runs.get(m.merge_run) : undefined; }
+      return s.push && !s.detach ? this.lastRunOf(prId, s.id) : undefined;
+    }).filter((r): r is RunRow => !!r && r.state === 'done' && !!r.node_id && r.repo === repo && r.branch === pr.branch);
+    return list.sort((a, b) => (b.finished_at ?? 0) - (a.finished_at ?? 0))[0] ?? null;
+  }
+  private syncState(pr: PRow): SyncState | null { try { return pr.sync ? JSON.parse(pr.sync) as SyncState : null; } catch { return null; } }
+  private launchSync(prId: string, stepId: string, src: RunRow, purpose: 'sync' | 'sync-pr'): string | null {
+    const pr = this.row(prId)!; const repo = src.repo;
+    if (!this.getNodes().some(n => n.id === src.node_id)) return null;                  // machine retirée du hub
+    if (this.baseName(pr) === pr.branch) return null;                                   // elle travaille sur sa base
+    const wt = this.runs.worktreeOf(src.wt_owner ?? src.id) ?? undefined;
+    const task: TaskSpec = { kind: 'script', script: 'sync', repo, branch: pr.branch, ...this.baseSpec(pr), wt_of: wt, detach: false, prompt: '', ...(purpose === 'sync-pr' ? { args: ['open'] } : {}) };
+    return this.runs.launch({ task, nodeId: src.node_id!, pipelineRunId: prId, stepId, purpose, onDenied: 'ignore' }, id => {
+      if (!wt) { const w = JSON.parse(this.row(prId)!.worktrees); w[`${repo}@${src.node_id}`] = id; this.save(prId, { worktrees: w }); }
+    });
+  }
+  /** Avant un test, une relecture ou la livraison: la branche prend d'abord sa base à jour (true: l'étape attend). Une fois par
+   *  changement du code; la livraison, toujours (la base a pu avancer pendant ta relecture). */
+  private syncFirst(prId: string, p: Pipeline, pr: PRow, step: Step, entry: Entry): boolean {
+    const ship = step.type === 'command';
+    if (!ship && step.type !== 'gate' && !(['agent', 'script'].includes(step.type) && this.gateAhead(p, step))) return false;
+    const wait = (list: Entry[]) => this.save(prId, { sync_wait: list });
+    const cur = JSON.parse(pr.sync_wait ?? '[]') as Entry[];
+    const running = this.db.get(`SELECT 1 FROM runs WHERE pipeline_run_id=? AND purpose='sync' AND state IN ('pending','starting','running')`, prId);
+    if (running) { wait([...cur, entry]); return true; }                               // deux étapes en même temps: la même
+    const src = this.pushedRun(prId, p, pr); if (!src) return false;
+    const last = this.syncState(pr);
+    if (!ship && last?.state === 'ok' && last.at >= (src.finished_at ?? src.created_at)) return false;
+    const id = this.launchSync(prId, step.id, src, 'sync'); if (!id) return false;
+    wait([...cur, entry]); this.log(`${step.id} : la branche ${pr.branch} se met d'abord à jour avec sa base (${id})`);
+    return true;
+  }
+  private async readSync(r: RunRow): Promise<SyncVerdict | null> {
+    try { const j = JSON.parse((await this.runs.artifact(r.id, 'verdict.json')) ?? 'null'); return j && ['pass', 'fail'].includes(j.verdict) ? j : null; } catch { return null; }
+  }
+  private async onSync(r: RunRow) {
+    const prId = r.pipeline_run_id!; const pr = this.row(prId); if (!pr || pr.state === 'cancelled') return;
+    const p = this.spec(pr); const wait = JSON.parse(pr.sync_wait ?? '[]') as Entry[]; const first = wait[0]; if (!first) return;
+    const go = async () => {
+      for (let todo = wait; todo.length;) {
+        const e = todo[0]!; const step = p.steps.find(s => s.id === e.step); const via = edgeById(p, e.edge);
+        if (step && via) await this.enter(prId, step, via, e.fromRun, e.human, undefined, e.images, true);
+        todo = todo.slice(1); this.save(prId, { sync_wait: todo.length ? todo : null });
+      }
+    };
+    const stop = (why: string) => { this.save(prId, { sync_wait: wait.length > 1 ? wait.slice(1) : null }); this.stuck(prId, why, first.step, first); };
+    if (r.state !== 'done') {
+      // machine dont les scripts datent d'avant la synchronisation: le workflow continue comme avant, le journal dit quoi faire
+      if (/script inconnu/.test(r.note ?? '')) { this.log(`synchronisation impossible sur ${r.node_id} : mets à jour les « Scripts du moteur sur la machine »`); await go(); return; }
+      stop(`mise à jour de la branche avec sa base : ${r.state === 'cancelled' ? 'annulée' : 'échec'}${r.note ? ` (${r.note})` : ''}`); return;
+    }
+    const v = await this.readSync(r); if (!v) { stop('mise à jour de la branche avec sa base : résultat illisible'); return; }
+    if (v.verdict === 'pass') {
+      if (v.merged?.length) {
+        try { await this.runs.push(r.id); } catch (e) { stop(`push impossible après la mise à jour de la branche : ${(e as Error).message}`); return; }
+        this.emit('sync', { prId, text: this.syncText(v) });
+      }
+      this.save(prId, { sync: { state: 'ok', at: Date.now(), tries: 0 } }); await go(); return;
+    }
+    if (await this.settle(prId, p, v)) this.save(prId, { sync_wait: null });       // l'agent règle, puis le workflow repasse par le test
+    else stop(`conflit avec la branche de base, pas réglé après ${SYNC_TRIES} essais : ${this.conflictList(v)}`);
+  }
+  private syncText(v: SyncVerdict) { return `Branche mise à jour avec ${[...new Set((v.merged ?? []).map(m => `${m.branch} (${m.repo})`))].join(', ')}`; }
+  private conflictList(v: SyncVerdict) { return (v.conflicts ?? []).map(c => `${c.repo} avec ${c.branch} (${c.files})`).join(' ; '); }
+  /** Un conflit que Git ne sait pas régler seul est confié à un agent, qui garde les deux travaux; la suite du workflow (test,
+   *  ta relecture) repart après lui. false: plus d'essai, ou aucun agent pour le faire. */
+  private async settle(prId: string, p: Pipeline, v: SyncVerdict): Promise<boolean> {
+    const list = (v.conflicts ?? []).map(c => `- dépôt ${c.repo} : \`git fetch origin && git merge origin/${c.branch}\` (conflit sur ${c.files})`).join('\n');
+    return this.giveConflict(prId, p, this.conflictList(v), `La branche de cette tâche est en conflit avec le travail déjà fusionné par d'autres. Règle-le dans ta branche :\n${list}`);
+  }
+  /** Fusion d'équipe en conflit sans flèche « échec »: un seul agent fusionne les branches des devs. */
+  private async settleTeam(prId: string, p: Pipeline, step: Step): Promise<boolean> {
+    const meta = this.teamMeta(prId, step.id); if (meta?.state !== 'conflict') return false;
+    const names = this.teamTasks(prId, step.id, meta.round).map(t => t.branch); const m = meta.merge_run ? this.runs.get(meta.merge_run)?.result_text ?? '' : '';
+    return this.giveConflict(prId, p, `branches des devs. ${m}`, `Les branches des devs de l'équipe ne se fusionnent pas toutes seules (${m}). Dans chaque dépôt, fais \`git fetch origin\`, puis fusionne une par une dans ta branche celles qui y existent et n'y sont pas encore :\n${names.map(b => `- origin/${b}`).join('\n')}`);
+  }
+  private async giveConflict(prId: string, p: Pipeline, what: string, ask: string): Promise<boolean> {
+    const pr = this.row(prId)!; const tries = (this.syncState(pr)?.tries ?? 0) + 1;
+    const gate = p.steps.find(s => s.type === 'gate' && fixRoute(p, s.id)); const r = gate ? fixRoute(p, gate.id) : null;
+    const first = p.steps.find(s => s.id === r?.edge.to) ?? p.steps.find(s => s.type === 'agent' && s.push && !s.detach) ?? p.steps.find(s => s.type === 'team');
+    const to = (first?.type === 'agent' ? this.nextTeam(p, first) : undefined) ?? first;
+    if (!to || tries > SYNC_TRIES || (JSON.parse(pr.skip ?? '[]') as string[]).includes(to.id)) return false;
+    this.save(prId, { direct: null, sync: { state: 'conflict', at: Date.now(), tries } });
+    this.emit('sync', { prId, text: `Conflit de branches confié ${toWho(whoOf(to))} : ${what}` });
+    this.log(`conflit de branches (${what}) confié à ${to.id}, essai ${tries}`);
+    await this.enter(prId, to, hubEdge(SYNC_PREFIX, to.id), null, `${ask}\nGarde les deux travaux : celui de la tâche et celui des autres (jamais l'un effacé pour l'autre). Une fusion déjà commencée ici : termine-la. Vérifie que le projet compile et que ses tests passent, puis commit la fusion. Pas de rebase, pas de push forcé.`);
+    return true;
+  }
+  /** Pull requests ouvertes: quand leur base avance (une autre tâche vient d'être fusionnée), leur branche la prend aussi.
+   *  Appelé régulièrement par le hub; aucune session Claude tant que Git fusionne seul. */
+  async syncDelivered(): Promise<void> {
+    const rows = this.db.all<PRow>(`SELECT * FROM pipeline_runs WHERE state='done' AND delivered IS NOT NULL AND finished_at>?`, Date.now() - DELIVERED_MS);
+    const read = new Map<string, Promise<Record<string, string> | null>>();
+    for (const pr of rows) {
+      const p = this.spec(pr); const repo = p.repo ?? pr.repo; const k = `${repo} ${pr.base ?? ''}`;
+      if (!read.has(k)) read.set(k, (this.hooks.baseShas?.(repo, pr.base) ?? Promise.resolve(null)).catch(() => null));
+      const now = await read.get(k)!; if (!now) continue;
+      await this.enqueue(async () => {
+        const cur = this.row(pr.id); if (cur?.state !== 'done' || !cur.delivered || cur.delivered === JSON.stringify(now)) return;
+        if (this.db.get(`SELECT 1 FROM runs WHERE pipeline_run_id=? AND purpose='sync-pr' AND state IN ('pending','starting','running')`, pr.id)) return;
+        const src = this.pushedRun(pr.id, p, cur); const ship = p.steps.find(s => s.type === 'command');
+        if (src && ship && this.launchSync(pr.id, ship.id, src, 'sync-pr')) this.save(pr.id, { delivered: now });
+      });
+    }
+  }
+  private async onSyncPr(r: RunRow) {
+    const prId = r.pipeline_run_id!; const pr = this.row(prId); if (!pr || pr.state !== 'done' || !pr.delivered) return;
+    const v = r.state === 'done' ? await this.readSync(r) : null;
+    if (/script inconnu/.test(r.note ?? '')) { this.log(`synchronisation impossible sur ${r.node_id} : mets à jour les « Scripts du moteur sur la machine »`); return; }
+    // pas pu (machine éteinte, GitHub injoignable): nouvel essai au prochain passage
+    if (!v) { this.save(prId, { delivered: '{}' }); return; }
+    if (!v.open) { if (v.closed) this.save(prId, { delivered: null }); return; }      // fusionnées ou fermées: plus rien à suivre
+    if (v.verdict === 'pass') {
+      if (!v.merged?.length) return;
+      try { await this.runs.push(r.id); } catch (e) { this.log(`${pr.branch} : push impossible (${(e as Error).message})`); this.save(prId, { delivered: '{}' }); return; }
+      this.save(prId, { sync: { state: 'ok', at: Date.now(), tries: 0 } }); this.emit('sync', { prId, text: `Pull request gardée à jour. ${this.syncText(v)}` }); return;
+    }
+    this.save(prId, { state: 'running', finished_at: null });                        // le workflow terminé repart (refresh le referme sinon)
+    if (!await this.settle(prId, this.spec(pr), v)) { this.save(prId, { delivered: null }); this.emit('sync', { prId, text: `Conflit pas réglé tout seul, à regarder : ${this.conflictList(v)}` }); }
   }
 
   /** entry: l'entrée de l'étape qui n'a pas pu partir, gardée avec l'arrêt (et levée avec lui) pour « Relancer ». */
@@ -1534,7 +1722,7 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
 
   refresh(prId: string) {
     const pr = this.row(prId); if (!pr || pr.state === 'cancelled') return;
-    const runs = this.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? AND (purpose IS NULL OR purpose NOT IN (?, ?))', prId, 'chat', 'preview');
+    const runs = this.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? AND (purpose IS NULL OR purpose NOT IN (?, ?, ?))', prId, 'chat', 'preview', 'sync-pr');
     const gatesOpen = this.db.get<{ c: number }>(`SELECT COUNT(*) c FROM gates WHERE pipeline_run_id=? AND state='pending'`, prId)!.c;
     let state: string;
     if (pr.stuck_reason) state = 'stuck';
@@ -1574,7 +1762,7 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
         // de la décision
         const fixTarget = gate ? fixTargetOf(p, s.id) : null;
         // knowledge: une connaissance du projet attend ta validation (le texte: /api/gates/:id)
-        if (gate) gate = { ...gate, fixTarget, fixWhy: fixTarget ? null : NO_FIX_WHY, images: this.gateImages(gate.images), knowledge: gate.state === 'pending' && !!pr.knowledge };
+        if (gate) gate = { ...gate, fixTarget, fixWhy: fixTarget ? null : NO_FIX_WHY, direct: directInfo(p, s.id), images: this.gateImages(gate.images), knowledge: gate.state === 'pending' && !!pr.knowledge };
       } else if (s.type === 'command') state = (sr[s.id] ?? []).length ? 'done' : 'idle';
       else if (s.type === 'team') state = this.teamState(prId, s);
       else if (last) state = last.state;

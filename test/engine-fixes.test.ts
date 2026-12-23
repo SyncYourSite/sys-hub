@@ -53,7 +53,7 @@ async function waitPipe(t: TestHub, id: string, st: string, ms = 40_000) {
   try { await waitFor(() => prOf(t, id).state === st, ms, `workflow → ${st}`); }
   catch (e) { throw new Error(`${(e as Error).message} (actuel: ${JSON.stringify(prOf(t, id))})`); }
 }
-const stepRuns = (t: TestHub, prId: string, step: string) => t.hub.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? AND step_id=? ORDER BY created_at, id', prId, step);
+const stepRuns = (t: TestHub, prId: string, step: string) => t.hub.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? AND step_id=? AND purpose IS NOT \'sync\' ORDER BY created_at, id', prId, step);
 const devRuns = (t: TestHub, prId: string) => stepRuns(t, prId, 'devs').filter(r => r.purpose !== 'merge');
 const liveDevs = (t: TestHub, prId: string) => devRuns(t, prId).filter(r => ['pending', 'starting', 'running'].includes(r.state)).length;
 const taskStates = (t: TestHub, prId: string) => Object.fromEntries(t.hub.db.all<{ key: string; state: string }>('SELECT key, state FROM team_tasks WHERE pipeline_run_id=? ORDER BY key', prId).map(x => [x.key, x.state]));

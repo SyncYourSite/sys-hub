@@ -26,5 +26,6 @@ case "${1:-} ${2:-}" in
   "repo view") [[ -f "$D/hosts" && "${3:-}" == octo-stub/* ]] ;;
   "pr create") [[ -f "$D/hosts" ]] || { echo "To get started with GitHub CLI, please run:  gh auth login" >&2; exit 4; }
     printf '%s\n' "$*" >>"$D/pr-calls"; echo "https://github.com/octo-stub/demo/pull/1" ;;
+  "pr view") [[ -f "$D/pr-state" ]] && cat "$D/pr-state" || { echo "no pull requests found" >&2; exit 1; } ;;
   *) echo "gh (stub): commande non simulée: $*" >&2; exit 2 ;;
 esac

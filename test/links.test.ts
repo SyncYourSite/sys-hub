@@ -5,7 +5,7 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildSandbox, type Sandbox } from '../src/sandbox.ts';
@@ -304,8 +304,12 @@ edges:
     const br = t.hub.db.get<{ branch: string }>('SELECT branch FROM pipeline_runs WHERE id=?', id)!.branch;
     assert.equal(gitOut(t.sb.origin('demo-front'), 'show', `${br}:ship.txt`), 'f', 'le front est poussé sur la même branche');
     assert.ok(!existsSync(calls) || readFileSync(calls, 'utf8').length === before, 'rien avant ta validation');
+    // pendant ta relecture, un autre a fusionné dans la base du front: sa branche la prend avant la livraison
+    const o = join(t.sb.root, 'autre-front'); execFileSync('git', ['clone', '-q', '-b', 'main', t.sb.origin('demo-front'), o], { stdio: 'pipe' });
+    execFileSync('git', ['-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '--allow-empty', '-m', 'autre'], { cwd: o }); execFileSync('git', ['push', '-q', 'origin', 'main'], { cwd: o, stdio: 'pipe' });
     await t.hub.engine.decideGate(g.id, 'ok', '');
     await waitFor(() => t.hub.db.get<{ state: string }>('SELECT state FROM pipeline_runs WHERE id=?', id)?.state === 'done', 30_000, 'workflow terminé');
+    gitOut(t.sb.origin('demo-front'), 'merge-base', '--is-ancestor', 'main', br);
     const card = t.hub.tasks.cardOf(id)!;
     const made = readFileSync(calls, 'utf8').slice(before);
     assert.equal(made.match(new RegExp(`^pr create --head ${br} --base main --title ${card.key} Connexion des deux côtés `, 'gm'))?.length, 2, 'une pull request dans le back et une dans le front');

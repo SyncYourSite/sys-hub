@@ -77,7 +77,7 @@ async function waitTask(t: TestHub, id: string, ok: (x: Task) => boolean, what: 
   }
 }
 const openGate = (t: TestHub, prId: string) => waitFor(() => t.hub.db.get<{ id: string }>(`SELECT id FROM gates WHERE pipeline_run_id=? AND state='pending'`, prId), 40_000, 'porte ouverte');
-const stepRuns = (t: TestHub, prId: string, step: string) => t.hub.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? AND step_id=? ORDER BY created_at, id', prId, step);
+const stepRuns = (t: TestHub, prId: string, step: string) => t.hub.db.all<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? AND step_id=? AND purpose IS NOT \'sync\' ORDER BY created_at, id', prId, step);
 // cartes visibles (une carte supprimée reste en base, marquée deleted_at, pour ne jamais renaître ni réutiliser sa clé)
 const cardsOf = (t: TestHub, prId: string) => t.hub.db.all<{ id: string }>('SELECT id FROM tasks WHERE pipeline_run_id=? AND parent_id IS NULL AND deleted_at IS NULL', prId);
 const idle = (t: TestHub, prId: string) => waitFor(() => !t.hub.db.get(`SELECT 1 FROM runs WHERE pipeline_run_id=? AND state IN ('pending','starting','running')`, prId), 20_000, `plus de session active (${prId})`);
@@ -973,7 +973,7 @@ edges:
       const gate = await openGate(t, prId);
       await waitTask(t, task.id, y => y.status === 'review', 'à relire');
       let act = b.activity(task.id);
-      assert.deepEqual(act.review, { gateId: gate.id, fixTarget: { stepId: 'manager', label: 'le manager' }, fixWhy: null });
+      assert.deepEqual(act.review, { gateId: gate.id, fixTarget: { stepId: 'manager', label: 'le manager' }, fixWhy: null, direct: { stepId: 'devs', label: 'un dev', skips: ['le testeur'] } });
       const u = t.hub.uploads.save(png('fix'), 'bug.png');
       await t.hub.engine.decideGate(gate.id, 'fix', 'Ajoute un pied de page', [u.id]);
       assert.equal(b.get(task.id).status, 'doing', 'tout de suite « En cours »');
@@ -1008,7 +1008,7 @@ edges:
     const { pipelineRunId: prId } = await b.launch(task.id, 'demo/relire-seul.yml');
     const gate = await openGate(t, prId);
     await waitTask(t, task.id, y => y.status === 'review', 'à relire');
-    assert.deepEqual(b.activity(task.id).review, { gateId: gate.id, fixTarget: null, fixWhy: NO_FIX_WHY });
+    assert.deepEqual(b.activity(task.id).review, { gateId: gate.id, fixTarget: null, fixWhy: NO_FIX_WHY, direct: null });
     await assert.rejects(() => t.hub.engine.decideGate(gate.id, 'fix', 'à revoir'), { message: NO_FIX_WHY });
     assert.equal(b.get(task.id).status, 'review', 'refusée: rien ne bouge');
     await t.hub.engine.decideGate(gate.id, 'ok', '');

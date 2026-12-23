@@ -10,6 +10,7 @@ import { S, $, h, fill, api, toast, act, confirmDialog, showModal, typing, token
 import { icon, order, explainStuck, pipesOf, isCommon, FAST_TIP } from './flow.js';
 import { teamModel, activityOf, GROUPS, confOf, knownRuns } from './team.js';
 import { openDiff, newBranchDialog, prDialog, commitDialog, loadGit, reposText, loadBranches, baseSelect } from './gitview.js';
+import { quickTitle } from './blocks.js';
 import { shotButton, shotImg } from './observer.js';
 
 export const COLS = [
@@ -787,7 +788,7 @@ function currentStep(snap) {
   if (snap.state === 'stuck' && snap.stuckStep) { const s = all.find((x) => x.id === snap.stuckStep); if (s) return s; }
   return all.find((s) => ['wait'].includes(STEP_CLS[s.state])) || all.find((s) => STEP_CLS[s.state] === 'run') || (snap.state === 'stuck' ? all.find((s) => STEP_CLS[s.state] === 'bad') : null) || null;
 }
-const EV_KIND = { status: 'pulse', launched: 'play', review: 'eye', fix: 'refresh', validated: 'check', done: 'check', cancelled: 'stop', stuck: 'x', pr: 'pr' };
+const EV_KIND = { status: 'pulse', launched: 'play', review: 'eye', fix: 'refresh', validated: 'check', done: 'check', cancelled: 'stop', stuck: 'x', pr: 'pr', sync: 'merge' };
 const EV_ICON = [[/^statut/i, 'pulse'], [/correction/i, 'refresh'], [/valid/i, 'check'], [/bloqu|échec|erreur/i, 'x'], [/annul|arrêt/i, 'stop'], [/relanc|lanc/i, 'play'], [/relecture/i, 'eye'], [/termin|fini|livr/i, 'check'], [/pièce|image/i, 'paperclip']];
 
 export async function taskPanel(el, d, head) {
@@ -1491,7 +1492,9 @@ function panel(d, t0) {
     const bOk = h('button', { type: 'button', class: 'primary', 'data-key': `${key}:ok`, title: `Commenter (${pasteKey()}+Entrée)` }, icon('comment', 'xs'), h('span', { text: 'Commenter' }));
     const bSend = h('button', { type: 'button', 'data-key': `${key}:send` }, icon('send', 'xs'), sendTxt);
     const bFix = h('button', { type: 'button', class: 'ta-fix', 'data-key': `${key}:fix`, hidden: true }, icon('refresh', 'xs'), h('span', { text: 'Demander une correction' }));
-    const el = h('div', { class: 'ta-cmp' }, ta, pk.el, h('div', { class: 'ta-btns' }, pk.btn || null, bFix, h('span', { class: 'grow' }), bSend, bOk));
+    const bQuick = h('button', { type: 'button', class: 'ta-fix', 'data-key': `${key}:quick`, hidden: true }, icon('bolt', 'xs'), h('span', { text: 'Correction rapide' }));
+    const fixRow = h('div', { class: 'ta-btns', hidden: true }, bFix, bQuick);      // les deux corrections, sur leur ligne
+    const el = h('div', { class: 'ta-cmp' }, ta, pk.el, fixRow, h('div', { class: 'ta-btns' }, pk.btn || null, h('span', { class: 'grow' }), bSend, bOk));
     const fit = () => { ta.style.height = 'auto'; ta.style.height = `${Math.min(220, Math.max(58, ta.scrollHeight + 2))}px`; };
     ta.addEventListener('input', () => { S.drafts[key] = ta.value; fit(); });
     ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); post(false, bOk); } });
@@ -1520,21 +1523,21 @@ function panel(d, t0) {
       } catch (e) { toast(`Erreur : ${e.message}`); }
       finally { sending = false; sync(); }
     }
-    async function fix() {
+    async function fix(direct) {
       const rv = st.act && st.act.review; if (!rv || sending) return;
       const text = ta.value.trim();
       if (!text) { toast(pk.ids().length ? 'Écris aussi ce qu\'il faut corriger : les images accompagnent ton texte.' : 'Écris ce qu\'il faut corriger.'); ta.focus(); return; }
-      if (!(await imagesReady(bFix))) return;
+      if (!(await imagesReady(direct ? bQuick : bFix))) return;
       const ids = pk.ids(); sending = true; sync();
       try {
-        await api(`/api/gates/${rv.gateId}`, 'POST', ids.length ? { decision: 'fix', comment: text, images: ids } : { decision: 'fix', comment: text });
+        await api(`/api/gates/${rv.gateId}`, 'POST', { decision: 'fix', comment: text, ...(ids.length ? { images: ids } : {}), ...(direct ? { direct: true } : {}) });
         clear(); st.stick = true;
-        toast(`Correction envoyée${rv.fixTarget && rv.fixTarget.label ? ` ${toWho(rv.fixTarget.label)}` : ''} : ${st.t.key} repasse En cours.`);
+        toast(`Correction ${direct ? 'rapide ' : ''}envoyée${direct && rv.direct ? ` ${toWho(rv.direct.label)}` : rv.fixTarget && rv.fixTarget.label ? ` ${toWho(rv.fixTarget.label)}` : ''} : ${st.t.key} repasse En cours.`);
         await loadTasks(st.t.project).catch(() => {}); await refresh(true); S.hooks.refresh();
       } catch (e) { toast(`Erreur : ${e.message}`); }
       finally { sending = false; sync(); }
     }
-    offClick(bOk, () => post(false, bOk)); offClick(bSend, () => post(true, bSend)); offClick(bFix, () => fix());
+    offClick(bOk, () => post(false, bOk)); offClick(bSend, () => post(true, bSend)); offClick(bFix, () => fix()); offClick(bQuick, () => fix(true));
     function sync() {
       const a = st.act; const s = a && a.send; const rv = a && a.review; const ok = !!(s && s.mode);
       // l'agent visé, nommé comme dans le reste du panneau (sa place: « Envoyer à Dev 4 »), pas avec le numéro du hub
@@ -1544,14 +1547,15 @@ function panel(d, t0) {
       if (ok) bSend.title = `${label} : ton commentaire (texte et images) part à l'agent, et reste dans l'activité.`;
       const answer = !!(s && s.mode === 'answer');
       bSend.classList.toggle('primary', answer); bOk.classList.toggle('primary', !answer);
-      bFix.hidden = !rv;
+      fixRow.hidden = bFix.hidden = !rv; bQuick.hidden = !(rv && rv.direct);
+      if (rv && rv.direct) bQuick.title = quickTitle(rv.direct);
       if (rv) {
         setWhy(bFix, rv.fixTarget === null ? rv.fixWhy || 'Aucune étape d\'agent ne mène à cette relecture : personne ne peut recevoir une correction. Valide, ou corrige le workflow.' : '');
         if (rv.fixTarget) bFix.title = `Ton commentaire part ${toWho(rv.fixTarget.label || rv.fixTarget.stepId)} comme correction, et la tâche repasse En cours.`;
         else if (rv.fixTarget === undefined) bFix.title = 'La correction repart vers l\'agent, et la tâche repasse En cours.';
       }
       // pendant l'envoi: occupé, pas désactivé (un bouton désactivé perdrait le focus); « sending » empêche un double envoi
-      for (const b of [bOk, bSend, bFix]) { if (sending) b.setAttribute('aria-busy', 'true'); else b.removeAttribute('aria-busy'); }
+      for (const b of [bOk, bSend, bFix, bQuick]) { if (sending) b.setAttribute('aria-busy', 'true'); else b.removeAttribute('aria-busy'); }
     }
     requestAnimationFrame(fit);
     return { el, sync, focus: () => { ta.focus(); ta.scrollIntoView({ block: 'nearest' }); }, add: (files) => pk.add(files) };

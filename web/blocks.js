@@ -194,7 +194,7 @@ function gateKnown(gateId) {
   const g = GATES.get(gateId)?.g;
   // undefined = ce hub ne le dit pas (on cherche ailleurs); null = il dit « personne »
   const pick = (...v) => v.find((x) => x !== undefined);
-  return { fixTarget: pick(st?.gate?.fixTarget, st?.fixTarget, inb?.fixTarget, g?.fixTarget), fixWhy: pick(st?.gate?.fixWhy, inb?.fixWhy, g?.fixWhy),
+  return { direct: pick(st?.gate?.direct, inb?.direct, g?.direct), fixTarget: pick(st?.gate?.fixTarget, st?.fixTarget, inb?.fixTarget, g?.fixTarget), fixWhy: pick(st?.gate?.fixWhy, inb?.fixWhy, g?.fixWhy),
     prId: pick(st ? S.snap.id : undefined, inb?.pipelineRunId, g?.pipelineRunId), stepId: pick(st?.id, inb?.stepId, g?.stepId),
     // une connaissance du projet attend cette relecture (true/false); son texte est dans /api/gates/:id
     knowledge: pick(st?.gate?.knowledge, inb?.knowledge, g ? !!g.knowledge : undefined) };
@@ -208,6 +208,8 @@ export async function askGate(gateId) {
   if (!asked.has(gateId)) asked.set(gateId, api(`/api/gates/${gateId}`).then(rememberGate).finally(() => asked.delete(gateId)));
   return asked.get(gateId);
 }
+/** Ce que saute une correction rapide, en mots simples. d: { label, skips } du hub. */
+export const quickTitle = (d) => `${cap(d.label)} corrige, puis tu testes toi-même tout de suite. Ne repasse pas par : ${d.skips.join(', ')}. Pour les petites demandes.`;
 const NO_TARGET = 'Aucune étape d\'agent ne mène à cette relecture : personne ne peut recevoir une correction. Valide, ou corrige le workflow.';
 /** « au manager », « au dev », « à l'étape « deploy » »: à qui part la correction, en français. */
 export function toWhom(t) {
@@ -268,12 +270,14 @@ export function gateUI(gateId, _key, opts = {}) {
   const to = h('div', { class: 'g-to', 'aria-live': 'polite' });
   const ok = h('button', { class: fold ? 'g-ok' : 'primary g-ok', 'data-key': `${key}:ok`, text: 'Valider', title: 'Le travail est bon : la suite du workflow repart' });
   const fix = h('button', { class: fold ? 'primary g-fix' : 'g-fix', 'data-key': `${key}:fix`, text: fold ? 'Envoyer la correction' : 'Demander une correction' });
+  // correction rapide: le dev seul, puis retour à toi; montrée quand il y a vraiment une étape à sauter
+  const quick = h('button', { class: 'g-quick', 'data-key': `${key}:quick`, text: 'Correction rapide', hidden: true });
   // « Annuler »: la boîte se vide et se referme; le focus va sur « Valider » (le bouton cliqué disparaît avec elle)
   const cancel = fold ? h('button', { class: 'ghost g-cancel', 'data-key': `${key}:cancel`, text: 'Annuler', onclick: () => { c.value = ''; delete S.drafts[key]; pk.clear(); FIX_OPEN.delete(gateId); openIf(); ok.focus(); } }) : null;
   const kn = knowledgeBox(gateId);
   const el = h('div', { class: `act-g${fold ? ' fold' : ''}` }, h('div', { class: 'q', text: 'Relecture humaine' }),
     fold ? h('div', { class: 'row g-row' }, opts.lead || null, ok, c) : c, pk.el, kn.el,
-    h('div', { class: 'row g-btns' }, fold ? null : ok, fix, cancel, to));
+    h('div', { class: 'row g-btns' }, fold ? null : ok, fix, quick, cancel, to));
   // version courte: la boîte s'ouvre quand tu choisis de corriger (clic, texte déjà tapé, image collée), se referme vide
   function openIf(force) {
     if (!fold) return;
@@ -290,18 +294,19 @@ export function gateUI(gateId, _key, opts = {}) {
   let target; let prId = opts.prId;
   function showTarget(k) {
     target = k.fixTarget; prId = prId || k.prId;
+    quick.hidden = !k.direct; if (k.direct) { quick.title = quickTitle(k.direct); fix.title = `Repasse ensuite par : ${k.direct.skips.join(', ')}, puis revient à toi.`; }
     if (target === undefined) { fill(to); offWhy(fix, ''); return; }   // hub plus ancien: on ne sait pas, la correction part comme avant
     // personne ne la recevrait (aucun agent avant la relecture, ou plus d'essai): la raison du hub, sa première phrase en clair
     if (target === null) { fill(to, h('span', { class: 'muted', text: k.fixWhy ? firstSentence(k.fixWhy) : 'Aucun agent ne peut recevoir de correction.' })); offWhy(fix, k.fixWhy ? cap(k.fixWhy) : NO_TARGET); return; }
-    fill(to, h('span', { class: 'muted', text: 'La correction repart vers : ' }), h('b', { text: target.label || target.stepId, title: target.stepId ? `étape « ${target.stepId} »` : null }));
+    fill(to, h('span', { class: 'muted', text: 'La correction repart vers : ' }), h('b', { text: target.label || target.stepId, title: target.stepId ? `étape « ${target.stepId} »` : null }), k.direct ? h('span', { class: 'muted', text: ` · rapide : ${k.direct.label}, puis toi` }) : null);
     offWhy(fix, '');
   }
   const known = gateKnown(gateId); let last = { ...known, ...('fixTarget' in opts ? { fixTarget: opts.fixTarget } : {}) };
   showTarget(last);
   if (!('fixTarget' in opts) && known.fixTarget === undefined) askGate(gateId).then((g) => { if (el.isConnected || !el.parentNode) { last = gateKnown(gateId); showTarget(last); } }, () => {});
   // pendant l'envoi (attente des captures comprise), « Valider », « Demander une correction » et « Annuler » attendent
-  const lock = (on) => { ok.disabled = on; fix.disabled = on; if (cancel) cancel.disabled = on; c.readOnly = on; };
-  async function decide(decision, btn) {
+  const lock = (on) => { ok.disabled = on; fix.disabled = on; quick.disabled = on; if (cancel) cancel.disabled = on; c.readOnly = on; };
+  async function decide(decision, btn, direct) {
     if (isSending(key)) return;
     const text = c.value.trim();
     if (decision === 'fix' && !text) { toast(pk.items().length ? 'Écris aussi ce qu\'il faut corriger : les images accompagnent ton texte.' : 'Écris ce qu\'il faut corriger.'); openIf(true); c.focus(); return; }
@@ -310,7 +315,7 @@ export function gateUI(gateId, _key, opts = {}) {
       const ids = pk.ids(); const card = cardOf(prId);
       let r;
       const keep = kn.keep();
-      try { r = await api(`/api/gates/${gateId}`, 'POST', withImages({ decision, comment: decision === 'fix' ? text : c.value, ...(keep === false ? { knowledge: false } : {}) }, ids)); }
+      try { r = await api(`/api/gates/${gateId}`, 'POST', withImages({ decision, comment: decision === 'fix' ? text : c.value, ...(direct ? { direct: true } : {}), ...(keep === false ? { knowledge: false } : {}) }, ids)); }
       catch (e) { toast(`Erreur: ${e.message}`); return; }                // refusée: le commentaire et les captures restent
       // décidée: la relecture est finie, son brouillon et ses captures partent
       delete S.drafts[key]; c.value = ''; pk.clear(); FIX_OPEN.delete(gateId);
@@ -321,7 +326,7 @@ export function gateUI(gateId, _key, opts = {}) {
       try { await S.hooks.refresh(); } catch { /* hub injoignable: le bandeau de connexion le dit, le prochain rafraîchissement suivra */ }
     });
   }
-  ok.addEventListener('click', () => decide('ok', ok)); fix.addEventListener('click', () => decide('fix', fix));
+  ok.addEventListener('click', () => decide('ok', ok)); fix.addEventListener('click', () => decide('fix', fix)); quick.addEventListener('click', () => decide('fix', quick, true));
   lockWhileSending(key, lock);
   return el;
 }
