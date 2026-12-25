@@ -124,7 +124,7 @@ Then it does the following:
 
 1. It shows the machine's fingerprint, and you compare it.
 2. It creates a user without rights for the agents.
-3. It installs the hub's own restricted key. That key is stored in `/data/keys` and can only run the hub's scripts.
+3. It installs the hub's own restricted key. That key is stored in `/data/keys` and can only run the hub's scripts, and keep them up to date (as the agents' user, never as root).
 4. It asks you to add the machine's deploy key on GitHub, and to log `claude` in on the machine.
 
 The hub never stores your admin key.
@@ -239,6 +239,8 @@ docker compose up -d --build
 ```
 
 If the new version needs it, the hub upgrades its database when it starts.
+
+The hub then updates its scripts on each machine by itself, with its own SSH key: no password, and agents at work finish normally. « Serveurs » shows « Scripts du hub : à jour ». A machine set up before this feature shows « anciens »: click « Mettre à jour les scripts » and give an administrator account one last time.
 
 The Node base image is pinned. It moves forward when you `git pull`. Debian's security updates are installed when the image is built. Docker reuses the steps it has already built, so to get the newest updates, rebuild from scratch from time to time:
 

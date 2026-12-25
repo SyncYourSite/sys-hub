@@ -130,6 +130,15 @@ case "${cmd:-}" in
     # accès de CETTE machine (de dev) à la VM Docker: clé dédiée, bloc ssh géré, empreinte de la VM (stdin pour config)
     [[ -z "${a1:-}" ]] || bad
     exec "$HUB/bin/docker-client.sh" "${cmd#docker-client-}" ;;
+  scripts-status)
+    # version des scripts du hub, outils et Brains de cette machine (« docker »: une VM Docker)
+    [[ ( -z "${a1:-}" || "$a1" == docker ) && -z "${a2:-}" ]] || bad
+    exec "$HUB/bin/update.sh" status "${a1:-}" ;;
+  scripts-update)
+    # le hub remplace ses propres scripts ici (archive en base64 sur stdin), sans mot de passe ni droits d'administrateur;
+    # interdit par ~/hub/no-update (update.sh)
+    [[ "${a1:-}" =~ ^[0-9a-f]{12}$ && -z "${a2:-}" ]] || bad
+    exec "$HUB/bin/update.sh" apply "$a1" ;;
   health) [[ -z "${a1:-}" || "$a1" == deep ]] || bad
           exec "$HUB/bin/health.sh" "${a1:-}" ;;
   *) echo "commande refusée" >&2; exit 64 ;;

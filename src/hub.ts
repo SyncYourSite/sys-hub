@@ -11,6 +11,7 @@ import { ClaudeLogins } from './claudelogin.ts';
 import { LogStore, LoggingTransport } from './logs.ts';
 import { McpSync } from './mcp.ts';
 import { ProposalService } from './proposals.ts';
+import { MachineScripts } from './selfupdate.ts';
 import { SetupEngine, SshAdmin, LocalAdmin, SshKeyscan, dockerOnly, type Admin, type HostKeys } from './setup.ts';
 import { indexBrains, listRoles, loadNodes, readPipeline, writeJournal } from './brains.ts';
 import { GitHubs } from './github.ts';
@@ -74,7 +75,7 @@ export function loadConfig(file?: string, env = process.env): HubConfig {
 }
 
 export interface Hub {
-  cfg: HubConfig; relays: Relays; db: Db; runs: RunManager; engine: PipelineEngine; previews: PreviewService; bus: EventEmitter; logs: LogStore; transport: Transport; mcp: McpSync; setup: SetupEngine; proposals: ProposalService; logins: ClaudeLogins; vscode: VsCodes; github: GitHubs; ghHub: GitHubAccount; obsidian: Obsidian; plane: Plane; docker: DockerHosts; browsers: Browsers;
+  cfg: HubConfig; relays: Relays; db: Db; runs: RunManager; engine: PipelineEngine; previews: PreviewService; bus: EventEmitter; logs: LogStore; transport: Transport; mcp: McpSync; setup: SetupEngine; scripts: MachineScripts; proposals: ProposalService; logins: ClaudeLogins; vscode: VsCodes; github: GitHubs; ghHub: GitHubAccount; obsidian: Obsidian; plane: Plane; docker: DockerHosts; browsers: Browsers;
   nodes: () => NodeConf[]; ctx: () => ValidationCtx; reload: () => void; start: () => void; stop: () => Promise<void>;
   tasks: TaskBoard; taskDel: TaskRemoval; git: GitView; memory: ProjectMemory; confOf: (project: string) => ProjectConf;
   /** Les workflows qu'un projet peut lancer (les siens et les communs); ownPipelinesOf: les siens seulement (dans son dossier). */
@@ -256,10 +257,20 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   runs.on('run:finished', (r: RunRow) => { try { writeJournal(cfg.brains, r); } catch (e) { log(`journal: ${(e as Error).message}`); } });
   const reload = () => { confCache.clear(); nodes = loadNodes(cfg.brains); for (const n of nodes) db.run('INSERT OR IGNORE INTO nodes(id) VALUES(?)', n.id); indexBrains(db, cfg.brains); mcp.reload(); };
   const localMode = cfg.transport === 'local';
-  const setup = new SetupEngine({
+  // les scripts des machines suivent la version du hub, avec sa clé: plus de mot de passe après une mise à jour
+  const scripts: MachineScripts = new MachineScripts({
+    transport, node: id => nodes.find(n => n.id === id), refresh: id => runs.health(id),
+    health: id => { const x = db.get<{ last_health: string | null }>('SELECT last_health FROM nodes WHERE id=?', id)?.last_health; try { return x ? JSON.parse(x) : null; } catch { return null; } },
+    busy: id => setup.isRunning(id) || !!db.get(`SELECT 1 FROM runs WHERE node_id=? AND state='starting' LIMIT 1`, id),
+    log: (node, level, text) => { logs.add({ source: 'hub', node, level, kind: 'setup', text }); },
+    onChange: id => bus.emit('push', { type: 'node:state', data: id }),
+  });
+  runs.on('node:health', (id: string) => scripts.onHealth(id));
+  const setup: SetupEngine = new SetupEngine({
     db, brains: cfg.brains, data: cfg.data, localMode, nodes: () => nodes, reload,
     clone: (id, name, slug) => runs.clone(id, name, slug), health: (id, deep) => runs.health(id, deep), sync: id => runs.sync(id), setPaused: (id, p) => runs.setPaused(id, p),
     mcpPush: id => mcp.push(id), mcpConfigured: () => mcp.cur.exists && mcp.valid,
+    own: scripts,
     dockerStatus: async id => { const n = nodes.find(x => x.id === id); if (!n) throw new Error('machine inconnue'); const r = await transport.exec(n, 'docker-status'); if (r.code !== 0) throw new Error(r.stderr.trim().split('\n').pop() || 'docker-status'); return JSON.parse(r.stdout.trim().split('\n').pop() || '{}'); },
     admin: opts.admin ?? (localMode ? new LocalAdmin() : new SshAdmin(join(cfg.data, 'known_hosts'))), hostKeys: opts.hostKeys ?? new SshKeyscan(),
     log: (node, level, text) => { logs.add({ source: 'hub', node, level, kind: 'setup', text }); },
@@ -343,7 +354,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
       if (snap && !setup.isRunning(id) && snap.steps.some(s => s.id === 'login' && s.state === 'manual')) setup.run(id, {}).catch(e => log(`installation de ${id} après connexion: ${(e as Error).message}`));
     } });
   return {
-    cfg, relays, db, runs, engine, previews, bus, logs, transport, mcp, setup, proposals, logins, vscode, github, ghHub, obsidian, plane, docker, browsers, nodes: () => nodes, ctx,
+    cfg, relays, db, runs, engine, previews, bus, logs, transport, mcp, setup, scripts, proposals, logins, vscode, github, ghHub, obsidian, plane, docker, browsers, nodes: () => nodes, ctx,
     tasks, taskDel, git, memory: memory!, confOf, publish, pipelinesOf, ownPipelinesOf, forgetConf: (p?: string) => { if (p) confCache.delete(p); else confCache.clear(); },
     observer, debug, reload, uploads,
     start: () => { indexBrains(db, cfg.brains); mcp.reload(); runs.start(); engine.recover(); previews.recover(); debug.recover(); mcp.watch(); docker.start(); if (mcp.cur.exists && mcp.valid) void mcp.pushAll();

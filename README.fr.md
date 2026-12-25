@@ -243,6 +243,8 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 ### Tes machines, installées pour toi
 
 - Un **assistant d'installation** prépare chaque machine en SSH : un utilisateur `agent` dédié, une clé restreinte, les scripts, les outils, les dépôts, les MCP et un contrôle de santé.
+- **Un mot de passe admin une fois, plus jamais ensuite** : une fois la machine installée, le hub y tient ses propres scripts à
+  jour avec sa clé SSH restreinte, tout seul après chaque nouvelle version. « Serveurs » montre où en est chaque machine.
 - Il **s'arrête sur ce qui doit rester humain** : confirmer l'empreinte SSH, ajouter la clé de déploiement, et `claude login` sur la machine.
   Relancé, il reprend où il s'était arrêté.
 - **MCP réglés une fois, appliqués partout** : tu configures tes serveurs MCP sur le hub. Chaque machine les reçoit, garde le dernier mot (`mcp.allow`), et est signalée si elle dérive.
@@ -339,7 +341,7 @@ flowchart TB
 | Principe | Comment |
 |---|---|
 | Aucun identifiant central | Le hub ne stocke ni compte Claude ni clé d'administration. Chaque machine garde son propre login `claude`, fait par toi, et ses propres accès Git. Un mot de passe ou une clé d'admin donnés dans l'assistant restent en mémoire le temps de l'installation. Seule exception, optionnelle : un jeton GitHub à lecture seule pour lister tes dépôts, gardé dans les données du hub (fichier 600), jamais renvoyé à la page ni donné aux machines. |
-| Une clé restreinte par machine | `restrict,command="~/hub/bin/entry.sh"` : pas de shell, pas de redirection de port, seulement des commandes en liste blanche, vérifiées deux fois (hub puis machine). |
+| Une clé restreinte par machine | `restrict,command="~/hub/bin/entry.sh"` : pas de shell, pas de redirection de port, seulement des commandes en liste blanche, vérifiées deux fois (hub puis machine). L'une d'elles remplace les scripts du hub (`scripts-update`) : qui a cette clé peut donc lancer du code avec le compte `agent`, jamais en root. La machine vérifie d'abord l'archive (des scripts seulement, complets et lisibles). Pour l'interdire sur une machine : `touch ~/hub/no-update` dessus ; une mise à jour redemande alors un administrateur. |
 | Le code passe par Git | Les agents travaillent dans des worktrees et commitent. Le hub pousse les branches `hub/*`, et rien n'est copié à la main. |
 | Les agents n'écrivent jamais dans le Brains | Le contexte partagé ne change que par le hub, après une relecture humaine. Les skills trouvés sur internet restent en quarantaine. |
 | API locale durcie | JSON seulement, contrôle d'Origin, jeton optionnel comparé en temps constant, corps limité à 1 Mo, CSP stricte (`default-src 'self'`, sans script ni style inline). Ce que disent les agents est toujours affiché comme du texte. |

@@ -4,12 +4,11 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
 import type { Db } from './db.ts';
 import type { NodeConf } from './types.ts';
 import type { ExecResult } from './transport.ts';
 import { knownHostsOption } from './transport.ts';
-import { installNodeScripts } from './install.ts';
+import { scriptsArchive } from './install.ts';
 import { addNodeToYaml, removeNodeFromYaml, updateNodeInYaml } from './brains.ts';
 import { redact } from './redactor.ts';
 
@@ -22,6 +21,8 @@ import { redact } from './redactor.ts';
 //    une clé privée donnés dans la page, gardés EN MÉMOIRE seulement le temps de l'installation (jamais en base, sur le
 //    disque ou dans les journaux; une clé passe par un fichier temporaire 0600 effacé dès que ssh a fini).
 //  • Le seul secret du hub: une clé SSH dédiée par machine (data/keys/<id>), restreinte côté machine (commande forcée).
+//  • Une machine déjà installée n'a plus besoin de l'admin: par cette clé, le hub y remplace ses propres scripts (compte sans
+//    droits, ~/hub seulement, src/selfupdate.ts). Seul ce qui demande sudo (un paquet manquant) redemande un accès admin.
 //  • Le login `claude` et l'accès Git de chaque machine restent ceux de la machine: le hub ne les voit pas.
 //  • L'empreinte SSH d'une machine inconnue doit être confirmée par un humain avant tout (pas de confiance au premier contact).
 // ─────────────────────────────────────────────────────────────────────────────
@@ -266,9 +267,14 @@ export interface SetupDeps {
   mcpPush: (id: string) => Promise<{ servers: Record<string, string>; env_missing: string[] }>; mcpConfigured: () => boolean;
   /** VM Docker: état de docker par la clé restreinte (« docker-status »). */
   dockerStatus: (id: string) => Promise<any>;
+  /** Une machine déjà installée, par la clé du hub (src/selfupdate.ts): ce qu'elle dit d'elle-même, ses scripts remplacés,
+   *  l'image du navigateur de test d'une VM Docker. Sans lui, tout passe par l'accès administrateur. */
+  own?: { status: (n: NodeConf, docker?: boolean) => Promise<Record<string, string> | null>; update: (id: string) => Promise<string>; view: (id: string) => { state: string }; browserImage: (n: NodeConf) => Promise<ExecResult> };
   admin: Admin; hostKeys: HostKeys; log: (node: string, level: 'info' | 'warn' | 'error', text: string) => void;
   brainsRepo?: string; owners?: string[];
 }
+
+const pick = (x: Record<string, string>, keys: string[]): Record<string, string> => Object.fromEntries(keys.map(k => [k, x[k] ?? 'absent']));
 
 const DOCKER_CLIENT = `if as_agent 'command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1'; then echo client=présent; exit 0; fi
 pre=0; command -v docker >/dev/null 2>&1 && pre=1
@@ -473,7 +479,7 @@ export class SetupEngine extends EventEmitter {
   private facts(id: string): Record<string, any> { try { return JSON.parse(this.row(id, '_facts')?.data ?? '{}'); } catch { return {}; } }
   private setFacts(id: string, f: Record<string, unknown>) { this.d.db.run(`INSERT INTO setup_steps(node_id,step_id,state,detail,output,data,updated_at) VALUES(?,'_facts','ok','','',?,?) ON CONFLICT(node_id,step_id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at`, id, JSON.stringify({ ...this.facts(id), ...f }), Date.now()); }
 
-  snapshot(id: string): { node: string; running: boolean; done: boolean; steps: SetupStepView[]; facts: Record<string, unknown>; admin: ReturnType<SetupEngine['adminInfo']> } | null {
+  snapshot(id: string): { node: string; running: boolean; done: boolean; steps: SetupStepView[]; facts: Record<string, unknown>; admin: ReturnType<SetupEngine['adminInfo']>; own: boolean } | null {
     if (!this.d.nodes().some(n => n.id === id)) return null;
     const steps = STEPS.map(s => {
       const r = this.row(id, s.id);
@@ -481,7 +487,7 @@ export class SetupEngine extends EventEmitter {
       return { id: s.id, title: s.title, state: (r?.state ?? 'pending') as StepState, detail: r?.detail ?? '', output: r?.output ?? '', data, updated_at: r?.updated_at ?? null };
     });
     const f = this.facts(id); delete f.fingerprints;
-    return { node: id, running: this.running.has(id), done: steps.every(s => s.state === 'ok' || s.state === 'skipped'), steps, facts: f, admin: this.adminInfo(id) };
+    return { node: id, running: this.running.has(id), done: steps.every(s => s.state === 'ok' || s.state === 'skipped'), steps, facts: f, admin: this.adminInfo(id), own: this.ownKnown(id) };
   }
 
   // ----- exécution -----
@@ -531,13 +537,25 @@ export class SetupEngine extends EventEmitter {
     const cred = this.adminOf(n.id);
     return this.d.admin.run(n, script, { ...o, agent: this.agentOf(n), ...(cred ? { cred } : {}) });
   }
+  /** Une machine déjà installée, par la clé du hub: aucun mot de passe. null: pas encore installée, scripts trop anciens,
+   *  interdit sur la machine (~/hub/no-update), ou un accès admin vient d'être donné dans la page (il passe devant). */
+  private async own(n: NodeConf, docker = false): Promise<Record<string, string> | null> {
+    if (!this.d.own || this.adminOf(n.id) || (!n.local && !existsSync(this.keyPath(n.id)))) return null;
+    const s = await this.d.own.status(n, docker); return s?.update === 'yes' ? s : null;
+  }
+  /** D'après la dernière santé (pour la page, sans appeler la machine): elle se met à jour avec la clé du hub. */
+  private ownKnown(id: string): boolean { const v = this.d.own?.view(id).state; return v === 'ok' || v === 'late' || v === 'updating' || v === 'failed'; }
+  /** Ce qui manque demande un compte administrateur: la page montre où le donner. */
+  private needAdmin(detail: string, output = ''): StepResult {
+    return { state: 'failed', detail, output, data: { needs: 'admin', instructions: 'Donne un accès administrateur dans « Accès administrateur » (gardé en mémoire le temps de l\'installation, jamais enregistré), puis relance.' } };
+  }
   /** VM Docker: docker + compose utilisables par l'utilisateur sans droits (groupe docker), jq, et le minuteur du nettoyeur. */
   private async dockerTools(node: NodeConf, o: SetupOptions): Promise<StepResult> {
     const agent = this.agentOf(node);
     // « docker version » sans accès au démon échoue ET écrit une ligne vide: grep . en fait un « absent » (sinon une VM
     // où docker est déjà là, mais pas ouvert à cet utilisateur, passait pour prête)
     const probe = `as_agent 'for t in jq; do if command -v $t >/dev/null 2>&1; then echo "$t=$($t --version 2>/dev/null | head -1)"; else echo "$t=absent"; fi; done; echo "docker=$(docker version --format "{{.Server.Version}}" 2>/dev/null | grep . || echo absent)"; echo "compose=$(docker compose version --short 2>/dev/null | grep . || echo absent)"'; if [ -d /run/systemd/system ]; then echo systemd=yes; else echo systemd=no; fi; if systemctl is-enabled syshub-docker-reap.timer >/dev/null 2>&1; then echo timer=yes; else echo timer=no; fi`;
-    let r = await this.adminRun(node, probe); let t = this.kv(r.stdout);
+    const own = await this.own(node, true); let r: ExecResult = own ? { code: 0, stdout: '', stderr: '' } : await this.adminRun(node, probe); let t = own ? pick(own, ['jq', 'docker', 'compose', 'systemd', 'timer']) : this.kv(r.stdout);
     if (o.installPackages && [t.jq, t.docker, t.compose].includes('absent')) {
       // nouveau groupe: les connexions du hub déjà ouvertes ne le verraient jamais (il les garde et les partage), on les ferme
       const inst = await this.adminRun(node, `command -v apt-get >/dev/null 2>&1 || { echo "ERR: apt-get absent (installe Docker Engine, son plugin compose et jq avec le gestionnaire de ta machine)"; exit 4; }
@@ -557,7 +575,7 @@ sudo -n apt-get update -qq && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get
       if (inst.code !== 0 || !/timer=0/.test(inst.stdout)) return { state: 'manual', detail: `Minuteur du nettoyeur non installé : ${(inst.stdout + inst.stderr).trim().split('\n').pop()}`, output: inst.stdout + inst.stderr };
     }
     // image du navigateur de test (Chromium + Playwright MCP): construite maintenant pour que le 1er agent n'attende pas
-    const img = await this.adminRun(node, `as_agent '~/hub/bin/docker-host.sh browser-image'`, { timeoutMs: 1_200_000 });
+    const img = own ? await this.d.own!.browserImage(node) : await this.adminRun(node, `as_agent '~/hub/bin/docker-host.sh browser-image'`, { timeoutMs: 1_200_000 });
     const browser = img.code === 0 ? `image du navigateur de test prête (${img.stdout.trim().split('\n').pop()})` : `image du navigateur de test pas construite (${(img.stderr || img.stdout).trim().split('\n').pop()}) : elle le sera au 1er usage`;
     return { state: 'ok', detail: `Docker ${t.docker} · compose ${t.compose} · nettoyeur chaque minute (systemd) · ${browser}`, data: t };
   }
@@ -587,6 +605,12 @@ sudo -n apt-get update -qq && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get
         };
       }
       case 'reach': {
+        // déjà installée: la clé du hub suffit, aucun mot de passe
+        const own = await this.own(node);
+        if (own) {
+          this.setFacts(id, { os: own.os, agent_exists: true, ...(!node.local && /^\/[A-Za-z0-9._/-]+$/.test(own.home ?? '') ? { agent_home: own.home } : {}) });
+          return { state: 'ok', detail: `clé du hub acceptée par ${node.host ?? 'la machine'} · aucun mot de passe nécessaire`, data: { own: true, os: own.os } };
+        }
         const r = await this.adminRun(node, `echo who=$(id -un); echo os=$(uname -s); if sudo -n true 2>/dev/null; then echo sudo=yes; else echo sudo=no; fi; if id "$AGENT" >/dev/null 2>&1; then echo agent=exists; else echo agent=missing; fi`);
         const cred = this.adminInfo(id); const who = `${cred?.user ?? node.admin_user ?? 'admin'}@${node.host ?? '?'}`;
         if (r.code !== 0) {
@@ -604,6 +628,13 @@ sudo -n apt-get update -qq && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get
       }
       case 'user': {
         const owners = (o.owners ?? this.d.owners ?? []).filter(x => RE.owner.test(x));
+        const own = await this.own(node);
+        if (own) {
+          // la liste des propriétaires protège la machine: la clé du hub ne la change pas
+          const have = (own.owners ?? '').split(/\s+/).filter(Boolean); const more = (o.owners ?? []).filter(x => RE.owner.test(x) && !have.includes(x));
+          if (more.length) return this.needAdmin(`Autoriser ${more.join(', ')} à être cloné sur cette machine demande un accès administrateur (autorisés aujourd'hui : ${have.join(', ') || 'aucun'}).`);
+          return { state: 'ok', detail: `utilisateur ${own.who || agent} déjà en place${have.length ? `, propriétaires GitHub autorisés: ${have.join(', ')}` : ''}` };
+        }
         const script = `
 if ! id "$AGENT" >/dev/null 2>&1; then
   [ "$(uname -s)" = Linux ] || { echo "ERR: crée l'utilisateur $AGENT à la main (macOS: Réglages > Utilisateurs et groupes, compte standard)"; exit 3; }
@@ -622,6 +653,7 @@ echo home="$(as_agent 'echo $HOME')"
       }
       case 'key': {
         if (node.local) return { state: 'skipped', detail: 'machine locale: pas de SSH' };
+        if (await this.own(node)) return { state: 'ok', detail: 'clé du hub déjà en place, avec commande forcée' };
         const home = this.facts(id).agent_home as string | undefined; if (!home) return { state: 'failed', detail: 'dossier personnel de l\'utilisateur inconnu: relance l\'étape « utilisateur »' };
         const key = this.keyPath(id); mkdirSync(dirname(key), { recursive: true, mode: 0o700 });
         if (!existsSync(key)) {
@@ -637,23 +669,18 @@ echo home="$(as_agent 'echo $HOME')"
         return { state: 'ok', detail: 'clé installée avec commande forcée (aucun shell, aucun forwarding)', data: { public_key: pub } };
       }
       case 'scripts': {
-        const tmp = mkdtempSync(join(tmpdir(), 'syshub-scripts-'));
-        try {
-          installNodeScripts(tmp);
-          const files = ['bin', 'scripts', ...['mcp', 'browser', 'sim'].filter(d => existsSync(join(tmp, d)))];
-          const hash = createHash('sha256');
-          for (const f of ['bin/entry.sh', 'bin/run.sh', 'bin/mcp-apply.sh']) if (existsSync(join(tmp, f))) hash.update(readFileSync(join(tmp, f)));
-          writeFileSync(join(tmp, 'VERSION'), hash.digest('hex').slice(0, 12) + '\n');
-          const tar = await new Promise<Buffer>((res, rej) => { const c = spawn('tar', ['-czf', '-', '-C', tmp, ...files, 'VERSION'], { stdio: ['ignore', 'pipe', 'pipe'] }); const b: Buffer[] = []; c.stdout.on('data', d => b.push(d)); c.on('error', rej); c.on('close', code => code === 0 ? res(Buffer.concat(b)) : rej(new Error('tar a échoué'))); });
-          const r = await this.adminRun(node, `as_agent 'mkdir -p ~/hub && tar -xzf - -C ~/hub && chmod +x ~/hub/bin/*.sh ~/hub/scripts/*.sh ~/hub/mcp/*.mjs 2>/dev/null; cat ~/hub/VERSION'`, { stdin: tar });
-          if (r.code !== 0) return { state: 'failed', detail: `copie des scripts: ${r.stderr.trim().split('\n').pop()}`, output: r.stderr };
-          return { state: 'ok', detail: `scripts installés (version ${r.stdout.trim().split('\n').pop()})` };
-        } finally { rmSync(tmp, { recursive: true, force: true }); }
+        if (await this.own(node)) return { state: 'ok', detail: `scripts installés avec la clé du hub, sans mot de passe (version ${await this.d.own!.update(id)})` };
+        const { tgz } = await scriptsArchive();
+        const r = await this.adminRun(node, `as_agent 'mkdir -p ~/hub && tar -xzf - -C ~/hub && chmod +x ~/hub/bin/*.sh ~/hub/scripts/*.sh ~/hub/mcp/*.mjs 2>/dev/null; cat ~/hub/VERSION'`, { stdin: tgz });
+        // 255: ssh n'a pas pu se connecter (pas d'accès donné, ou refusé)
+        if (r.code === 255) return this.needAdmin(`Pas d'accès administrateur à ${adminHint} : il en faut un une dernière fois. Ensuite, le hub mettra ses scripts à jour avec sa clé. ${r.stderr.trim().split('\n').pop() ?? ''}`.trim(), r.stderr);
+        if (r.code !== 0) return { state: 'failed', detail: `copie des scripts: ${r.stderr.trim().split('\n').pop()}`, output: r.stderr };
+        return { state: 'ok', detail: `scripts installés (version ${r.stdout.trim().split('\n').pop()})` };
       }
       case 'tools': {
         if (dockerOnly(node)) return this.dockerTools(node, o);
         const probe = `as_agent 'export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"; for t in git jq curl node claude; do if command -v $t >/dev/null 2>&1; then echo "$t=$($t --version 2>/dev/null | head -1)"; else echo "$t=absent"; fi; done'`;
-        let r = await this.adminRun(node, probe); let t = this.kv(r.stdout);
+        const own = await this.own(node); let r: ExecResult = own ? { code: 0, stdout: '', stderr: '' } : await this.adminRun(node, probe); let t = own ? pick(own, ['git', 'jq', 'curl', 'node', 'claude']) : this.kv(r.stdout);
         if (o.installPackages && ['git', 'jq', 'curl'].some(x => t[x] === 'absent')) {
           const inst = await this.adminRun(node, `command -v apt-get >/dev/null 2>&1 || { echo "ERR: apt-get absent (installe git jq curl avec le gestionnaire de ta machine)"; exit 4; }; sudo -n apt-get install -y git jq curl`, { timeoutMs: 300_000 });
           if (inst.code !== 0) return { state: 'manual', detail: `Installation des paquets impossible: ${(inst.stdout + inst.stderr).trim().split('\n').pop()}`, output: inst.stdout + inst.stderr, data: { instructions: 'Installe git, jq et curl sur la machine, puis relance.' } };
@@ -690,6 +717,7 @@ echo home="$(as_agent 'echo $HOME')"
       case 'brains': {
         if (dockerOnly(node)) return { state: 'skipped', detail: 'VM Docker : sans objet' };
         if (node.local) return { state: 'ok', detail: `Brains partagés: ${node.local.brains_home}` };
+        const own = await this.own(node); if (own && /^[0-9a-f]{4,40}$/.test(own.brains ?? '')) return { state: 'ok', detail: `Brains présents (commit ${own.brains})` };
         const check = await this.adminRun(node, `as_agent '[ -d ~/brains/.git ] && git -C ~/brains rev-parse --short HEAD || echo none'`);
         const head = check.stdout.trim().split('\n').pop();
         if (check.code === 0 && head && head !== 'none') return { state: 'ok', detail: `Brains présents (commit ${head})` };

@@ -106,6 +106,18 @@ export function updateTerms() {
 }
 
 // ---------- Machines ----------
+// où en sont les scripts du hub sur la machine (src/selfupdate.ts): il les met à jour seul, avec sa clé
+const SCRIPTS = { ok: ['ok', 'à jour'], updating: ['', 'mise à jour en cours…'], late: ['wait', 'pas encore à jour'], failed: ['ko', 'pas mis à jour'], old: ['wait', 'anciens'], locked: ['', 'mise à jour interdite sur la machine'] };
+const SCRIPTS_HELP = { late: 'Le hub s\'en occupe tout seul, avec sa clé SSH.', old: 'Une dernière fois avec un accès administrateur. Ensuite, le hub les mettra à jour tout seul, avec sa clé SSH.', locked: 'Le fichier ~/hub/no-update y est présent : il faut un accès administrateur.' };
+function scriptsInfo(n) {
+  const v = n.scripts || {}; const [cls, text] = SCRIPTS[v.state] || ['', 'pas encore vérifiés']; const help = v.state === 'failed' ? v.error : SCRIPTS_HELP[v.state];
+  return h('dd', { 'data-scripts': v.state || 'unknown' }, h('span', { class: `chip ${cls}`, text }), help ? h('span', { class: 'muted', text: ` ${help}` }) : null);
+}
+async function updateScripts(n) {
+  // scripts trop anciens, ou mise à jour interdite: l'assistant d'installation, à l'étape des scripts
+  if (['old', 'locked'].includes(n.scripts.state)) { if (await act(() => api(`/api/setup/${n.id}/reset`, 'POST', { from: 'scripts' }), null)) { delete S.setup[n.id]; openDrawer({ type: 'setup', node: n.id }); } return; }
+  await act(() => api(`/api/nodes/${n.id}/scripts`, 'POST', {}), `Scripts de ${n.id} à jour.`);
+}
 export function renderNodesPage() {
   const setupOf = (id) => (S.setupInfo && S.setupInfo.nodes.find((x) => x.id === id) || {}).snapshot;
   const cards = S.state.nodes.map((n) => {
@@ -118,9 +130,11 @@ export function renderNodesPage() {
         h('dt', { text: 'Sessions' }), h('dd', { text: `${n.running} / ${n.max_parallel}` }), h('dt', { text: 'Machine' }), h('dd', { text: n.host ? `${n.user || '?'}@${n.host}` : 'locale (démo / tests)' }),
         h('dt', { text: 'claude' }), h('dd', { text: `${String(n.claude_version || '?').slice(0, 60)}, login ${n.claude_login && n.claude_login !== 'unknown' ? n.claude_login : 'inconnu'}` }),
         h('dt', { text: 'Santé' }), h('dd', { text: hl.disk_free_gb !== undefined ? `${hl.disk_free_gb} Go libres, charge ${hl.load}, git ${hl.git}, Brains ${hl.brains_commit}` : 'pas encore mesurée' }),
+        h('dt', { text: 'Scripts du hub' }), scriptsInfo(n),
         h('dt', { text: 'Dépôts' }), h('dd', {}, Object.entries(hl.repos || {}).map(([k, v]) => h('span', { class: `chip ${v === 'ok' ? 'ok' : 'ko'}`, text: k })))),
       h('div', { class: 'row' },
         todo || (has && !sn.done) ? h('button', { class: 'primary', 'data-act': 'setup', text: 'Terminer l\'installation', onclick: () => openDrawer({ type: 'setup', node: n.id }) }) : null,
+        ['late', 'failed', 'old', 'locked'].includes(n.scripts?.state) && !todo ? h('button', { class: 'primary', 'data-act': 'scripts', text: 'Mettre à jour les scripts', onclick: () => updateScripts(n) }) : null,
         h('button', { text: 'Vérifier', onclick: () => act(() => api(`/api/nodes/${n.id}/health`, 'POST', {}), 'Santé mise à jour.') }),
         h('button', { text: 'Vérifier le login (usage)', title: 'Lance un claude -p minimal: consomme un peu d\'usage', onclick: () => act(() => api(`/api/nodes/${n.id}/health`, 'POST', { deep: true }), 'Test du login terminé.') }),
         h('button', { text: 'Synchroniser Brains', onclick: () => act(() => api(`/api/nodes/${n.id}/sync`, 'POST', {}), 'Synchronisé.') }),
@@ -134,7 +148,7 @@ export function renderNodesPage() {
   });
   fill($('#main'), h('div', { class: 'page' },
     h('div', { class: 'page-head' }, h('h2', { text: 'Machines' }), h('span', { class: 'grow' }), h('button', { class: 'primary', id: 'add-node', text: 'Ajouter une machine', onclick: () => openDrawer({ type: 'setup' }) })),
-    h('div', { class: 'hint', text: 'Le hub ne stocke aucun compte Claude : chaque machine garde son propre login `claude` et ses accès Git. Il ne garde qu\'une clé SSH restreinte par machine, qui ne sait lancer que des commandes fixes.' }),
+    h('div', { class: 'hint', text: 'Le hub ne stocke aucun compte Claude : chaque machine garde son propre login `claude` et ses accès Git. Il ne garde qu\'une clé SSH restreinte par machine, qui ne sait lancer que des commandes fixes et mettre à jour ses propres scripts : aucun mot de passe à redonner.' }),
     h('div', { class: 'cards' }, cards.length ? cards : h('div', { class: 'empty', text: 'Aucune machine pour l\'instant. Ajoute la première.' }))));
 }
 

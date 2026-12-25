@@ -60,6 +60,10 @@ if [[ "$ver" != absent && "$ver" != *lab-stub* ]]; then
   [[ -n "$auth" ]] || auth='{}'
 fi
 
+# scripts du hub installés ici, et si le hub peut les remplacer lui-même (update.sh, interdit par ~/hub/no-update)
+sv=$(head -c 12 "$HUB/VERSION" 2>/dev/null || true); [[ "$sv" =~ ^[0-9a-f]{12}$ ]] || sv=''
+upd=true; [[ -e "$HUB/no-update" ]] && upd=false
+
 login=unknown
 if [[ "$mode" == deep ]]; then
   if to 90 claude -p "réponds ok" --output-format json >/dev/null 2>&1; then login=ok; else login=ko; fi
@@ -68,7 +72,7 @@ fi
 jq -nc --arg claude "$ver" --arg jq "${jqv:-absent}" --arg git "${gitv:-absent}" \
   --arg disk "${disk:-0}" --arg load "${load:-0}" --arg brains "$brains" --arg login "$login" \
   --arg mcp "$mcp_hash" --arg nodev "$node_v" --argjson repos "$repos" --argjson bases "$bases" \
-  --arg npmv "$npm_v" --arg os "$os" --arg arch "$arch" --arg virt "$virt" --arg hostv "$hostv" --argjson wtl "$wt_list" --argjson auth "$auth" --arg gid "${gid:0:200}" --arg cpus "${cpus:-0}" --arg mem "$mem" --arg wts "${wts:-0}" --argjson automode "$auto" \
+  --arg npmv "$npm_v" --arg os "$os" --arg arch "$arch" --arg virt "$virt" --arg hostv "$hostv" --argjson wtl "$wt_list" --argjson auth "$auth" --arg gid "${gid:0:200}" --arg cpus "${cpus:-0}" --arg mem "$mem" --arg wts "${wts:-0}" --argjson automode "$auto" --arg sv "$sv" --argjson upd "$upd" \
   '{claude_version:$claude, jq:$jq, git:$git, disk_free_gb:($disk|tonumber), load:($load|tonumber? // 0),
     brains_commit:$brains, claude_login:$login, mcp_hash:$mcp, node:$nodev, repos:$repos, bases:$bases,
-    npm:$npmv, os:$os, arch:$arch, virt:$virt, host:$hostv, cpus:($cpus|tonumber? // 0), mem_gb:($mem|tonumber? // 0), workspaces:($wts|tonumber? // 0), wt_ids:$wtl, claude_auth:$auth, git_ident:$gid, auto_mode:$automode}'
+    npm:$npmv, os:$os, arch:$arch, virt:$virt, host:$hostv, cpus:($cpus|tonumber? // 0), mem_gb:($mem|tonumber? // 0), workspaces:($wts|tonumber? // 0), wt_ids:$wtl, claude_auth:$auth, git_ident:$gid, auto_mode:$automode, scripts:$sv, self_update:$upd}'

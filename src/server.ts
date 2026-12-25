@@ -150,6 +150,8 @@ export function createServerFor(hub: Hub): Server {
     for (const p of dirs) { const l = hub.confOf(p).links; if (l.length && !deleter.blocked(p)) out[p] = l; }
     return out;
   };
+  /** Les machines, et où en sont les scripts du hub sur chacune. */
+  const nodeRows = () => runs.nodeRows().map(n => ({ ...n, scripts: hub.scripts.view(String(n.id)) }));
   /** Le projet d'un dépôt: lui-même, ou celui qui le lie (le back d'un front…). */
   const ownerOf = (repo: string) => hub.confOf(repo).exists ? repo : Object.entries(projectLinks()).find(([, l]) => l.some(x => x.name === repo))?.[0] ?? repo;
   /** Projet supprimé (ou en train de l'être): rien ne lui redonne du travail ni ne recrée son dossier (tâche, session,
@@ -222,7 +224,7 @@ export function createServerFor(hub: Hub): Server {
       res.write(': ok\n\n'); clients.add(res); req.on('close', () => clients.delete(res)); return;
     }
     if (m === 'GET' && a === 'state') {
-      return send(res, 200, { nodes: runs.nodeRows(), runs: runs.list(60).map(summary), pipelineRuns: engine.list(), inbox: inbox(), pipelines: listPipelines(cfg.brains), links: projectLinks(), config: { transport: cfg.transport } });
+      return send(res, 200, { nodes: nodeRows(), runs: runs.list(60).map(summary), pipelineRuns: engine.list(), inbox: inbox(), pipelines: listPipelines(cfg.brains), links: projectLinks(), config: { transport: cfg.transport } });
     }
     if (m === 'GET' && a === 'inbox') return send(res, 200, inbox());
     if (m === 'GET' && a === 'uploads' && b && !c) return sendUpload(res, hub.uploads.file(b));
@@ -825,7 +827,7 @@ export function createServerFor(hub: Hub): Server {
     if (m === 'POST' && a === 'gates' && b) { await engine.decideGate(b, String(body.decision ?? ''), String(body.comment ?? ''), body.images, { knowledge: body.knowledge !== false, direct: body.direct === true }); return send(res, 200, { ok: true }); }
     // ---- nœuds ----
     if (a === 'nodes') {
-      if (m === 'GET' && !b) return send(res, 200, runs.nodeRows());
+      if (m === 'GET' && !b) return send(res, 200, nodeRows());
       if (m === 'GET' && b && c === 'audit') {
         const n = hub.nodes().find(x => x.id === b); if (!n) throw new HttpError(404, 'nœud inconnu');
         const r = await hub.transport.exec(n, 'logs 200');
@@ -846,6 +848,8 @@ export function createServerFor(hub: Hub): Server {
         if (!hub.nodes().some(n => n.id === b)) throw new HttpError(404, 'nœud inconnu');
         if (c === 'health') return send(res, 200, await runs.health(b, !!body.deep));
         if (c === 'sync') return send(res, 200, await runs.sync(b));
+        // les scripts du hub sur la machine, remplacés maintenant avec la clé du hub (jamais pendant une installation)
+        if (c === 'scripts') { if (hub.setup.isRunning(b)) throw new HttpError(409, 'installation en cours'); await hub.scripts.update(b); return send(res, 200, hub.scripts.view(b)); }
         if (c === 'pause') { runs.setPaused(b, !!body.paused); return send(res, 200, { ok: true }); }
         if (c === 'clone') {
           if (!body.name || !body.slug) throw bad('name et slug requis');

@@ -791,7 +791,7 @@ export class RunManager extends EventEmitter {
          last_health=?, last_seen=?, last_deep_check=CASE WHEN ? THEN ? ELSE last_deep_check END WHERE id=?`,
         bad ? 'degraded' : 'ok', j.claude_version ?? null, j.claude_login ?? 'unknown', j.claude_login ?? 'unknown',
         JSON.stringify(j), Date.now(), deep ? 1 : 0, Date.now(), nodeId);
-      this.emit('node:state', nodeId);
+      this.emit('node:state', nodeId); if (r.code === 0) this.emit('node:health', nodeId);
       return j;
     } catch (e) {
       this.db.run(`UPDATE nodes SET state='down' WHERE id=?`, nodeId); this.emit('node:state', nodeId); throw e;

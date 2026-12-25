@@ -541,8 +541,10 @@ async function setupPanel(el, d) {
     return o; };
   // ---- accès administrateur: ssh-agent du hub, ou mot de passe / clé privée donnés ici (gardés en mémoire par le hub) ----
   const nodeConf = (S.state.nodes || []).find((n) => n.id === d.node) || {};
-  const reach = snap.steps.find((s) => s.id === 'reach'); const needsAdmin = !!(reach && reach.state === 'failed' && reach.data && reach.data.needs === 'admin');
-  const af = adminForm(d.node); if (!af.method) af.method = snap.admin ? snap.admin.method : needsAdmin ? 'password' : 'agent';
+  const reach = snap.steps.find((s) => s.id === 'reach'); const needsAdmin = snap.steps.some((s) => s.state === 'failed' && s.data && s.data.needs === 'admin');
+  // machine déjà installée: le hub y travaille avec sa clé, l'accès administrateur n'est proposé que sur demande
+  const own = !!snap.own && !needsAdmin && !snap.admin; const oldScripts = nodeConf.scripts?.state === 'old';
+  const af = adminForm(d.node); if (own && !af.asked) af.method = 'agent'; else if (!af.method) af.method = snap.admin ? snap.admin.method : needsAdmin || oldScripts ? 'password' : 'agent';
   const secret = (k, attrs) => { const i = h(attrs.rows ? 'textarea' : 'input', { id: `su-adm-${k}`, autocomplete: 'off', spellcheck: 'false', ...attrs }); i.value = af[k] || ''; i.addEventListener('input', () => { af[k] = i.value; }); return i; };
   const adminBody = () => {
     if (af.method === 'agent') return null;
@@ -570,7 +572,10 @@ async function setupPanel(el, d) {
   };
   const adminBox = () => {
     if (snap.done) return null;
-    const pick = (m, label) => h('button', { type: 'button', role: 'radio', 'aria-checked': String(af.method === m), class: af.method === m ? 'on' : '', 'data-adm': m, text: label, onclick: () => { af.method = m; renderDrawer(); } });
+    const pick = (m, label) => h('button', { type: 'button', role: 'radio', 'aria-checked': String(af.method === m), class: af.method === m ? 'on' : '', 'data-adm': m, text: label, onclick: () => { af.method = m; af.asked = m !== 'agent'; renderDrawer(); } });
+    if (own && af.method === 'agent') return h('div', { class: 'item adm', id: 'su-admin' }, h('b', { text: 'Aucun mot de passe nécessaire' }),
+      h('div', { class: 'hint', text: 'Cette machine accepte déjà la clé SSH du hub : il y installe et met à jour ses scripts tout seul. Un accès administrateur ne sert plus que pour installer un logiciel manquant.' }),
+      h('div', { class: 'row' }, h('button', { id: 'su-adm-open', text: 'Donner un accès administrateur', onclick: () => { af.method = 'password'; af.asked = true; renderDrawer(); } })));
     const kept = snap.admin ? h('div', { class: 'adm-kept', id: 'su-adm-kept' },
       h('span', { class: 'chip ok', text: snap.admin.method === 'password' ? 'Mot de passe en mémoire' : 'Clé en mémoire' }),
       h('span', { class: 'muted', text: ` ${snap.admin.user || nodeConf.admin_user || 'admin'}@${nodeConf.host || '?'}${snap.admin.sudo ? ', avec mot de passe sudo' : ''} · oublié dans ${Math.max(1, Math.round((snap.admin.until - Date.now()) / 60000))} min ou à la fin de l'installation` }),
@@ -588,7 +593,7 @@ async function setupPanel(el, d) {
       h('b', { text: 'Accès administrateur' }),
       h('div', { class: 'hint', text: 'Pour installer, le hub a besoin d\'un compte administrateur une seule fois. Un mot de passe ou une clé donnés ici restent dans la mémoire du hub : jamais enregistrés ni écrits dans les journaux, oubliés à la fin de l\'installation, après 30 min sans servir, ou au redémarrage.' }),
       kept,
-      h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Méthode d\'accès administrateur' }, pick('agent', 'ssh-agent du hub'), pick('password', 'Mot de passe'), pick('key', 'Clé privée')),
+      h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Méthode d\'accès administrateur' }, pick('agent', own ? 'Clé du hub' : 'ssh-agent du hub'), pick('password', 'Mot de passe'), pick('key', 'Clé privée')),
       fields);
   };
   const stepEl = (s) => {
@@ -618,7 +623,7 @@ async function setupPanel(el, d) {
   const hk = snap.steps.find((s) => s.id === 'hostkey'); const fpWait = !snap.done && hk && hk.state !== 'ok' && hk.data && hk.data.fingerprints;
   fill(el, head(`Installation de ${d.node}`, true),
     snap.done ? h('div', { class: 'banner ok', id: 'setup-done', text: 'Machine installée et activée. Les connexions MCP du hub y sont déjà appliquées.' }) : null,
-    h('div', { class: 'note' }, h('b', { text: 'Le hub n\'enregistre aucun compte. ' }), 'L\'administrateur passe par le ssh-agent du hub ou par un accès donné ici (en mémoire seulement), claude se connecte avec ton compte sur la machine, les Brains arrivent par les accès Git de la machine. Le hub ne garde qu\'une clé SSH restreinte à ses commandes fixes.'),
+    h('div', { class: 'note' }, h('b', { text: 'Le hub n\'enregistre aucun compte. ' }), 'L\'administrateur passe par le ssh-agent du hub ou par un accès donné ici (en mémoire seulement), claude se connecte avec ton compte sur la machine, les Brains arrivent par les accès Git de la machine. Le hub ne garde qu\'une clé SSH restreinte à ses commandes fixes : une fois la machine installée, elle lui suffit pour y mettre ses scripts à jour, sans mot de passe.'),
     fpWait ? h('div', { class: 'banner wait next-act', id: 'setup-next' }, h('b', { text: 'À faire maintenant : ' }),
       'vérifie l\'empreinte SSH de la machine, puis clique « Elle correspond ». Tant qu\'elle n\'est pas confirmée, le hub ne se connecte pas et ne crée pas sa clé SSH.',
       h('button', { class: 'primary', text: 'Voir l\'empreinte', onclick: () => el.querySelector('[data-step-id=hostkey]')?.scrollIntoView({ block: 'start', behavior: 'smooth' }) })) : null,

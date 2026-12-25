@@ -124,7 +124,7 @@ Ensuite :
 
 1. Il affiche l'empreinte de la machine, et tu la compares.
 2. Il crée un utilisateur sans droits pour les agents.
-3. Il installe la clé restreinte du hub. Cette clé est gardée dans `/data/keys` et ne sait lancer que les scripts du hub.
+3. Il installe la clé restreinte du hub. Cette clé est gardée dans `/data/keys` et ne sait lancer que les scripts du hub, et les tenir à jour (avec le compte des agents, jamais en root).
 4. Il te demande d'ajouter la clé de déploiement de la machine sur GitHub, et de connecter `claude` sur la machine.
 
 Le hub ne garde jamais ta clé d'admin.
@@ -239,6 +239,8 @@ docker compose up -d --build
 ```
 
 Si la nouvelle version en a besoin, le hub met sa base à jour au démarrage.
+
+Le hub met ensuite ses scripts à jour sur chaque machine, tout seul, avec sa clé SSH : aucun mot de passe, et les agents au travail finissent normalement. « Serveurs » affiche « Scripts du hub : à jour ». Une machine installée avant cette fonction affiche « anciens » : clique sur « Mettre à jour les scripts » et donne un compte administrateur une dernière fois.
 
 L'image de base Node est figée. Elle avance quand tu fais `git pull`. Les correctifs de sécurité de Debian sont installés quand l'image est construite. Docker réutilise les étapes qu'il a déjà construites : pour avoir les correctifs les plus récents, reconstruis de zéro de temps en temps :
 

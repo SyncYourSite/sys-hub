@@ -235,6 +235,8 @@ forced command carries the orders, and a single journal records everything.
 ### Your machines, set up for you
 
 - A **setup wizard** prepares each machine over SSH: a dedicated `agent` user, a restricted key, the node scripts, the tools, the repos, MCP and a health check.
+- **An admin password once, never again**: once a machine is installed, the hub keeps its own scripts up to date there with its
+  restricted SSH key, by itself after each new version. « Serveurs » shows where each machine stands.
 - It **stops on what must stay human**: confirming the SSH fingerprint, adding the deploy key, and `claude login` on the machine.
   Run it again and it resumes where it stopped.
 - **MCP configured once, applied everywhere**: you set your MCP servers on the hub. Each machine receives them, keeps the final say (`mcp.allow`), and is flagged if it drifts.
@@ -327,7 +329,7 @@ flowchart TB
 | Principle | How |
 |---|---|
 | No central credentials | The hub stores no Claude account and no admin key. Each machine keeps its own `claude` login, done by you, and its own Git access. An admin password or key given in the setup wizard stays in memory for the setup only. One optional exception: a read-only GitHub token to list your repositories, kept in the hub's data (mode 600), never sent back to the page or to the machines. |
-| One restricted key per machine | `restrict,command="~/hub/bin/entry.sh"`: no shell, no port forwarding, only whitelisted commands, checked twice (hub, then machine). |
+| One restricted key per machine | `restrict,command="~/hub/bin/entry.sh"`: no shell, no port forwarding, only whitelisted commands, checked twice (hub, then machine). One of them replaces the hub's own scripts (`scripts-update`), so whoever holds this key can run code as the `agent` user, never as root. The machine checks the archive first (script files only, complete, readable). To forbid it on a machine: `touch ~/hub/no-update` there; updates then ask for an administrator again. |
 | Code goes through Git | Agents work in worktrees and commit. The hub pushes `hub/*` branches, and nothing is copied around by hand. |
 | Agents never write the Brains | Shared context changes only through the hub, after a human review. Skills found on the internet stay in quarantine. |
 | Hardened local API | JSON only, Origin check, optional token compared in constant time, 1 MB body limit, strict CSP (`default-src 'self'`, no inline script or style). Agent output is always rendered as text. |
