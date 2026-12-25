@@ -4,7 +4,7 @@
 // Un clic sur une branche ou un commit montre ses changements; « Pousser » envoie une branche sur origin depuis son serveur.
 // Tout passe par les commandes fixes des serveurs (git.sh).
 import { S, h, fill, api, toast, svg, ago, confirmDialog, showModal, labelFor } from './core.js';
-import { icon, projectLinks } from './flow.js';
+import { icon, projectLinks, linkedTo } from './flow.js';
 import { kindOf, GROUPS } from './team.js';
 
 const G = () => (S.git ||= {});
@@ -406,7 +406,8 @@ export function renderGitPanel(el, project, opts = {}) {
   [root, ...linked].map((n) => h('option', { value: n, text: n, selected: n === project }))) : null;
   const bar = h('div', { class: 'gv-bar' }, opts.compact ? null : h('b', { class: 'gv-title', text: 'Git' }), repoSel, filter, h('span', { class: 'grow' }), upd,
     // panneau étroit: « + » seul (cockpit.css), son nom reste lu
-    h('button', { class: 'sm', 'data-key': 'git-branch', 'aria-label': 'Nouvelle branche', title: 'Nouvelle branche depuis la branche de base, poussée sur origin', onclick: () => newBranchDialog(project, again) }, icon('plus', 'xs'), h('span', { class: 'gv-bt', text: 'Branche' })));
+    h('button', { class: 'sm', 'data-key': 'git-branch', 'aria-label': 'Nouvelle branche', title: 'Nouvelle branche depuis la branche de base, poussée sur origin', onclick: () => newBranchDialog(project, again) }, icon('plus', 'xs'), h('span', { class: 'gv-bt', text: 'Branche' })),
+    h('button', { class: 'sm gv-del', 'data-key': 'git-drop', 'aria-label': 'Supprimer des branches', title: 'Supprimer des branches et leurs commits', disabled: !d.branches.some(canDrop), onclick: () => dropDialog(project) }, icon('trash', 'xs')));
   const readAt = d.at || st.at;
   const legend = h('div', { class: 'gv-legend' },
     h('span', { class: 'gv-lg' }, mark(''), 'sur origin'), h('span', { class: 'gv-lg' }, mark('unpushed'), 'pas encore poussé'), h('span', { class: 'gv-lg' }, icon('cloud', 'xs'), 'origin'),
@@ -502,7 +503,8 @@ export async function openDiff(project, b0) {
         const r = await gitAct(`/api/git/${encodeURIComponent(project)}/push`, { branch: b.name, ...node }, (y) => pushedText(b.name, y));
         if (r) { await loadGit(project, true); redraw(project); }
       } }, icon('upload', 'xs'), 'Push'),
-    h('button', { class: 'sm primary', onclick: () => prDialog(project, b) }, icon('pr', 'xs'), 'Pull request'));
+    h('button', { class: 'sm primary', onclick: () => prDialog(project, b) }, icon('pr', 'xs'), 'Pull request'),
+    canDrop(b) ? h('button', { class: 'sm ghost gv-del', 'data-key': 'dv-drop', title: `Supprimer ${b.name} et ses commits`, onclick: () => dropDialog(project, [b.name]) }, icon('trash', 'xs'), 'Supprimer') : null);
   try {
     const d = await api(`/api/git/${encodeURIComponent(project)}/diff?branch=${encodeURIComponent(b.name)}${b.node ? `&node=${encodeURIComponent(b.node)}` : ''}`);
     const add = d.files.reduce((a, f) => a + (f.add || 0), 0); const del = d.files.reduce((a, f) => a + (f.del || 0), 0);
@@ -536,6 +538,97 @@ export function prDialog(project, b, task) {
       if (r) { close(); const all = reposText(r, 'ouverte'); if (all) toast(`Pull requests : ${all}`); else if (r.url) toast(`Pull request ouverte : ${r.url}`); S.hooks.refresh(); }
     } }))));
   title.focus();
+}
+const canDrop = (b) => !b.base && !/^(main|master)$/.test(b.name);
+/** Ce que la suppression d'une branche emporte: son travail pas encore fusionné, ou rien. */
+export function lossText(commits, dirty, merged) {
+  const parts = [commits ? many(commits, 'commit pas encore fusionné', 'commits pas encore fusionnés') : null, dirty ? many(dirty, 'fichier pas commité', 'fichiers pas commités') : null].filter(Boolean);
+  return parts.length ? { bad: true, text: `Tu perds ${parts.join(' et ')}.` } : { bad: false, text: merged ? 'Tout son travail est déjà fusionné : rien ne se perd.' : 'Aucun travail à elle : rien ne se perd.' };
+}
+// par petits paquets: la fenêtre avance, et aucune demande ne dure des minutes
+const DROP_BATCH = 10;
+/** Supprimer des branches du dépôt montré, avec leurs commits. names: déjà choisies (fenêtre d'une branche); sinon on les
+ *  coche. Puis ce que chacune emporterait et celles qui restent (avec la raison), et seulement alors « Supprimer ». */
+export function dropDialog(project, names = null) {
+  const d = (G()[project] && G()[project].data) || { branches: [] };
+  const all = d.branches.filter(canDrop); const sel = new Set(names || []);
+  const st = { step: names ? 'check' : 'pick', done: 0, plan: [], missed: [], res: [], err: '', closed: false };
+  const lock = (b) => ((b.agents || []).length ? 'un agent y travaille' : okName(b.name) ? '' : 'son nom n\'est pas pris en charge par le hub');
+  const linked = (projectLinks()[project] || []).length > 0 || !!linkedTo(project);
+  const title = h('span', { text: names && names.length === 1 ? 'Supprimer cette branche ?' : 'Supprimer des branches' });
+  const body = h('div', { class: 'pdel-body' }); const foot = h('div', { class: 'row end pdel-foot' }); const live = h('div', { class: 'sr-only', 'aria-live': 'polite' });
+  const close = showModal(h('div', { class: 'modal-card pdel bdrop' }, h('h3', {}, h('span', { class: 'pdel-ic', 'aria-hidden': 'true' }, icon('trash', 'xs')), title), body, live, foot), () => { st.closed = true; });
+  const cancel = (text = 'Annuler') => h('button', { id: 'confirm-cancel', text, onclick: () => close() });
+  const wait = (text) => { fill(body, h('div', { class: 'pdel-load' }, h('span', { class: 'pdel-spin', 'aria-hidden': 'true' }), text)); live.textContent = text; };
+  const say = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+  const line = (b, sub, bad, link) => h('li', {}, icon('branch', 'xs'), h('div', { class: 'pdel-li' }, h('span', { class: 'tdel-br', text: b.branch }), h('span', { class: `pdel-sub${bad ? ' bad' : ''}` }, sub, link ? h('a', { href: link, target: '_blank', rel: 'noopener noreferrer', text: ' Voir la pull request' }) : null)));
+  const kept = (list) => (list.length ? h('section', { class: 'pdel-sec keep' }, h('h4', { text: list.length > 1 ? 'Branches gardées' : 'Branche gardée' }),
+    h('ul', { class: 'pdel-list' }, list.map((b) => line(b, `${say(b.why || 'pas supprimée')}.`, false, ['open', 'target'].includes(b.pr) ? b.url : null)))) : null);
+
+  // 1. cocher les branches (rien n'est redessiné en cochant: la liste garde son défilement et le focus)
+  function pick() {
+    st.step = 'pick'; const rows = []; const next = h('button', { id: 'bdrop-next', class: 'primary', onclick: () => check() });
+    const free = () => rows.filter((r) => !r.el.hidden && !r.box.disabled);
+    const every = h('input', { type: 'checkbox', id: 'bdrop-all', onchange: (e) => { for (const r of free()) { r.box.checked = e.target.checked; if (r.box.checked) sel.add(r.b.name); else sel.delete(r.b.name); } count(); } });
+    const count = () => { const f = free(); every.checked = f.length > 0 && f.every((r) => r.box.checked); every.indeterminate = !every.checked && f.some((r) => r.box.checked); every.disabled = !f.length;
+      next.disabled = !sel.size; next.textContent = sel.size ? `Continuer (${sel.size})` : 'Continuer'; };
+    for (const b of all) {
+      const why = lock(b); if (why) sel.delete(b.name);
+      const box = h('input', { type: 'checkbox', checked: sel.has(b.name) || null, disabled: !!why, 'data-branch': b.name, onchange: (e) => { if (e.target.checked) sel.add(b.name); else sel.delete(b.name); count(); } });
+      const sub = [b.task ? `${b.task.key} · ${b.task.title}` : null, b.remote ? 'sur origin' : `seulement sur ${srvOf(b, d)}`, b.ahead ? many(b.ahead, 'commit pas poussé', 'commits pas poussés') : null, b.at ? `il y a ${ago(b.at)}` : null, why || null].filter(Boolean).join(' · ');
+      rows.push({ b, box, el: h('label', { class: `bdrop-row${why ? ' off' : ''}` }, box, h('span', { class: 'pdel-li' }, h('span', { class: 'tdel-br', text: b.name }), h('span', { class: 'pdel-sub', text: sub }))) });
+    }
+    const none = h('div', { class: 'hint', hidden: true, text: 'Aucune branche à ce nom.' });
+    const find = all.length > 8 ? h('input', { type: 'search', id: 'bdrop-find', placeholder: 'Chercher une branche…', 'aria-label': 'Chercher une branche', oninput: (e) => { const q = e.target.value.trim().toLowerCase(); for (const r of rows) r.el.hidden = !!q && !`${r.b.name} ${r.b.task ? `${r.b.task.key} ${r.b.task.title}` : ''}`.toLowerCase().includes(q); none.hidden = rows.some((r) => !r.el.hidden); count(); } }) : null;
+    fill(body, h('p', { class: 'pdel-lead', text: `Coche les branches à supprimer${linked ? ` dans ${project}` : ''}. Tu verras ce que tu perds avant de confirmer.` }), find,
+      h('label', { class: 'bdrop-all' }, every, 'Tout cocher'), h('div', { class: 'bdrop-list', role: 'group', 'aria-label': 'Branches' }, rows.map((r) => r.el), none));
+    fill(foot, cancel(), next); count(); (find || (free()[0] && free()[0].box) || foot.firstChild).focus();
+  }
+  // 2. ce que chacune emporterait, lu sur les serveurs, origin et GitHub
+  async function check() {
+    const list = [...sel]; Object.assign(st, { step: 'check', done: 0, plan: [], missed: [], err: '' }); fill(foot, cancel()); foot.firstChild.focus();
+    try {
+      for (let i = 0; i < list.length; i += DROP_BATCH) {
+        wait(`Je regarde ce que ${list.length > 1 ? `ces ${list.length} branches contiennent` : 'cette branche contient'}…${i ? ` ${i} sur ${list.length}` : ''}`);
+        const r = await api(`/api/git/${encodeURIComponent(project)}/drop-check`, 'POST', { branches: list.slice(i, i + DROP_BATCH) }); if (st.closed) return;
+        st.plan.push(...r.branches); st.missed = [...new Set([...st.missed, ...r.missed])];
+      }
+    } catch (e) { st.err = e.message; }
+    if (!st.closed) review();
+  }
+  function review() {
+    const back = names ? null : h('button', { class: 'ghost', id: 'bdrop-back', text: 'Retour', onclick: () => pick() });
+    if (st.err) { fill(body, h('div', { class: 'pdel-err' }, h('b', { text: 'Pas vérifié : ' }), `${st.err}. Rien n'est supprimé.`)); live.textContent = st.err; fill(foot, back, cancel('Fermer')); foot.lastChild.focus(); return; }
+    const go = st.plan.filter((b) => !b.why); const stay = st.plan.filter((b) => b.why);
+    const own = [...new Set(go.flatMap((b) => b.tasks))];
+    fill(body, go.length ? h('p', { class: 'pdel-lead', text: `${go.length > 1 ? 'Ces branches partent' : 'Cette branche part'} pour de bon${linked ? ` de ${project}` : ''}, sur origin et sur les serveurs, avec ${go.length > 1 ? 'leurs' : 'ses'} commits.` }) : h('p', { class: 'pdel-lead', text: 'Rien à supprimer.' }),
+      go.length ? h('section', { class: 'pdel-sec gone' }, h('h4', { text: go.length > 1 ? `À supprimer (${go.length})` : 'À supprimer' }),
+        h('ul', { class: 'pdel-list' }, go.map((b) => { const l = lossText(b.commits, b.dirty, b.pr === 'merged'); return line(b, l.text, l.bad); }))) : null,
+      kept(stay),
+      own.length ? h('p', { class: 'pdel-lead', text: `${own.join(', ')} ${own.length > 1 ? 'restent dans le tableau, sans leur branche' : 'reste dans le tableau, sans sa branche'}.` }) : null,
+      go.length && st.missed.length ? h('p', { class: 'pdel-lead', text: `${st.missed.join(', ')} ne répond pas : une copie peut y rester.` }) : null);
+    live.textContent = go.length ? `${many(go.length, 'branche à supprimer', 'branches à supprimer')}` : 'Rien à supprimer';
+    fill(foot, back, cancel(go.length ? 'Annuler' : 'Fermer'), go.length ? h('button', { id: 'confirm-ok', class: 'primary danger solid', onclick: () => drop(go.map((b) => b.branch)) }, icon('trash', 'xs'), go.length > 1 ? `Supprimer ${go.length} branches` : 'Supprimer') : null);
+    foot.querySelector('#confirm-cancel').focus();
+  }
+  // 3. la suppression, revérifiée par le hub; une branche retenue entre-temps reste, avec la raison
+  async function drop(list) {
+    st.res = []; let err = ''; fill(foot, cancel('Fermer')); foot.firstChild.focus();
+    try {
+      for (let i = 0; i < list.length; i += DROP_BATCH) {
+        if (!st.closed) wait(`Suppression…${list.length > 1 ? ` ${i} sur ${list.length}` : ''}`);
+        st.res.push(...(await api(`/api/git/${encodeURIComponent(project)}/drop`, 'POST', { branches: list.slice(i, i + DROP_BATCH) })).branches);
+      }
+    } catch (e) { err = e.message; }
+    const gone = st.res.filter((b) => b.deleted); const stay = st.res.filter((b) => !b.deleted); const left = [...new Set(gone.flatMap((b) => b.left))];
+    const text = [gone.length === 1 ? `Branche ${gone[0].branch} supprimée.` : gone.length ? `${gone.length} branches supprimées.` : '', left.length ? `Une copie peut rester sur ${left.join(', ')}.` : '', err ? `Erreur : ${err}` : stay.length ? `${many(stay.length, 'branche gardée', 'branches gardées')} : ${stay[0].why}.` : ''].filter(Boolean).join(' ');
+    if (st.closed || (!err && !stay.length)) { toast(text); close(); }
+    else {
+      fill(body, gone.length ? h('p', { class: 'pdel-lead', text: gone.length > 1 ? `${gone.length} branches supprimées.` : `Branche ${gone[0].branch} supprimée.` }) : null, err ? h('div', { class: 'pdel-err' }, h('b', { text: 'Arrêté : ' }), err) : null, kept(stay)); live.textContent = text;
+    }
+    if (gone.length) { if (gone.some((b) => b.branch === (S.gitSel || {})[project])) delete S.gitSel[project]; await loadGit(project, true); redraw(project); S.hooks.refresh(); }
+  }
+  if (names) check(); else pick();
 }
 export function newBranchDialog(project, after, task) {
   const slug = task ? `feat/${task.key.toLowerCase()}-${task.title.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40)}` : 'feat/';

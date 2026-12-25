@@ -150,6 +150,8 @@ export function createServerFor(hub: Hub): Server {
     for (const p of dirs) { const l = hub.confOf(p).links; if (l.length && !deleter.blocked(p)) out[p] = l; }
     return out;
   };
+  /** Le projet d'un dépôt: lui-même, ou celui qui le lie (le back d'un front…). */
+  const ownerOf = (repo: string) => hub.confOf(repo).exists ? repo : Object.entries(projectLinks()).find(([, l]) => l.some(x => x.name === repo))?.[0] ?? repo;
   /** Projet supprimé (ou en train de l'être): rien ne lui redonne du travail ni ne recrée son dossier (tâche, session,
    *  workflow, proposition). 409 avec la raison; « Ajouter un projet » le rend de nouveau utilisable. */
   const notRemoved = (p: unknown) => { const why = deleter.refusal(String(p ?? '')); if (why) throw new HttpError(409, why); };
@@ -582,11 +584,14 @@ export function createServerFor(hub: Hub): Server {
         // node (facultatif): le serveur qui a la copie locale de la branche, tel que l'arbre le montre (plusieurs serveurs DEV)
         if (m === 'GET' && c === 'diff') { const br = String(url.searchParams.get('branch') ?? ''); return send(res, 200, await hub.git.diff(b, br, url.searchParams.get('node') || workspaceOf(b, null, br)?.run.node_id)); }
         if (m === 'POST' && c === 'branch') return send(res, 200, await hub.git.createBranch(b, String(body.name ?? '')));
+        // supprimer des branches choisies: d'abord ce que chacune emporterait (lecture seule), puis la suppression, revérifiée
+        if (m === 'POST' && c === 'drop-check') return send(res, 200, await hub.taskDel.checkBranches(b, body.branches, ownerOf(b)));
+        if (m === 'POST' && c === 'drop') return send(res, 200, await hub.taskDel.removeBranches(b, body.branches, ownerOf(b)));
         // poussée depuis le serveur où la branche a été travaillée (comme le diff: ses commits y sont), sinon la référence
         if (m === 'POST' && c === 'push') { const br = String(body.branch ?? ''); return send(res, 200, await hub.git.push(b, br, (typeof body.node === 'string' && body.node) || workspaceOf(b, null, br)?.run.node_id)); }
         if (m === 'POST' && c === 'pr') {
           // dépôt lié d'un projet (le back d'un front…): la branche de base réglée par ce projet, et ses tâches
-          const owner = hub.confOf(b).exists ? b : Object.entries(projectLinks()).find(([, l]) => l.some(x => x.name === b))?.[0] ?? b;
+          const owner = ownerOf(b);
           const br = String(body.branch ?? ''); const r = await hub.git.pr(b, br, redact(String(body.title ?? '')), redact(String(body.body ?? '')), null, owner);
           // la tâche liée à la branche passe « À relire », comme depuis la tâche (la fenêtre de la branche l'annonce aussi)
           const t = hub.tasks.byBranch(owner).get(br) ?? (owner !== b ? hub.tasks.byBranch(b).get(br) : undefined);

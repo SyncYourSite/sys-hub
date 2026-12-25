@@ -301,6 +301,15 @@ export class TaskBoard extends EventEmitter {
   /** « Créer la branche »: elle est à cette tâche (une branche seulement choisie ne l'est pas). */
   madeBranch(id: string, branch: string) { this.need(id); this.touch(id, { branch, own_branch: branch }); }
 
+  /** Une branche supprimée depuis le panneau Git, dans ce dépôt: les tâches du projet qui l'avaient restent, sans elle (partie
+   *  d'un dépôt lié seulement: elles la gardent dans les autres). Le dernier commit reste noté, pour la retrouver. */
+  branchGone(project: string, branch: string, repo: string, sha: string | null) {
+    for (const r of this.db.all<Row>('SELECT * FROM tasks WHERE project=? AND deleted_at IS NULL AND (branch=? OR own_branch=?)', project, branch, branch)) {
+      this.event(r.id, 'branch', `Branche ${branch} supprimée${repo === project ? '' : ` (${repo})`}${sha ? `, dernier commit ${sha}` : ''}`, 'toi');
+      this.touch(r.id, repo === project ? { branch: r.branch === branch ? null : r.branch, own_branch: r.own_branch === branch ? null : r.own_branch } : { branch: r.branch });
+    }
+  }
+
   /** Les branches que cette tâche a fait créer (ses lancements, ceux de l'équipe, « Créer la branche ») et les lancements qui
    *  sont à elle. À lire avant remove(), qui efface les liens vers les lancements. */
   owned(id: string): { ids: string[]; runs: string[]; branches: string[]; foreign: string[] } {

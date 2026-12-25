@@ -328,6 +328,33 @@ describe('arbre Git du cockpit (Playwright + Chrome, deux serveurs DEV)', { skip
     await waitFor(async () => (await tips()).more === '+2', 10_000, 'rétabli: de nouveau une étiquette et « +2 »');
     assert.deepEqual(errors, []);
   });
+
+  it('supprimer des branches: cochées dans le panneau (ce qu\'on perd, puis confirmer), ou depuis la fenêtre d\'une branche', async () => {
+    const origin = t.sb.origin('demo'); await page.goto(base); await page.waitForSelector('#ck-git-body .gv-row', { timeout: 30_000 }); const win = page.locator('#modal .bdrop'); const box = (b: string) => win.locator(`input[data-branch="${b}"]`);
+    const said = (re: RegExp, what: string) => waitFor(async () => re.test((await page.locator('#toast').textContent()) ?? ''), 15_000, what);
+    await page.click('#ck-git-body [data-key="git-drop"]'); await win.waitFor(); assert.equal(await box('main').count(), 0, 'la base n\'est pas proposée'); assert.equal(await page.locator('#bdrop-next').isDisabled(), true);
+    await box('feat/contact').check(); await box('feat/menu').check(); assert.equal(await page.locator('#bdrop-next').textContent(), 'Continuer (2)'); await page.locator('.bdrop').screenshot({ path: join(SHOTS, 'gitdrop-1-choix.png') });
+    await page.click('#bdrop-next'); await win.locator('.pdel-sec.gone').waitFor({ timeout: 20_000 }); const txt = (await win.textContent()) ?? '';
+    assert.match(txt, /feat\/contact\s*Aucun travail à elle : rien ne se perd\./); assert.match(txt, /feat\/menu\s*Tu perds 2 commits pas encore fusionnés\./); await page.locator('.bdrop').screenshot({ path: join(SHOTS, 'gitdrop-2-perte.png') });
+    // « Retour » garde le choix; Échap ne supprime rien
+    await page.click('#bdrop-back'); assert.equal(await box('feat/menu').isChecked(), true); await page.keyboard.press('Escape'); assert.ok(branchExists(origin, 'feat/menu') && branchExists(origin, 'feat/contact'));
+    await page.click('#ck-git-body [data-key="git-drop"]'); await box('feat/contact').check(); await box('feat/menu').check(); await page.click('#bdrop-next'); await page.click('#confirm-ok', { timeout: 20_000 });
+    await said(/^2 branches supprimées\.$/, 'message'); assert.ok(!branchExists(origin, 'feat/menu') && !branchExists(origin, 'feat/contact') && branchExists(origin, 'main'));
+    await waitFor(async () => !(await rows()).some(r => r.refs.some(x => x.includes('feat/menu'))), 15_000, 'parties de l\'arbre');
+    // une seule, depuis sa fenêtre
+    await page.click('#ck-git-body button.gv-ref[data-branch="fix/typo"]'); await page.click('#modal [data-key="dv-drop"]'); await win.locator('.pdel-sec.gone').waitFor({ timeout: 20_000 }); assert.match((await win.textContent()) ?? '', /Supprimer cette branche \?.*Tu perds 1 commit pas encore fusionné\./s);
+    await page.click('#confirm-ok'); await said(/^Branche fix\/typo supprimée\.$/, 'message, une seule'); assert.ok(!branchExists(origin, 'fix/typo')); assert.deepEqual(errors, []);
+  });
+  it('supprimer des branches, sur téléphone: un nom long prend sa hauteur, jamais par-dessus la ligne voisine', async () => {
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 800 }, hasTouch: true, isMobile: true });
+    try {
+      const p = await ctx.newPage(); await p.goto(base); await p.waitForFunction(() => !!(window as unknown as { __hub?: unknown }).__hub);
+      await p.evaluate(async ({ d, mods }) => { const [core, gv] = await Promise.all(mods.map(m => import(m))); core.S.git.synth = { data: d, at: Date.now(), error: null }; gv.dropDialog('synth'); }, { d: synth(20), mods: ['/core.js', '/gitview.js'] });
+      await p.locator(`.bdrop input[data-branch="${LONG}"]`).waitFor();
+      const r = await p.evaluate(() => [...document.querySelectorAll('.bdrop-row')].map(x => ({ h: x.clientHeight, need: x.scrollHeight, text: x.querySelector('.pdel-li')!.getBoundingClientRect().height })));
+      assert.ok(r.length > 20, `${r.length} lignes`); assert.deepEqual(r.filter(x => x.need > x.h + 1 || x.text > x.h), []); assert.ok(r.every(x => x.h >= 44), 'assez haut pour le doigt');
+    } finally { await ctx.close(); }
+  });
 });
 
 // La même branche sur deux serveurs à deux commits différents (chaque copie montrée, poussée de son serveur), et les

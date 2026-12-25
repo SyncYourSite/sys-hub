@@ -254,6 +254,11 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
   commits pas encore fusionnés). Son workflow et ses agents s'arrêtent, puis ses branches partent, sur origin et sur chaque
   machine, sauf si autre chose en a besoin : une autre tâche ou un autre workflow, une pull request ouverte, le mode debug, une
   branche de base. Une branche que le hub n'a pas créée reste.
+- **Supprimer des branches depuis le panneau Git** : la corbeille du panneau permet d'en cocher plusieurs ; la fenêtre d'une
+  branche a le même bouton. Tu vois d'abord les commits que chacune perdrait. Elles partent d'origin et des machines, avec
+  leurs espaces de travail d'agents, et leurs tâches restent au tableau. Une branche reste, avec la raison, quand un workflow
+  ou une session s'en sert encore, quand c'est une branche de base, ou quand une pull request est ouverte depuis elle ou vers
+  elle.
 - **Supprimer un projet, sans risque** : le hub liste ce qui part (tâches, workflows, réglages, mémoire, applications
   hébergées, copies sur les serveurs) et te prévient des branches pas encore poussées, serveur par serveur. Tu tapes le
   nom du projet pour confirmer. Le dépôt GitHub n'est jamais touché, et les Brains gardent l'historique.

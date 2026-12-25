@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { Db } from './db.ts';
@@ -319,7 +319,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   });
   const git = new GitView({ transport, nodes: () => nodes, db, devServers: p => confOf(p).dev.servers, baseOf: (p, r) => baseOfRepo(confIf(p), r),
     log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'git', text }); } });
-  const taskDel = new TaskRemoval({ db, tasks, engine, runs, git, confOf, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'tasks', text }); } });
+  const taskDel = new TaskRemoval({ db, tasks, engine, runs, git, confOf, projects: () => { try { return readdirSync(join(cfg.brains, 'projects')).filter(d => PROJECT_RE.test(d)); } catch { return []; } }, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'tasks', text }); } });
   const docker = new DockerHosts({ db, transport, nodes: () => nodes, data: cfg.data,
     log: (text, level) => { logs.add({ source: 'hub', node: null, level: level ?? 'info', kind: 'docker', text }); }, onChange: () => bus.emit('push', { type: 'docker', data: null }),
     installClient: id => setup.dockerClient(id), onLive: (host, data) => bus.emit('push', { type: 'docker-live', data: { host, ...data } }) });

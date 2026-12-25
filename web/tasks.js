@@ -9,7 +9,7 @@
 import { S, $, h, fill, api, toast, act, confirmDialog, showModal, typing, token, imagePicker, uploadImage, thumbs, openLightbox } from './core.js';
 import { icon, order, explainStuck, pipesOf, isCommon, FAST_TIP, MODELS, EFFORTS, tuneName } from './flow.js';
 import { teamModel, activityOf, GROUPS, confOf, knownRuns } from './team.js';
-import { openDiff, newBranchDialog, prDialog, commitDialog, loadGit, reposText, loadBranches, baseSelect } from './gitview.js';
+import { openDiff, newBranchDialog, prDialog, commitDialog, loadGit, reposText, loadBranches, baseSelect, lossText } from './gitview.js';
 import { quickTitle } from './blocks.js';
 import { shotButton, shotImg } from './observer.js';
 
@@ -549,11 +549,7 @@ export function deleteTask(t) {
   const label = () => fill(go, icon('trash', 'xs'), st.busy ? 'Suppression…' : active() ? 'Arrêter et supprimer' : 'Supprimer');
   const sum = (b, k) => b.repos.reduce((n, r) => n + (Number(r[k]) || 0), 0);
   /** Ce qu'une branche emporte: son travail pas encore fusionné, ou rien. */
-  const loss = (b) => {
-    const c = sum(b, 'commits'); const d = sum(b, 'dirty');
-    const parts = [c ? plural(c, 'commit pas encore fusionné', 'commits pas encore fusionnés') : null, d ? plural(d, 'fichier pas commité', 'fichiers pas commités') : null].filter(Boolean);
-    return parts.length ? { bad: true, text: `Tu perds ${parts.join(' et ')}.` } : { bad: false, text: b.repos.some((r) => r.pr === 'merged') ? 'Tout son travail est déjà fusionné : rien ne se perd.' : 'Aucun travail à elle : rien ne se perd.' };
-  };
+  const loss = (b) => lossText(sum(b, 'commits'), sum(b, 'dirty'), b.repos.some((r) => r.pr === 'merged'));
   const row = (ic, b, sub, bad) => h('li', {}, icon(ic, 'xs'), h('div', { class: 'pdel-li' }, h('span', { class: 'tdel-br', text: b.branch }), h('span', { class: `pdel-sub${bad ? ' bad' : ''}` }, sub)));
   function branchPart() {
     if (!st.plan && !st.err) return h('div', { class: 'pdel-load' }, h('span', { class: 'pdel-spin', 'aria-hidden': 'true' }), 'Je regarde ce que contient sa branche…');
@@ -861,7 +857,7 @@ function currentStep(snap) {
   if (snap.state === 'stuck' && snap.stuckStep) { const s = all.find((x) => x.id === snap.stuckStep); if (s) return s; }
   return all.find((s) => ['wait'].includes(STEP_CLS[s.state])) || all.find((s) => STEP_CLS[s.state] === 'run') || (snap.state === 'stuck' ? all.find((s) => STEP_CLS[s.state] === 'bad') : null) || null;
 }
-const EV_KIND = { status: 'pulse', launched: 'play', review: 'eye', fix: 'refresh', validated: 'check', done: 'check', cancelled: 'stop', stuck: 'x', pr: 'pr', sync: 'merge', model: 'cpu', effort: 'brain' };
+const EV_KIND = { status: 'pulse', launched: 'play', review: 'eye', fix: 'refresh', validated: 'check', done: 'check', cancelled: 'stop', stuck: 'x', pr: 'pr', sync: 'merge', model: 'cpu', effort: 'brain', branch: 'branch' };
 const EV_ICON = [[/^statut/i, 'pulse'], [/correction/i, 'refresh'], [/valid/i, 'check'], [/bloqu|échec|erreur/i, 'x'], [/annul|arrêt/i, 'stop'], [/relanc|lanc/i, 'play'], [/relecture/i, 'eye'], [/termin|fini|livr/i, 'check'], [/pièce|image/i, 'paperclip']];
 
 export async function taskPanel(el, d, head) {

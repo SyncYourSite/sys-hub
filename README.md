@@ -244,6 +244,10 @@ forced command carries the orders, and a single journal records everything.
 - **Delete a task with its branch**: the bin on a card or on the task page. The window first says what is lost (commits not
   merged yet). Its workflow and agents stop, then its branches go, on the remote and on every machine, unless something else
   needs them: another task or workflow, an open pull request, debug mode, a base branch. A branch the hub did not create stays.
+- **Delete branches from the Git panel**: the bin in the panel lets you tick several branches; a branch's own window has the
+  same button. You first see the commits each one would lose. They go on the remote and on the machines, with their agent
+  workspaces, and their tasks stay on the board. A branch stays, with the reason, when a workflow or a session still uses it,
+  when it is a base branch, or when a pull request is open from it or into it.
 - **Delete a project, safely**: the hub lists what goes (tasks, workflows, settings, memory, hosted apps, the copies on
   the servers) and warns about branches that are not pushed yet, server by server. You type the project's name to
   confirm. The GitHub repository is never touched, and the Brains keep the history.

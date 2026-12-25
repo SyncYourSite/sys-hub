@@ -5,8 +5,10 @@
 //   - une autre tâche, un autre workflow, une autre session ou le mode debug s'en sert, ou elle sert de branche de base;
 //   - une pull request ouverte part d'elle ou la vise, ou GitHub ne répond pas;
 //   - elle est ouverte ailleurs que dans un espace de travail d'agent sur une machine.
+// Le panneau Git supprime aussi des branches choisies une à une (checkBranches, removeBranches), dans le dépôt montré: mêmes
+// protections, mais une tâche au repos ne retient pas la sienne (elle reste, sans branche).
 import type { Db } from './db.ts';
-import type { GitView, DropCheck, DropInfo } from './gitview.ts';
+import { okBranch, type GitView, type DropCheck, type DropInfo } from './gitview.ts';
 import type { PipelineEngine } from './pipeline.ts';
 import type { RunManager } from './runs.ts';
 import { keyPrefix, type TaskBoard } from './tasks.ts';
@@ -14,6 +16,8 @@ import { PROJECT_RE, baseOfRepo, type ProjectConf } from './projectconf.ts';
 
 export interface TaskRemovalOpts {
   db: Db; tasks: TaskBoard; engine: PipelineEngine; runs: RunManager; git: GitView; confOf: (project: string) => ProjectConf;
+  /** Tous les projets des Brains, aussi ceux sans tâche: aucune de leurs branches de base ne part. */
+  projects?: () => string[];
   log: (m: string) => void;
   /** Temps laissé aux agents pour s'arrêter avant de toucher à leurs branches. */
   stopMs?: number;
@@ -23,6 +27,8 @@ export interface BranchPlan { branch: string; why: string | null; repos: (DropIn
 export interface RemovalPlan { state: string | null; working: number; branches: BranchPlan[]; missed: string[]; error: string | null }
 /** Ce qu'est devenue une branche. left: machines où une copie reste. */
 export interface BranchResult { branch: string; deleted: boolean; why: string | null; left: string[] }
+/** Une branche choisie dans le panneau Git: ce qu'elle emporterait, les tâches dont c'est la branche, ce qui la retient. */
+export type PickedBranch = DropInfo & { tasks: string[] };
 
 const LIVE = `('pending','starting','running','waiting_human')`;
 // liste vide: « IN () », que SQLite accepte (« NOT IN (NULL) » ne garderait aucune ligne)
@@ -56,13 +62,77 @@ export class TaskRemoval {
       if (shared(p.repo)) return p.branch === branch ? `un autre workflow (${p.pipeline ?? '?'}) s'en sert` : `c'est la branche de base d'un autre workflow (${p.pipeline ?? '?'})`;
     for (const r of this.db.all<{ repo: string | null }>(`SELECT repo FROM runs WHERE branch=? AND state IN ${LIVE} AND (pipeline_run_id IS NULL OR pipeline_run_id NOT IN (${marks(own.runs)}))`, branch, ...own.runs))
       if (shared(r.repo)) return 'une autre session y travaille encore';
+    return this.pinned(branch, repos, shared);
+  }
+  /** Le mode debug, ou un projet dont c'est la branche de base. */
+  private pinned(branch: string, repos: string[], shared: (project: string | null) => boolean): string | null {
     for (const s of this.db.all<{ project: string }>(`SELECT project FROM debug_sessions WHERE branch=? AND state IN ('starting','ready')`, branch))
       if (shared(s.project)) return 'elle est ouverte dans le mode debug';
-    for (const { project } of this.db.all<{ project: string }>('SELECT DISTINCT project FROM tasks')) {
+    for (const project of new Set([...this.db.all<{ project: string }>('SELECT DISTINCT project FROM tasks').map(x => x.project), ...(this.o.projects?.() ?? [])])) {
       if (!shared(project)) continue;
       const c = this.o.confOf(project); if (this.reposOf(project).some(r => repos.includes(r) && baseOfRepo(c, r) === branch)) return `c'est la branche de base du projet ${project}`;
     }
     return null;
+  }
+  /** Ce qui retient une branche choisie dans le panneau Git (null: rien): un travail en cours, ou une tâche qui part d'elle. */
+  private heldBy(repo: string, branch: string): string | null {
+    const shared = (project: string | null) => !!project && this.reposOf(project).includes(repo);
+    for (const t of this.db.all<{ project: string; num: number }>(`SELECT project, num FROM tasks WHERE deleted_at IS NULL AND status<>'done' AND base=? ORDER BY num`, branch))
+      if (shared(t.project)) return `c'est la branche de base de ${keyPrefix(t.project)}-${t.num}`;
+    // la branche d'un workflow pas fini, sa base, ou celle d'un dev de son équipe (pas encore fusionnée)
+    for (const p of this.db.all<{ id: string; repo: string | null; base: string | null; branch: string | null; pipeline: string | null }>(
+      `SELECT id, repo, base, branch, pipeline FROM pipeline_runs WHERE state IN ('running','waiting','stuck') AND (branch=? OR base=? OR id IN (SELECT pipeline_run_id FROM team_tasks WHERE branch=?))`, branch, branch, branch)) {
+      if (!shared(p.repo)) continue;
+      const who = this.o.tasks.cardOf(p.id)?.key ?? p.pipeline ?? '?';
+      return p.base === branch && p.branch !== branch ? `c'est la branche de base du workflow de ${who}` : `le workflow de ${who} n'est pas fini : arrête-le d'abord`;
+    }
+    for (const r of this.db.all<{ repo: string | null }>(`SELECT repo FROM runs WHERE branch=? AND state IN ${LIVE}`, branch)) if (shared(r.repo)) return 'un agent y travaille encore';
+    return this.pinned(branch, [repo], shared);
+  }
+
+  /** Ce que Git ou GitHub dit contre la suppression (null: rien). */
+  private stopWhy(x: DropInfo, where = ''): string | null {
+    return x.pr === 'open' ? `sa pull request est ouverte${where}` : x.pr === 'target' ? `une pull request ouverte la vise${where}`
+      : x.why ?? (x.pr === 'unknown' ? 'GitHub ne dit pas si une pull request est ouverte (compte GitHub des machines, page Connexions)' : null);
+  }
+
+  // ───────────── branches choisies dans le panneau Git ─────────────
+  /** Pour la fenêtre du panneau Git: ce que chaque branche emporterait dans ce dépôt, ou ce qui la retient. Lecture seule.
+   *  owner: le projet (repo peut être un de ses dépôts liés). */
+  async checkBranches(repo: string, names: unknown, owner = repo): Promise<{ branches: PickedBranch[]; missed: string[] }> {
+    const { branches, missed } = await this.look(repo, names, owner); return { branches, missed };
+  }
+  private async look(repo: string, names: unknown, owner: string) {
+    if (!Array.isArray(names) || !names.length || names.length > 60) throw new Error('choisis de 1 à 60 branches');
+    const list = [...new Set(names.map(String))];
+    const held = new Map(list.map(b => [b, okBranch(b) ? this.heldBy(repo, b) : 'son nom n\'est pas pris en charge par le hub']));
+    const c = await this.o.git.dropCheck(repo, list.filter(okBranch), null, owner);
+    const branches = list.map((branch): PickedBranch => {
+      const x = c.list.find(y => y.branch === branch) ?? { branch, remote: false, local: [], commits: 0, dirty: 0, pr: 'none' as const, url: null, why: 'introuvable : elle est déjà supprimée' };
+      const tasks = this.db.all<{ num: number }>('SELECT num FROM tasks WHERE project=? AND branch=? AND deleted_at IS NULL ORDER BY num', owner, branch).map(t => `${keyPrefix(owner)}-${t.num}`);
+      return { ...x, why: held.get(branch) ?? this.stopWhy(x), tasks };
+    });
+    return { branches, missed: c.missed, nodes: c.nodes };
+  }
+  /** Supprime ces branches dans ce dépôt, sur origin et sur les machines, avec leurs espaces de travail. Tout est revérifié:
+   *  une branche retenue reste, avec la raison. Les tâches dont c'était la branche restent, sans elle. */
+  async removeBranches(repo: string, names: unknown, owner = repo): Promise<{ branches: BranchResult[] }> {
+    const lock = `git:${repo}`; if (this.busy.has(lock)) throw new Error('une suppression de branches est déjà en cours dans ce dépôt');
+    this.busy.add(lock);
+    try {
+      const { branches, missed, nodes } = await this.look(repo, names, owner);
+      const go = branches.filter(b => !b.why).map(b => b.branch);
+      const done = new Map((go.length ? await this.o.git.drop(repo, go, null, nodes, owner) : []).map(d => [d.branch, d]));
+      const res = branches.map((b): BranchResult => {
+        const d = done.get(b.branch); if (!d) return { branch: b.branch, deleted: false, why: b.why, left: [] };
+        if (!d.deleted) return { branch: b.branch, deleted: false, why: d.why ?? 'pas supprimée', left: d.left };
+        this.o.tasks.branchGone(owner, b.branch, repo, d.sha);
+        // plus de pull request à garder à jour pour une branche partie de son dépôt principal
+        this.db.run(`UPDATE pipeline_runs SET delivered=NULL WHERE repo=? AND branch=? AND state='done'`, repo, b.branch);
+        return { branch: b.branch, deleted: true, why: null, left: [...new Set([...d.left, ...missed])] };
+      });
+      return { branches: this.told(res) };
+    } finally { this.busy.delete(lock); }
   }
 
   /** Les branches de la tâche, dépôt par dépôt: ce qui partirait, ce qui reste et pourquoi. Lecture seule. */
@@ -84,9 +154,7 @@ export class TaskRemoval {
       const rs = repos.flatMap(repo => (checks.get(repo)?.list ?? []).filter(x => x.branch === b.branch).map(x => ({ ...x, repo })));
       if (!rs.length) return [];                                                     // nulle part: rien à supprimer
       const stop = rs.find(x => x.pr === 'open') ?? rs.find(x => x.pr === 'target') ?? rs.find(x => x.why) ?? rs.find(x => x.pr === 'unknown');
-      const why = !stop ? null : stop.pr === 'open' ? `sa pull request est ouverte (${stop.repo})` : stop.pr === 'target' ? `une pull request ouverte la vise (${stop.repo})`
-        : stop.why ?? 'GitHub ne dit pas si une pull request est ouverte (compte GitHub des machines, page Connexions)';
-      return [{ branch: b.branch, why, repos: rs }];
+      return [{ branch: b.branch, why: stop ? this.stopWhy(stop, ` (${stop.repo})`) : null, repos: rs }];
     });
     return { branches: out, checks, missed: [...missed].sort(), error };
   }

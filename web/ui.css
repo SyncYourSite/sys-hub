@@ -584,6 +584,19 @@ button.td-del:hover, button.td-del:focus-visible { color: color-mix(in oklab, va
 .tdel-check { display: flex; align-items: center; gap: 9px; margin-bottom: 10px; font-size: 13.5px; cursor: pointer; }
 .tdel-check input { width: 16px; height: 16px; margin: 0; flex: none; }
 .tdel-br { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+/* supprimer des branches (panneau Git) */
+.bdrop-all, .bdrop-row { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+.bdrop-all { padding: 0 11px; font-size: 13px; font-weight: 550; }
+.bdrop-list { display: flex; flex-direction: column; max-height: min(46vh, 420px); overflow: auto; border: 1px solid var(--line); border-radius: var(--r-md); }
+.bdrop-row { flex: none; padding: 8px 10px; }
+.bdrop-row[hidden] { display: none; }
+.bdrop-row + .bdrop-row { border-top: 1px solid var(--line); }
+.bdrop-row:hover { background: color-mix(in oklab, var(--panel2) 60%, transparent); }
+.bdrop-row.off { cursor: default; opacity: .6; }
+.bdrop-list > .hint { padding: 12px; }
+.bdrop-all input, .bdrop-row input { width: 16px; height: 16px; margin: 0; flex: none; }
+@media (pointer: coarse) { .bdrop-row { min-height: 44px; } }
+button.gv-del:hover, button.gv-del:focus-visible { color: color-mix(in oklab, var(--bad) 85%, var(--ink)); }
 .pdel-sub.bad { color: color-mix(in oklab, var(--bad) 80%, var(--ink)); font-weight: 600; }
 .td-title-row { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 8px 12px; }
 .td .tp-title { flex: 1 1 320px; width: auto; min-height: 0; margin: 0 0 0 -8px; padding: 3px 8px; border: 1px solid transparent; border-radius: var(--r-md); background: transparent;
