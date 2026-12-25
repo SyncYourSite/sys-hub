@@ -7,6 +7,10 @@
 #   push     <dépôt> <branche>  pousse la branche (jamais la base, main ni master: ça passe par une pull request ou
 #                               « ship »); dit si quelque chose est parti d'ici (« changed »), jamais de push forcé
 #   pr       <dépôt> <branche>  ouvre une pull request vers la branche de base avec gh (titre et texte en JSON sur stdin)
+#   drop-check <dépôt>          tâche supprimée: ce que la suppression de ses branches emporterait (une branche par ligne sur
+#                               stdin; lecture seule). Une ligne JSON par branche
+#   drop     <dépôt>            les supprime: sur origin (si elle n'a pas bougé), ses espaces de travail d'agents, puis la copie
+#                               d'ici. Jamais une branche de base, ni une branche qui sert à une pull request ouverte
 # Dernier argument, facultatif: la branche de base (réglages du projet ou de la tâche). Sans lui: la branche par défaut du
 # dépôt (origin/HEAD, posé par git clone), sinon main, sinon master.
 # Les arguments sont vérifiés par entry.sh puis encore ici. Aucune commande libre: seulement celles-là.
@@ -208,6 +212,106 @@ case "$cmd" in
     base=${base#refs/remotes/origin/}
     [[ "$br" != "$base" ]] || { echo "$br est la branche de base : rien à proposer" >&2; exit 64; }
     cd "$d" && gh pr create --head "$br" --base "$base" --title "$title" --body "${body:-Ouverte depuis SyS Hub.}" 2>&1 | tail -n 3
+    ;;
+  drop-check|drop)
+    [[ -z "$br" ]] || bad
+    command -v jq >/dev/null || { echo "jq absent" >&2; exit 3; }
+    brs=()
+    while IFS= read -r l || [[ -n "$l" ]]; do
+      [[ -n "$l" ]] || continue
+      okbr "$l" || bad
+      brs+=("$l"); (( ${#brs[@]} <= 60 )) || bad
+    done
+    (( ${#brs[@]} > 0 )) || bad
+    # sans origin à jour, on ne sait ni ce qui est déjà fusionné ni si quelqu'un a poussé depuis: rien n'est supprimé
+    to 25 git -C "$d" fetch -q --prune origin 2>/dev/null || { echo "origin de $repo ne répond pas : aucune branche supprimée" >&2; exit 4; }
+    b=$(base_ref); df=$(default_ref)
+    real() { (cd -P "$1" 2>/dev/null && pwd -P) || true; }
+    W=$(real "$WORK"); T=$(real "$WORK/.wt")
+    # un espace de travail créé par le hub (voir repo.sh): $WORK/.wt/<session> ou $WORK/.wt/.links/<session>/<dépôt>
+    in_wt() {
+      local r s; [[ -n "$T" && -d "$1" && ! -L "$1" ]] || return 1; r=$(real "$1")
+      [[ "${r%/*}" == "$T" && "${r##*/}" =~ ^[A-Za-z0-9_-]{8,64}$ ]] && return 0
+      s=${r%/*}; [[ "${r##*/}" == "$repo" && "${s%/*}" == "$T/.links" && "${s##*/}" =~ ^[A-Za-z0-9_-]{8,64}$ ]]
+    }
+    holders() {                                            # les dossiers où la branche est ouverte, un par ligne
+      local l p=''
+      while IFS= read -r l; do
+        case "$l" in 'worktree '*) p=${l#worktree } ;; "branch refs/heads/$1") printf '%s\n' "$p" ;; esac
+      done < <(G worktree list --porcelain 2>/dev/null || true)
+    }
+    # pull requests de la branche (absente d'origin: aucune d'ouverte possible). target: une autre pull request la vise
+    prs() {
+      local o st u oid
+      pr=none; url=''
+      [[ -n "$hr" ]] || return 0
+      if command -v gh >/dev/null 2>&1 \
+        && o=$(cd "$d" && to 20 gh pr list --base "$1" --state open --limit 1 --json url --jq '.[].url' 2>/dev/null); then
+        if [[ -n "$o" ]]; then pr=target; url=${o%%$'\n'*}; return 0; fi
+        if o=$(cd "$d" && to 20 gh pr list --head "$1" --state all --limit 30 --json state,url,headRefOid --jq '.[]|[.state,.url,.headRefOid]|join(" ")' 2>/dev/null); then
+          while read -r st u oid; do
+            case "$st" in
+              OPEN) pr=open; url=$u; return 0 ;;
+              # fusionnée telle quelle (aussi en un seul commit, « squash »): tout son travail est déjà dans la base
+              MERGED) if [[ "$oid" == "$hr" ]] && { [[ -z "$hl" ]] || G merge-base --is-ancestor "$hl" "$hr" 2>/dev/null; }; then pr=merged; url=$u; fi ;;
+            esac
+          done <<<"$o"
+          return 0
+        fi
+      fi
+      # gh absent, pas connecté ou muet: sur GitHub, une pull request ouverte a pu nous échapper
+      if [[ "$(G config --get remote.origin.url 2>/dev/null || true) $(G remote get-url origin 2>/dev/null || true)" == *github.com* ]]; then pr=unknown; fi
+    }
+    # tout sur une branche: copies, travail absent de la base, fichiers pas commités, ce qui empêche de la supprimer (why)
+    look() {
+      local p c
+      hl=$(G rev-parse -q --verify "refs/heads/$1" 2>/dev/null || true); hr=$(G rev-parse -q --verify "refs/remotes/origin/$1" 2>/dev/null || true)
+      why=''; n=0; dirty=0; pr=none; url=''; wts=()
+      [[ -n "$hl$hr" ]] || return 0
+      if [[ "$1" == main || "$1" == master || "refs/remotes/origin/$1" == "$b" || "refs/remotes/origin/$1" == "$df" ]]; then why="c'est une branche de base"; return 0; fi
+      n=$(G rev-list --count ${hl:+"$hl"} ${hr:+"$hr"} --not "$b" -- 2>/dev/null || echo 0); [[ "$n" =~ ^[0-9]+$ ]] || n=0
+      while IFS= read -r p; do
+        [[ -n "$p" && -e "$p" ]] || continue               # dossier déjà parti: « worktree prune » le retire
+        if in_wt "$p"; then
+          wts+=("$p")
+          c=$(GIT_OPTIONAL_LOCKS=0 to 15 git -C "$p" status --porcelain=v1 --untracked-files=normal 2>/dev/null | wc -l | tr -d ' ' || true)
+          [[ ! "$c" =~ ^[0-9]+$ ]] || dirty=$((dirty + c))
+        elif [[ -n "$W" && "$(real "$p")" == "$W/$repo" ]]; then why="elle est ouverte dans la copie principale du dépôt"
+        else why="elle est ouverte dans un autre dossier de la machine"; fi
+      done < <(holders "$1")
+      prs "$1"
+      [[ "$pr" != merged ]] || n=0
+      return 0
+    }
+    for x in "${brs[@]}"; do
+      look "$x"; e=false; [[ -z "$hl$hr" ]] || e=true
+      if [[ "$cmd" == drop-check ]]; then
+        jq -nc --arg b "$x" --argjson e "$e" --arg l "$hl" --arg r "$hr" --argjson n "$n" --argjson f "$dirty" --arg pr "$pr" --arg u "$url" --arg w "$why" \
+          '{branch:$b, exists:$e, local:($l != ""), remote:($r != ""), commits:$n, dirty:$f, pr:$pr, url:$u, why:$w}'
+        continue
+      fi
+      case "$pr" in
+        open) why="sa pull request est ouverte : $url" ;; target) why="une pull request ouverte la vise : $url" ;;
+        unknown) why="impossible de vérifier ses pull requests (GitHub pas connecté sur cette machine ?)" ;;
+      esac
+      done=false; left=''
+      if [[ "$e" == true && -z "$why" ]]; then
+        # origin d'abord: refusé (branche protégée, droits, quelqu'un vient de pousser), rien ne part d'ici non plus
+        if [[ -n "$hr" ]] && ! o=$(G push -q --force-with-lease="refs/heads/$x:$hr" origin ":refs/heads/$x" 2>&1); then
+          why=$(grep -m1 -E 'rejected|^(fatal|error|remote): ' <<<"$o" | sed -E 's#://[^/@ ]*@#://#g' | cut -c1-200 || true); why="origin a refusé : ${why:-push impossible}"
+        else
+          for p in ${wts[@]+"${wts[@]}"}; do
+            G worktree remove --force --force "$p" >/dev/null 2>&1 \
+              || { in_wt "$p" && { chmod -R u+w -- "$p" 2>/dev/null || true; rm -rf -- "$p" 2>/dev/null || true; }; } || true
+          done
+          G worktree prune >/dev/null 2>&1 || true
+          done=true
+          if [[ -n "$hl" ]] && ! G branch -q -D "$x" >/dev/null 2>&1; then left="sa copie locale est encore utilisée"; fi
+        fi
+      fi
+      jq -nc --arg b "$x" --argjson e "$e" --argjson k "$done" --arg s "${hl:-$hr}" --arg r "$hr" --arg w "$why" --arg l "$left" \
+        '{branch:$b, exists:$e, deleted:$k, remote:($k and $r != ""), sha:$s[0:12], why:$w, left:$l}'
+    done
     ;;
   *) bad ;;
 esac

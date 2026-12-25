@@ -948,6 +948,51 @@ describe('tâches: tableau, panneau, activité, glisser (Playwright + Chrome)', 
     await closeDrawer();
   });
 
+  it('modèle et effort: choisis à la création, changés dans la fiche, gardés sur la tâche et donnés à ses agents', async () => {
+    await page.goto(base); await openTab(page, 'cockpit'); await page.locator('button', { hasText: /^Tâche$/ }).first().click(); const win = page.locator('#modal .modal-card'); await win.waitFor();
+    await win.locator('input').first().fill('Réglée à la main'); await page.selectOption('#nt-model', 'opus'); await page.selectOption('#nt-effort', 'high');
+    await win.locator('button', { hasText: 'Ajouter à « À faire »' }).click(); await page.waitForSelector('#modal.hidden', { state: 'attached' });
+    const s = (await call('GET', '/api/tasks?project=demo')).items.find((x: any) => x.title === 'Réglée à la main'); assert.equal(s.model, 'opus'); assert.equal(s.effort, 'high');
+    await openTask(s.id); const val = (k: string) => page.locator(`#drawer [data-key="tp-${k}"]`);
+    assert.equal((await val('model').textContent())?.trim(), 'Opus'); assert.equal((await val('effort').textContent())?.trim(), 'Élevé');
+    await val('model').click(); await page.locator('.tm [role=menuitemradio]', { hasText: 'Haiku' }).click(); await until(s.id, (x) => x.model === 'haiku', 'modèle changé'); await waitFor(async () => /Modèle : Haiku\./.test((await toast()) ?? ''), 5000, 'message du modèle');
+    await val('effort').click(); await page.locator('.tm [role=menuitemradio]', { hasText: 'Comme le workflow' }).click(); await until(s.id, (x) => x.effort === null, 'effort du workflow');
+    await waitFor(async () => (await val('effort').textContent())?.trim() === 'Comme le workflow', 5000, 'affiché');
+    const l = await call('POST', `/api/tasks/${s.id}/launch`, { pipeline: 'demo/relire.yml' });
+    const dev = await waitFor(async () => (await call('GET', `/api/pipeline-runs/${l.pipelineRunId}`)).steps.find((x: any) => x.modelUsed), 15_000, 'dev parti'); assert.equal(dev.modelUsed, 'haiku');
+    await call('POST', `/api/pipeline-runs/${l.pipelineRunId}/cancel`, {}); await closeDrawer();
+  });
+
+  it('supprimer un ticket: corbeille de la carte (survol, Suppr) et bouton de la fiche; la fenêtre dit ce que devient sa branche', async () => {
+    const { branchExists, gitOut } = await import('./helpers.ts'); const origin = t.sb.origin('demo');
+    const made = async (title: string, name: string) => { const x = await create(title); assert.ok((await call('POST', `/api/tasks/${x.id}/branch`, { name })).branch, name); return x; };
+    const a = await made('Ticket à jeter', 'essai/jeter'); const b = await made('Ticket gardien', 'essai/garde'); const c = await create('Ticket sans branche');
+    const other = await create('Se base dessus'); await call('PATCH', `/api/tasks/${other.id}`, { base: 'essai/garde' });
+    // un commit pas fusionné sur la première: la fenêtre le dit
+    const sha = gitOut(origin, '-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit-tree', 'essai/jeter^{tree}', '-p', 'essai/jeter', '-m', 'travail'); gitOut(origin, 'update-ref', 'refs/heads/essai/jeter', sha);
+    await page.goto(base); await openTab(page, 'tasks'); const cardOf = (id: string) => page.locator(`.kanban .tk[data-task="${id}"]`); await cardOf(a.id).waitFor();
+    // la corbeille n'ouvre pas la fiche et ne prend pas la carte
+    await cardOf(a.id).hover(); await cardOf(a.id).locator('.tk-del').click();
+    const win = page.locator('#modal .tdel'); await win.waitFor(); assert.ok(await page.locator('#drawer.hidden').count(), 'la fiche ne s\'ouvre pas');
+    await win.locator('.tdel-check').waitFor(); assert.match((await win.textContent()) ?? '', /Supprimer aussi sa branche\s*essai\/jeter\s*Tu perds 1 commit pas encore fusionné\./);
+    assert.ok(await page.locator('#tdel-branches').isChecked()); assert.equal((await page.locator('#confirm-ok').textContent())?.trim(), 'Supprimer');
+    await page.keyboard.press('Escape'); assert.equal((await task(a.id)).title, 'Ticket à jeter', 'Échap ne supprime rien');
+    // au clavier: Suppr sur la carte
+    await cardOf(a.id).focus(); await page.keyboard.press('Delete'); await win.locator('.tdel-check').waitFor(); await page.click('#confirm-ok');
+    await waitFor(async () => !(await cardOf(a.id).count()), 15_000, 'carte partie');
+    await waitFor(async () => /supprimée, sa branche aussi\./.test((await toast()) ?? ''), 15_000, 'message : branche supprimée aussi'); assert.ok(!branchExists(origin, 'essai/jeter'));
+    // fiche: branche dont une autre tâche dépend, gardée avec la raison
+    await openTask(b.id); await page.click('#drawer [data-key="tp-del"]'); await win.locator('.pdel-sec.keep').waitFor();
+    assert.match((await win.textContent()) ?? '', new RegExp(`Branche gardée\\s*essai/garde\\s*C'est la branche de base de ${other.key}`)); assert.equal(await page.locator('#tdel-branches').count(), 0);
+    await page.click('#confirm-ok'); await waitFor(async () => /Branche gardée : c'est la branche de base/.test((await toast()) ?? ''), 15_000, 'message : branche gardée'); assert.ok(await page.locator('#drawer.hidden').count(), 'fiche fermée'); assert.ok(branchExists(origin, 'essai/garde'));
+    // sans branche: rien à dire sur elle; workflow au travail: arrêté et supprimé en une fois
+    await call('POST', `/api/tasks/${c.id}/launch`, { pipeline: 'demo/lent.yml' }); const live = await until(c.id, (x) => x.live?.runState === 'running', 'dev au travail', 15_000);
+    await openTask(c.id); await page.click('#drawer [data-key="tp-more"]'); await page.locator('.tm [role=menuitem]', { hasText: 'Supprimer la tâche' }).click();
+    await waitFor(async () => (await page.locator('#confirm-ok').isEnabled()) && /Arrêter et supprimer/.test((await page.locator('#confirm-ok').textContent()) ?? ''), 15_000, 'bouton prêt');
+    assert.match((await win.textContent()) ?? '', /Son workflow s'arrête, et ses agents aussi\./); await page.click('#confirm-ok'); await page.waitForSelector('#modal.hidden', { state: 'attached', timeout: 30_000 });
+    assert.equal((await call('GET', `/api/pipeline-runs/${live.pipelineRunId}`)).state, 'cancelled');
+  });
+
   it('aucune erreur dans la page', () => {
     assert.deepEqual(errors, []);
   });

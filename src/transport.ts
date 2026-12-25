@@ -23,6 +23,8 @@ const WHITELIST = [
   // puis la branche de base (facultative)
   new RegExp(`^git-graph ${NAME}( ${BR})?$`), new RegExp(`^git-branches ${NAME}$`),
   new RegExp(`^git-(diff|branch|push|pr) ${NAME} ${BR}( ${BR})?$`),
+  // branches d'une tâche supprimée (une par ligne sur stdin): vérification (lecture seule), puis suppression
+  new RegExp(`^git-(drop-check|drop) ${NAME}( ${BR})?$`),
   new RegExp(`^(tail|stderr) ${ID} [0-9]+$`),
   new RegExp(`^artifact ${ID} [a-z0-9][a-z0-9._-]*$`),
   // image jointe par l'humain (base64 sur stdin), déposée pour le prochain start du run: nom choisi par le hub
@@ -52,6 +54,8 @@ export function assertCommand(cmd: string): void {
  *  lent) peut durer plus que le délai du transport; la vérifier juste avant, une minute. Le hub donne les mêmes délais. */
 export const REPO_REMOVE_MS = 180_000; export const REPO_CHECK_MS = 60_000;
 const LONGER: [RegExp, number][] = [[/^repo-remove /, REPO_REMOVE_MS], [/^repo-check /, REPO_CHECK_MS],
+  // branches d'une tâche supprimée: une question à GitHub par branche, puis des espaces de travail à effacer
+  [/^git-drop-check /, 120_000], [/^git-drop /, 180_000],
   [/^docker-publish /, 180_000]];   // la première fois, la VM télécharge l'image du relais (node:22-alpine)
 /** Délai d'une commande: celui du transport, au moins le sien pour celles qui durent plus. */
 export function timeoutFor(command: string, base: number): number {

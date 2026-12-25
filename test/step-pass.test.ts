@@ -2,6 +2,8 @@
 // et le niveau d'effort de chaque agent (claude --effort).
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createServerFor } from '../src/server.ts';
 import { validatePipeline } from '../src/pipeline.ts';
@@ -94,5 +96,43 @@ describe('niveau d\'effort de chaque agent (claude --effort)', () => {
     assert.equal(JSON.parse(hi.task).effort, 'high');
     const plain = t.hub.db.get<RunRow>(`SELECT * FROM runs WHERE pipeline_run_id=? AND step_id='plain'`, id)!;
     assert.equal(JSON.parse(plain.task).effort, undefined); assert.ok(!argsOf('etape-plain').includes('--effort'));
+  });
+
+  const DEUX = `name: deux\nrepo: demo\nsteps:\n  - { id: task, type: input }\n  - { id: hi, type: agent, role: build, node_cap: build, model: sonnet, effort: high, prompt: "STUB sleep 2" }\n  - { id: next, type: agent, role: build, node_cap: build, model: sonnet, prompt: "STUB say suite" }\nedges:\n  - { from: task, to: hi }\n  - { from: hi, to: next }\n`;
+  const specOf = (pr: string, step: string) => { const r = t.hub.db.get<RunRow>('SELECT * FROM runs WHERE pipeline_run_id=? AND step_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1', pr, step); return r ? JSON.parse(r.task) : null; };
+  const stateOf = (pr: string) => t.hub.db.get<{ state: string }>('SELECT state FROM pipeline_runs WHERE id=?', pr)?.state;
+
+  it('choisis pour la tâche, le modèle et l\'effort passent avant ceux des étapes; changés en route, pour les agents pas encore partis', async () => {
+    const dir = join(t.sb.brains, 'projects', 'demo', 'pipelines'); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'deux.yml'), DEUX);
+    const tk = t.hub.tasks.create('demo', { title: 'Réglée', model: 'opus', effort: 'low' }); assert.equal(tk.model, 'opus'); assert.equal(tk.effort, 'low');
+    const { pipelineRunId: pr } = await t.hub.tasks.launch(tk.id, 'demo/deux.yml');
+    await waitFor(() => specOf(pr, 'hi'), 10_000, 'premier agent'); assert.equal(specOf(pr, 'hi').model, 'opus'); assert.equal(specOf(pr, 'hi').effort, 'low');
+    // un choix seul ne touche pas l'autre; vide: retour à celui de l'étape
+    const up = t.hub.tasks.update(tk.id, { model: 'claude-opus-5-6' }); assert.equal(up.effort, 'low'); t.hub.tasks.update(tk.id, { effort: '' });
+    await waitFor(() => stateOf(pr) === 'done', 30_000, 'fini');
+    assert.equal(specOf(pr, 'hi').model, 'opus', 'l\'agent déjà parti garde le sien'); assert.equal(specOf(pr, 'next').model, 'claude-opus-5-6'); assert.equal(specOf(pr, 'next').effort, undefined);
+    const last = stubCalls(t.sb).find(x => x.args.join(' ').includes('STUB say suite'))!.args; assert.equal(last[last.indexOf('--model') + 1], 'claude-opus-5-6'); assert.ok(!last.includes('--effort'));
+    // l'activité dit ce qui a changé; un lancement fini ne bouge plus, la tâche garde ses réglages pour le prochain
+    assert.ok((t.hub.tasks.activity(tk.id).items as any[]).some(x => /Modèle Claude : claude-opus-5-6/.test(x.text ?? '')));
+    t.hub.tasks.update(tk.id, { model: null, effort: null }); assert.equal(t.hub.tasks.get(tk.id).model, null);
+  });
+
+  it('« Rapide » garde l\'effort choisi pour la tâche; un agent relancé prend le choix actuel', async () => {
+    const yml = 'name: f\nrepo: demo\nsteps:\n  - { id: task, type: input }\n  - { id: hi, type: agent, role: build, node_cap: build, model: sonnet, prompt: "STUB exit 1" }\nedges:\n  - { from: task, to: hi }\n';
+    const pr = await t.hub.engine.start(yml, 'Tâche', { fast: true, effort: 'max' });
+    const bad = await waitFor(() => { const r = t.hub.db.get<RunRow>(`SELECT * FROM runs WHERE pipeline_run_id=? AND step_id='hi'`, pr); return r?.state === 'failed' && r; }, 30_000, 'échec');
+    assert.equal(specOf(pr, 'hi').effort, 'max'); assert.equal(specOf(pr, 'hi').model, 'sonnet');
+    t.hub.engine.setTuning(pr, { model: 'haiku', effort: null }); t.hub.runs.retry(bad.id);
+    assert.equal(specOf(pr, 'hi').model, 'haiku'); assert.equal(specOf(pr, 'hi').effort, 'medium', 'sans choix: moyen, comme tout lancement rapide');
+    const again = await waitFor(() => { const r = t.hub.db.get<RunRow>(`SELECT * FROM runs WHERE pipeline_run_id=? AND step_id='hi' ORDER BY rowid DESC LIMIT 1`, pr); return r?.id !== bad.id && r?.state === 'failed' && r; }, 30_000, '2e échec');
+    t.hub.engine.setTuning(pr, { model: '' }); t.hub.runs.retry(again.id); assert.equal(specOf(pr, 'hi').model, 'sonnet', 'rien de choisi: celui de l\'étape');
+    await t.hub.engine.cancel(pr);
+  });
+
+  it('refusés: un modèle ou un effort inconnu, « auto », et un choix sur une sous-tâche', () => {
+    const c = (x: object) => () => t.hub.tasks.create('demo', { title: 'x', ...x });
+    assert.throws(c({ model: 'opus; rm -rf /' }), /modèle invalide/); assert.throws(c({ model: 'auto' }), /modèle invalide/); assert.throws(c({ effort: 'extreme' }), /effort inconnu : low, medium/);
+    const top = t.hub.tasks.create('demo', { title: 'mère' }); const kid = t.hub.tasks.create('demo', { title: 'fille' }, { parentId: top.id });
+    assert.throws(() => t.hub.tasks.update(kid.id, { model: 'opus' }), /tâche parente/);
   });
 });

@@ -24,6 +24,16 @@ export interface GitGraph { node: string; nodes: string[]; base: string; warn: s
 /** Les branches d'origin d'un dépôt et sa branche par défaut (choix de la branche de base). */
 export interface BranchList { repo: string; node: string; default: string | null; branches: string[]; warn: string | null }
 
+/** Une branche que la suppression de sa tâche emporterait, dans un dépôt (git.sh drop-check, toutes les machines réunies).
+ *  local: les machines qui en ont une copie; commits: son travail absent de la branche de base; dirty: fichiers pas commités
+ *  dans ses espaces de travail; pr: open (la sienne est ouverte), target (une autre la vise), merged (tout est fusionné),
+ *  unknown (GitHub ne répond pas); why: ce qui empêche de la supprimer sur une machine. */
+export interface DropInfo { branch: string; remote: boolean; local: string[]; commits: number; dirty: number; pr: 'none' | 'open' | 'target' | 'merged' | 'unknown'; url: string | null; why: string | null }
+/** nodes: les machines qui ont répondu, dans l'ordre où leur demander la suppression; missed: celles dont la copie restera. */
+export interface DropCheck { list: DropInfo[]; nodes: string[]; missed: string[] }
+/** left: machines où une copie reste (injoignable, encore utilisée). sha: son dernier commit, pour la retrouver. */
+export interface DropDone { branch: string; deleted: boolean; sha: string | null; why: string | null; left: string[] }
+
 const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$/;
 /** Un nom de branche que Git accepte (et sans option ni remontée de dossier), qui ne masque aucune référence: pas de
  *  « origin/… », « refs/… », « remotes/… » ni de « HEAD » (une branche locale origin/main cacherait la vraie). */
@@ -234,6 +244,8 @@ const ABSENT = /absente? de ce serveur|sans commit à elle sur ce serveur/;
 const NOTHING = /absente? de ce serveur|absente des serveurs|rien à pousser/;
 /** Pas de pull request possible: rien sur cette branche dans ce dépôt (gh: « No commits between », branche absente…). */
 const NO_PR = /No commits between|could not find any commits|Head sha can't be blank|Head ref must be a branch|must first push|head branch .* (does not exist|not found)/i;
+/** Une machine dont les scripts datent d'avant git-drop. */
+const OLD_SCRIPTS = /commande refusée/;
 /** Ce qu'une action Git a donné dans chaque dépôt d'un projet à plusieurs dépôts (le sien, puis ses dépôts liés). */
 export interface RepoOutcome { repo: string; node?: string; pushed?: true; upToDate?: true; url?: string | null; exists?: true; skipped?: true; reason?: string; error?: string }
 
@@ -446,6 +458,65 @@ export class GitView {
       }
     }
     return res;
+  }
+  /** Les lignes JSON d'une commande git-drop, une par branche (une ligne illisible est ignorée). */
+  private async dropRun(n: NodeConf, cmd: 'git-drop-check' | 'git-drop', repo: string, branches: string[], base: string): Promise<Record<string, unknown>[]> {
+    let out: string;
+    try { out = await this.exec(n, `${cmd} ${repo}${this.args(base)}`, `${branches.join('\n')}\n`); }
+    catch (e) {
+      if (OLD_SCRIPTS.test((e as Error).message)) throw new Error(`les scripts de ${n.id} ne savent pas encore supprimer une branche : relance « Scripts du moteur sur la machine » (Serveurs)`);
+      throw e;
+    }
+    return out.split('\n').flatMap(l => { try { const j = JSON.parse(l); return j && branches.includes(j.branch) ? [j] : []; } catch { return []; } });
+  }
+  /** Ce que la suppression de ces branches emporterait dans un dépôt, lu sur chaque machine qui l'a. base: la branche de base
+   *  de la tâche (sinon celle réglée pour ce dépôt); owner: le projet (repo peut être un de ses dépôts liés). */
+  async dropCheck(repo: string, branches: string[], base: string | null, owner = repo): Promise<DropCheck> {
+    const names = branches.filter(okBranch); const { read, down } = this.sources(repo);
+    const missed = down.map(n => n.id); const errs: Error[] = []; const got: { node: string; rows: Record<string, unknown>[] }[] = [];
+    if (!names.length) return { list: [], nodes: [], missed };
+    await Promise.all(read.map(async n => {
+      try { got.push({ node: n.id, rows: await this.dropRun(n, 'git-drop-check', repo, names, base || this.base(owner, repo)) }); }
+      catch (e) { if (!ABSENT.test((e as Error).message)) { errs.push(e as Error); missed.push(n.id); } }
+    }));
+    if (!got.length && errs.length) throw errs[0]!;
+    const PR = ['open', 'target', 'merged', 'none', 'unknown'];                       // ce qui empêche d'abord, « on ne sait pas » en dernier
+    const list = names.flatMap((branch): DropInfo[] => {
+      const xs = got.flatMap(g => g.rows.filter(r => r.branch === branch && r.exists === true).map(r => ({ node: g.node, r })));
+      if (!xs.length) return [];
+      const onOrigin = xs.filter(x => x.r.remote === true); const commits = Math.max(...xs.map(x => Number(x.r.commits) || 0));
+      const best = [...onOrigin].sort((x, y) => PR.indexOf(String(x.r.pr)) - PR.indexOf(String(y.r.pr)))[0]?.r;
+      const pr = (PR.includes(String(best?.pr)) ? best!.pr : 'none') as DropInfo['pr'];
+      const url = /^https:\/\/\S+$/.test(String(best?.url ?? '')) ? String(best!.url) : null;
+      return [{ branch, remote: onOrigin.length > 0, local: xs.filter(x => x.r.local === true).map(x => x.node).sort(), commits, dirty: xs.reduce((s, x) => s + (Number(x.r.dirty) || 0), 0),
+        pr: pr === 'merged' && commits ? 'none' : pr, url, why: (w => w ? `${w.r.why} (${w.node})` : null)(xs.find(x => x.r.why)) }];
+    });
+    // d'abord une machine qui sait lire les pull requests: c'est elle qui supprime la branche d'origin
+    const blind = (g: typeof got[number]) => Number(g.rows.some(r => r.pr === 'unknown'));
+    return { list, nodes: got.sort((x, y) => blind(x) - blind(y) || x.node.localeCompare(y.node)).map(g => g.node), missed: missed.sort() };
+  }
+  /** Supprime ces branches dans un dépôt: la première machine le fait aussi sur origin, puis chacune efface sa copie et ses
+   *  espaces de travail. Un refus sur origin (pull request ouverte entre-temps, branche protégée…) laisse tout en place. */
+  async drop(repo: string, branches: string[], base: string | null, nodes: string[], owner = repo): Promise<DropDone[]> {
+    const res = new Map(branches.map(b => [b, { branch: b, deleted: false, sha: null, why: null, left: [] } as DropDone])); let err: string | null = null;
+    for (const id of nodes) {
+      const n = this.agents().find(x => x.id === id); const todo = [...res.values()].filter(r => !r.why); if (!n || !todo.length) continue;
+      let rows: Record<string, unknown>[];
+      try { rows = await this.dropRun(n, 'git-drop', repo, todo.map(r => r.branch), base || this.base(owner, repo)); }
+      catch (e) { err ??= (e as Error).message; for (const r of todo) r.left.push(id); continue; }
+      for (const x of rows) {
+        const r = res.get(String(x.branch))!; if (x.exists !== true) continue;
+        const why = String(x.why ?? '').slice(0, 300);
+        if (x.deleted === true) { r.deleted = true; r.sha ??= String(x.sha ?? '') || null; if (x.left) r.left.push(id); }
+        else if (r.deleted) r.left.push(id); else r.why = why || 'pas supprimée';
+      }
+    }
+    this.invalidate(repo);
+    for (const r of res.values()) {
+      if (r.deleted) this.o.log(`branche ${r.branch} supprimée (${repo}, dernier commit ${r.sha ?? '?'})${r.left.length ? ` ; une copie reste sur ${r.left.join(', ')}` : ''}`);
+      else if (!r.why && err) r.why = err;
+    }
+    return [...res.values()];
   }
   /** Commit de tout l'espace de travail d'une session (refusé tant que l'agent y travaille). */
   async commit(run: RunRow, message: string) {

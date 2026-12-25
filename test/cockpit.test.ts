@@ -85,7 +85,7 @@ describe('cockpit du projet (Playwright + Chrome)', { skip: CHROME ? false : 'au
     browser = await chromium.launch({ executablePath: CHROME, args: ['--no-sandbox'] });
     page = await (await browser.newContext({ viewport: { width: 1500, height: 900 } })).newPage();
     page.on('pageerror', e => errors.push(`pageerror: ${e.message}`));
-    page.on('console', m => { if (m.type() === 'error') errors.push(`console: ${m.text()}`); });
+    page.on('console', m => { if (m.type() === 'error') errors.push(`console: ${m.text()} ${m.location().url}`); });
   });
   after(async () => { await browser?.close(); await close?.(); await t?.close(); });
 
@@ -420,7 +420,7 @@ describe('HÉBERGEMENT en direct: les applications du projet dans la colonne de 
     browser = await chromium.launch({ executablePath: CHROME, args: ['--no-sandbox'] });
     page = await (await browser.newContext({ viewport: { width: 1500, height: 900 } })).newPage();
     page.on('pageerror', e => errors.push(`pageerror: ${e.message}`));
-    page.on('console', m => { if (m.type() === 'error') errors.push(`console: ${m.text()}`); });
+    page.on('console', m => { if (m.type() === 'error') errors.push(`console: ${m.text()} ${m.location().url}`); });
   });
   after(async () => { await browser?.close(); await close?.(); await t?.close(); });
 
@@ -506,7 +506,7 @@ describe('HÉBERGEMENT en direct: les applications du projet dans la colonne de 
 
   it('un workflow bloqué qui garde un conteneur de l\'app: son état « bloqué » (pas « terminé »)', async () => {
     const stuck = 'p_eeeeee999999';
-    t.hub.db.run('INSERT INTO pipeline_runs(id, pipeline, spec, task, repo, branch, state, created_at) VALUES(?,?,?,?,?,?,?,?)', stuck, 'pile', '{}', 'Tâche bloquée', 'demo', 'hub/bloque', 'stuck', Date.now());
+    t.hub.db.run('INSERT INTO pipeline_runs(id, pipeline, spec, task, repo, branch, state, created_at) VALUES(?,?,?,?,?,?,?,?)', stuck, 'pile', '{"name":"pile","steps":[],"edges":[]}', 'Tâche bloquée', 'demo', 'hub/bloque', 'stuck', Date.now());
     // son conteneur « blog » sur la VM (faux docker: lu, complété, réécrit d'un coup)
     const f = join(t.sb.stubState, 'docker.json'); const st = JSON.parse(readFileSync(f, 'utf8'));
     st.containers.push({ Id: 'e'.repeat(64), Name: `/hub-${stuck}-blog-1`, Created: new Date().toISOString(), State: { Status: 'running' },
@@ -608,7 +608,7 @@ describe('cockpit: terminaux des agents finis, tâches en parallèle, sessions r
     await ctx.addInitScript(delayInit, DELAY);                  // le réglage des tests: la clé du stockage local
     page = await ctx.newPage();
     page.on('pageerror', e => errors.push(`pageerror: ${e.message}`));
-    page.on('console', m => { if (m.type() === 'error') errors.push(`console: ${m.text()}`); });
+    page.on('console', m => { if (m.type() === 'error') errors.push(`console: ${m.text()} ${m.location().url}`); });
     await page.goto(base);
     await page.waitForSelector('#ck[data-p=demo] #ck-terms .tw.empty');
   });
@@ -1034,7 +1034,7 @@ describe('cockpit: boutons de fenêtre des panneaux, poignée entre les rangées
     const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     page = await ctx.newPage();
     page.on('pageerror', e => errors.push(`pageerror: ${e.message}`));
-    page.on('console', m => { if (m.type() === 'error') errors.push(`console: ${m.text()}`); });
+    page.on('console', m => { if (m.type() === 'error') errors.push(`console: ${m.text()} ${m.location().url}`); });
     await page.goto(base);
     await page.waitForSelector(`#ck[data-p=demo] #ck-terms .tw.s-work[data-run="${x.runId}"]`, { timeout: 20_000 });
     await gitShown();
@@ -1482,7 +1482,7 @@ describe('cockpit: barres de titre lisibles, défilement gardé quand une tâche
     await ctx.addInitScript(() => { try { localStorage.setItem('ck:autoCloseMs', '1500'); } catch { /* stockage indisponible */ } });
     page = await ctx.newPage();
     page.on('pageerror', e => errors.push(`pageerror: ${e.message}`));
-    page.on('console', m => { if (m.type() === 'error') errors.push(`console: ${m.text()}`); });
+    page.on('console', m => { if (m.type() === 'error') errors.push(`console: ${m.text()} ${m.location().url}`); });
     await page.goto(base);
     await page.waitForSelector('#ck[data-p=demo] #ck-terms .tw.empty');
   });

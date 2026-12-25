@@ -123,6 +123,10 @@ forced command carries the orders, and a single journal records everything.
 - **Skip steps for one task**: the « Étapes » row of a task's panel lists its workflow's steps. Untick Test and Security,
   for example, to test the application yourself at review. The choice stays on the task for its next launches; during a
   launch, it applies to the steps that have not started yet.
+- **Model and effort for one task**: « Modèle » and « Effort », in the new-task window and in a task's panel, pick the
+  Claude model (Sonnet, Opus, Fable, Haiku) and the effort level (low to max) of all its agents. They come before the ones
+  set in the workflow's steps. The choice stays on the task; during a launch, it applies to the agents that have not started
+  yet and to the ones you relaunch. Left on « Comme le workflow », nothing changes.
 - **Quick launch for a small task**: « Rapide », next to « Lancer », gives the whole request to a single dev, then to your
   review. The manager, the test and the security steps are skipped (a check stays when no human review follows it), the
   brief is short and the effort is `medium` at most. The next launch of the task is a normal one again.
@@ -237,6 +241,9 @@ forced command carries the orders, and a single journal records everything.
 - **GitHub per machine**: connect a GitHub account on a machine with the device-code flow from the UI. The token stays on that machine.
   If the machine has no Git identity yet, the account gives it one for its commits (its name and GitHub `noreply`
   address). With no account either, commits are signed `sys-hub`. The machine card shows the identity in use.
+- **Delete a task with its branch**: the bin on a card or on the task page. The window first says what is lost (commits not
+  merged yet). Its workflow and agents stop, then its branches go, on the remote and on every machine, unless something else
+  needs them: another task or workflow, an open pull request, debug mode, a base branch. A branch the hub did not create stays.
 - **Delete a project, safely**: the hub lists what goes (tasks, workflows, settings, memory, hosted apps, the copies on
   the servers) and warns about branches that are not pushed yet, server by server. You type the project's name to
   confirm. The GitHub repository is never touched, and the Brains keep the history.

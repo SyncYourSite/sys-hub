@@ -519,7 +519,7 @@ export function createServerFor(hub: Hub): Server {
       try {
         if (m === 'GET' && !b) return send(res, 200, { project: String(url.searchParams.get('project') ?? ''), items: hub.tasks.list(String(url.searchParams.get('project') ?? '')) });
         // seulement ce qu'un humain écrit: les champs internes (sous-tâche d'équipe, branche…) ne viennent jamais d'une requête
-        if (m === 'POST' && !b) { notRemoved(body.project); return send(res, 201, hub.tasks.create(String(body.project ?? ''), { title: body.title, description: body.description, priority: body.priority, status: body.status })); }
+        if (m === 'POST' && !b) { notRemoved(body.project); return send(res, 201, hub.tasks.create(String(body.project ?? ''), { title: body.title, description: body.description, priority: body.priority, status: body.status, model: body.model, effort: body.effort })); }
         if (b) {
           if (m === 'GET' && !c) return send(res, 200, { ...hub.tasks.get(b), subtasks: hub.tasks.list(hub.tasks.get(b).project).filter(t => t.parentId === b), files: hub.tasks.files(b) });
           // pièce jointe (capture de l'observateur): l'image seule, par son identifiant
@@ -531,7 +531,10 @@ export function createServerFor(hub: Hub): Server {
           if (m === 'POST' && c === 'attachments' && !d) return send(res, 200, hub.tasks.addAttachments(b, body.images));
           if (m === 'DELETE' && c === 'attachments' && d) return send(res, 200, hub.tasks.removeAttachment(b, d));
           if (m === 'PATCH' && !c) return send(res, 200, hub.tasks.update(b, body, 'toi'));
-          if (m === 'DELETE' && !c) { hub.tasks.remove(b); return send(res, 200, { ok: true }); }
+          // ce que « Supprimer » emporterait (workflow, branches), puis la suppression. stop=1: arrête d'abord son workflow;
+          // branches=1: ses branches Git aussi, si rien d'autre ne s'en sert. Sans ces options: la tâche seule
+          if (m === 'GET' && c === 'removal' && !d) return send(res, 200, await hub.taskDel.preview(b));
+          if (m === 'DELETE' && !c) return send(res, 200, await hub.taskDel.remove(b, { stop: url.searchParams.get('stop') === '1', branches: url.searchParams.get('branches') === '1' }));
           if (m === 'POST' && c === 'launch') {
             const t = hub.tasks.get(b); const pipeline = String(body.pipeline ?? '') || hub.confOf(t.project).workflow;
             if (!pipeline) throw bad('choisis un workflow');
@@ -541,7 +544,7 @@ export function createServerFor(hub: Hub): Server {
             const t = hub.tasks.get(b);
             const slug = t.title.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
             const name = String(body.name ?? '').trim() || `feat/${t.key.toLowerCase()}${slug ? `-${slug}` : ''}`;
-            const r = await hub.git.createBranch(t.project, name, t.base); hub.tasks.update(b, { branch: name });
+            const r = await hub.git.createBranch(t.project, name, t.base); hub.tasks.madeBranch(b, name);
             return send(res, 200, r);
           }
           if (m === 'POST' && (c === 'push' || c === 'pr' || c === 'commit')) {

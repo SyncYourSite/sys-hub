@@ -57,6 +57,18 @@ const FILE_RE = /^[a-z0-9][a-z0-9._-]*$/;
 export const MODEL_RE = /^[a-z0-9][a-z0-9.\[\]-]{0,63}$/;
 /** Niveaux d'effort de claude (--effort), du plus léger au plus poussé. */
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+/** Modèle et effort choisis pour une tâche ou un lancement: vide (null), ceux du workflow. « auto » n'est pas un modèle: il
+ *  appartient aux étapes d'un workflow qui a une analyse. */
+export function okModel(v: unknown): string | null {
+  const m = v === undefined || v === null ? '' : String(v).trim(); if (!m) return null;
+  if (m === 'auto' || !MODEL_RE.test(m)) throw new Error('modèle invalide');
+  return m;
+}
+export function okEffort(v: unknown): string | null {
+  const e = v === undefined || v === null ? '' : String(v).trim(); if (!e) return null;
+  if (!(EFFORTS as readonly string[]).includes(e)) throw new Error(`effort inconnu : ${EFFORTS.join(', ')}`);
+  return e;
+}
 const WHENS = ['always', 'pass', 'fail', 'ok', 'fix'];
 const TYPES: StepType[] = ['input', 'agent', 'script', 'gate', 'command', 'team'];
 export const TEAM_MAX_TASKS = 20;
@@ -284,6 +296,8 @@ interface PRow {
   app_run: string | null;
   /** Lancement rapide (« Rapide »): voir fastSkips. */
   fast: number | null;
+  /** Modèle et effort choisis pour la tâche: ils passent avant ceux des étapes, pour tous ses agents. null: ceux du workflow. */
+  model: string | null; effort: string | null;
   /** Correction rapide: l'étape qui corrige rend la main à cette relecture, sans repasser par le test. JSON { step, gate }. */
   direct: string | null;
   /** Synchronisation avec la branche de base: la dernière (JSON SyncState), et les étapes qui attendent sa fin (JSON Entry[]). */
@@ -501,6 +515,7 @@ export class PipelineEngine extends EventEmitter {
   private skipping = new Set<string>();
   constructor(o: EngineOptions) {
     super(); this.db = o.db; this.runs = o.runs; this.getNodes = o.nodes; this.ctx = o.ctx; this.log = o.log ?? (() => {}); this.hooks = o.hooks ?? {};
+    this.runs.retune = (r, t) => this.retune(r, t);
     this.runs.on('run:finished', (r: RunRow) => this.enqueue(() => this.onFinished(r)));
     this.runs.on('run:resolved', ({ parent, child }: { parent: RunRow; child?: RunRow }) => this.enqueue(async () => {
       if (!parent.pipeline_run_id || child?.purpose === 'chat') return;
@@ -536,8 +551,8 @@ export class PipelineEngine extends EventEmitter {
   /** opts.images: identifiants d'uploads (pièces jointes et images des commentaires d'une tâche), donnés aux premiers agents. */
   /** base: la branche de base de ce lancement seulement (une tâche peut en choisir une autre que celle du projet).
    *  fast: lancement rapide d'une petite tâche (fastSkips en plus des étapes à sauter, consigne courte, effort moyen au plus). */
-  async start(yamlText: string, task: string, opts: { repo?: string; skip?: string[]; external?: ExtItem[]; branch?: string; images?: string[]; base?: string; fast?: boolean } = {}): Promise<string> {
-    const images = this.imageIds(opts.images, RUN_IMAGES);
+  async start(yamlText: string, task: string, opts: { repo?: string; skip?: string[]; external?: ExtItem[]; branch?: string; images?: string[]; base?: string; fast?: boolean; model?: string | null; effort?: string | null } = {}): Promise<string> {
+    const images = this.imageIds(opts.images, RUN_IMAGES); const model = okModel(opts.model); const effort = okEffort(opts.effort);
     // le projet choisi au lancement donne le dépôt (workflow commun): une étape sans « repo » le prend
     const v = parsePipelineText(yamlText, { ...this.ctx(), ...(opts.repo ? { repoAtLaunch: true } : {}) });
     if (!v.pipeline) throw new Error(`pipeline invalide: ${v.errors.join(' ; ')}`);
@@ -554,8 +569,8 @@ export class PipelineEngine extends EventEmitter {
     const skip = [...new Set([...this.checkSkip(p, opts.skip), ...(opts.fast ? fastSkips(p) : [])])];
     const id = `p_${randomBytes(6).toString('hex')}`;
     const repo = p.repo ?? '';
-    this.db.run(`INSERT INTO pipeline_runs(id,pipeline,spec,task,repo,branch,state,created_at,skip,base,fast) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-      id, p.name, JSON.stringify(p), task.trim().slice(0, TASK_MAX), repo, opts.branch ?? taskBranch(task, id), 'running', Date.now(), JSON.stringify(skip), base, opts.fast ? 1 : null);
+    this.db.run(`INSERT INTO pipeline_runs(id,pipeline,spec,task,repo,branch,state,created_at,skip,base,fast,model,effort) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      id, p.name, JSON.stringify(p), task.trim().slice(0, TASK_MAX), repo, opts.branch ?? taskBranch(task, id), 'running', Date.now(), JSON.stringify(skip), base, opts.fast ? 1 : null, model, effort);
     for (const e of ext) this.db.run('INSERT OR IGNORE INTO pipeline_ext(pipeline_run_id,source,ext_id,ext_key,ext_url,title) VALUES(?,?,?,?,?,?)', id, e.source, e.id, e.key, e.url, e.title);
     await this.enqueue(async () => {
       for (const s of p.steps.filter(x => x.type === 'input')) await this.fire(id, s.id, 'always', null, undefined, images);
@@ -904,7 +919,7 @@ export class PipelineEngine extends EventEmitter {
     const app = changes ? null : this.prepareApp(prId, step);
     if (app && step.type === 'agent' && step.browser && this.seesApp(app, nodeId)) prompt += appBrief(app);
     if (pr.fast && changes && step.type === 'agent' && !resume) prompt += `\n\n${FAST_BRIEF}`;
-    const model = step.model === 'auto' ? await this.autoModel(prId, step) : step.model; const effort = this.effortOf(pr, step);
+    const model = await this.modelFor(pr, step); const effort = this.effortOf(pr, step);
     const attachments = step.type === 'agent' ? this.attachmentsFor(images) : undefined; const expects = this.expectsOf(p, step);
     const task: TaskSpec = step.type === 'script'
       ? { kind: 'script', script: step.script, repo, branch: pr.branch, ...this.baseSpec(pr), wt_of: wtOf, detach: !!step.detach, prompt: '' }
@@ -928,8 +943,25 @@ export class PipelineEngine extends EventEmitter {
     const out = [...(vn ? [vn] : []), ...(team ? [tasksFile(team)] : []), ...(step.plan ? ['plan.json'] : []), ...(step.push ? [COMMITS] : [])];
     return [...new Set(out.length ? out : p.edges.filter(e => e.from === step.id).flatMap(e => e.handoff?.files ?? []))];
   }
-  /** L'effort d'une étape: le sien, moyen au plus pour un lancement rapide. */
-  private effortOf(pr: PRow, step: Step): string | undefined { return pr.fast && step.effort !== 'low' ? 'medium' : step.effort; }
+  /** L'effort d'une étape: celui choisi pour la tâche, sinon le sien (moyen au plus pour un lancement rapide). */
+  private effortOf(pr: PRow, step: Step): string | undefined { return pr.effort ?? (pr.fast && step.effort !== 'low' ? 'medium' : step.effort); }
+  /** Le modèle d'une étape: celui choisi pour la tâche, sinon le sien (« auto »: celui de l'analyse). */
+  private async modelFor(pr: PRow, step: Step): Promise<string | undefined> { return pr.model ?? (step.model === 'auto' ? await this.autoModel(pr.id, step) : step.model); }
+  /** Change le modèle et l'effort d'un lancement: pour les agents qui n'ont pas encore démarré (et ceux qu'on relance). */
+  setTuning(prId: string, t: { model?: unknown; effort?: unknown }) {
+    const pr = this.row(prId); if (!pr) throw new Error('lancement inconnu');
+    if (['done', 'cancelled'].includes(pr.state)) throw new Error('ce lancement est terminé');
+    this.db.run('UPDATE pipeline_runs SET model=?, effort=? WHERE id=?', t.model === undefined ? pr.model : okModel(t.model), t.effort === undefined ? pr.effort : okEffort(t.effort), prId);
+    this.emit('pipeline:state', { prId, state: pr.state });
+  }
+  /** Un agent relancé prend le choix actuel de la tâche, pas celui de son premier départ. Rien de choisi: ceux de son étape
+   *  (« auto »: il garde le modèle qu'il avait, son analyse n'est pas relue). */
+  private retune(r: RunRow, t: TaskSpec): TaskSpec {
+    const pr = r.pipeline_run_id && !r.purpose && (t.kind ?? 'agent') === 'agent' ? this.row(r.pipeline_run_id) : undefined;
+    const step = pr && this.spec(pr).steps.find(s => s.id === r.step_id); if (!pr || !step) return t;
+    const { model: was, effort: _e, ...rest } = t; const model = pr.model ?? (step.model === 'auto' ? was : step.model); const effort = this.effortOf(pr, step);
+    return { ...rest, ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+  }
 
   // ───────────── équipe: un manager découpe, plusieurs agents dev en parallèle, le hub fusionne ─────────────
   /** Nombre de devs d'une équipe: celui des réglages du projet, sinon celui de l'étape (3 par défaut). */
@@ -1120,7 +1152,7 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
         try { again = this.runs.retry(prev.id); } catch (e) { this.log(`${step.id}: reprise de la tâche ${t.key} impossible (${(e as Error).message}), elle repart de zéro`); }
         if (again) { this.setTask(t, { state: 'running', agent: slot, note: null }); continue; }
       }
-      const model = step.model === 'auto' ? await this.autoModel(prId, step) : step.model; const effort = this.effortOf(pr, step);
+      const model = await this.modelFor(pr, step); const effort = this.effortOf(pr, step);
       let ids: string[] = []; try { ids = JSON.parse(meta.images ?? '[]'); } catch { /* images illisibles: la manche part sans */ }
       const attachments = this.attachmentsFor(Array.isArray(ids) ? ids.map(String) : []);
       const task: TaskSpec = { kind: 'agent', role: step.role, repo, branch: t.branch, ...this.baseSpec(pr, base), prompt: this.teamPrompt(pr, step, t, tasks, meta.mission ?? '', slot) + this.contextBlock(repo),
@@ -1778,7 +1810,7 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
     });
     return {
       id: pr.id, pipeline: pr.pipeline, task: pr.task, repo: pr.repo, branch: pr.branch, state: pr.state,
-      stuckReason: pr.stuck_reason, stuckStep: pr.stuck_step ?? null, skip: JSON.parse(pr.skip ?? '[]'), fast: !!pr.fast, iterations: JSON.parse(pr.iterations), created_at: pr.created_at,
+      stuckReason: pr.stuck_reason, stuckStep: pr.stuck_step ?? null, skip: JSON.parse(pr.skip ?? '[]'), fast: !!pr.fast, model: pr.model ?? null, effort: pr.effort ?? null, iterations: JSON.parse(pr.iterations), created_at: pr.created_at,
       spec: { ...p, steps: undefined, edges: p.edges }, steps,
       edgeEvents: this.db.all('SELECT edge_id, ts, from_run, to_run FROM edge_events WHERE pipeline_run_id=? ORDER BY ts', prId),
     };

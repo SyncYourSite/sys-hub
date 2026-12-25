@@ -549,7 +549,7 @@ describe('API /api/tasks', () => {
     }
     assert.equal((await call('GET', `/api/tasks/${id}`)).body.status, 'review', 'les refus ne changent rien');
     assert.equal((await call('PATCH', '/api/tasks/t_inconnue', { status: 'done' })).status, 404);
-    const d = await call('DELETE', `/api/tasks/${id}`); assert.equal(d.status, 200); assert.deepEqual(d.body, { ok: true });
+    const d = await call('DELETE', `/api/tasks/${id}`); assert.equal(d.status, 200); assert.deepEqual(d.body, { ok: true, branches: [] });
     assert.equal((await call('GET', `/api/tasks/${id}`)).status, 404);
     assert.equal((await call('DELETE', `/api/tasks/${id}`)).status, 404);
   });

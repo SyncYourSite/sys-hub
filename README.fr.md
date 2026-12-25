@@ -126,6 +126,10 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 - **Sauter des étapes pour une tâche** : la ligne « Étapes » du panneau d'une tâche liste celles de son workflow. Décoche
   Test et Sécurité, par exemple, pour tester toi-même l'application à la relecture. Le choix reste sur la tâche pour ses
   prochains lancements ; pendant un lancement, il vaut pour les étapes qui n'ont pas encore commencé.
+- **Modèle et effort d'une tâche** : « Modèle » et « Effort », dans la fenêtre de nouvelle tâche et dans la fiche, choisissent
+  le modèle Claude (Sonnet, Opus, Fable, Haiku) et le niveau d'effort (bas à max) de tous ses agents. Ils passent avant ceux
+  des étapes du workflow. Le choix reste sur la tâche ; pendant un lancement, il vaut pour les agents pas encore démarrés et
+  ceux que tu relances. Laissés sur « Comme le workflow », rien ne change.
 - **Lancement rapide d'une petite tâche** : « Rapide », à côté de « Lancer », donne toute la demande à un seul dev, puis à
   ta relecture. Le manager, le test et la sécurité sont sautés (une vérification reste quand aucune relecture humaine ne
   la suit), la consigne est courte et l'effort `medium` au plus. Le lancement suivant de la tâche redevient normal.
@@ -246,6 +250,10 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
   Si la machine n'a pas encore d'identité Git, le compte lui en donne une pour ses commits (son nom et son adresse
   `noreply` de GitHub). Sans compte non plus, les commits sont signés `sys-hub`. La carte de la machine montre l'identité
   utilisée.
+- **Supprimer une tâche avec sa branche** : la corbeille d'une carte ou de la fiche. La fenêtre dit d'abord ce qui se perd (les
+  commits pas encore fusionnés). Son workflow et ses agents s'arrêtent, puis ses branches partent, sur origin et sur chaque
+  machine, sauf si autre chose en a besoin : une autre tâche ou un autre workflow, une pull request ouverte, le mode debug, une
+  branche de base. Une branche que le hub n'a pas créée reste.
 - **Supprimer un projet, sans risque** : le hub liste ce qui part (tâches, workflows, réglages, mémoire, applications
   hébergées, copies sur les serveurs) et te prévient des branches pas encore poussées, serveur par serveur. Tu tapes le
   nom du projet pour confirmer. Le dépôt GitHub n'est jamais touché, et les Brains gardent l'historique.

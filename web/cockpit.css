@@ -362,6 +362,11 @@ button.fb .fb-tg { flex: none; width: 6px; height: 6px; border-radius: 50%; back
 .tk.dragging { opacity: .4; border-style: dashed; box-shadow: none; }
 .tk-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .tk-key { font-family: var(--mono); font-size: 10.5px; color: var(--muted); letter-spacing: .02em; white-space: nowrap; }
+/* corbeille d'une carte: au survol ou au clavier, toujours visible au doigt; elle ne change pas la hauteur de la ligne */
+button.tk-del { width: 22px; height: 22px; margin: -4px -4px -4px 0; padding: 0; display: inline-grid; place-items: center; border-radius: 6px; color: var(--muted); opacity: 0; }
+.tk:hover button.tk-del, .tk:focus-visible button.tk-del, button.tk-del:focus-visible { opacity: 1; }
+button.tk-del:hover { color: color-mix(in oklab, var(--bad) 85%, var(--ink)); background: color-mix(in oklab, var(--bad) 12%, transparent); }
+@media (hover: none) { button.tk-del { opacity: 1; width: 32px; height: 32px; margin: -8px -8px -8px 0; } }
 .tk-sub { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--muted); }
 .tk-title { font-size: 13px; font-weight: 550; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
 .tk-blocked { display: flex; gap: 5px; align-items: flex-start; font-size: 11.5px; color: var(--bad); }
@@ -562,6 +567,7 @@ button.gv-ref.on { box-shadow: 0 0 0 2px color-mix(in oklab, var(--gv) 45%, tran
 .modal-card h3 { display: flex; align-items: center; gap: 6px; font-size: 16px; font-weight: 650; }
 .modal-card .field { display: flex; flex-direction: column; gap: 5px; }
 .modal-card .field label { font-size: 12.5px; font-weight: 550; }
+.modal-card .nt-tune { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; } .nt-tune select { width: 100%; min-width: 0; }
 .modal-card .row.end { justify-content: flex-end; }
 .modal-card .row.end button { display: inline-flex; align-items: center; gap: 6px; }
 .modal-card code { font-family: var(--mono); font-size: 12px; padding: 1px 5px; border-radius: 4px; background: var(--panel2); }

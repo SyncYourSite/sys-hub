@@ -80,6 +80,8 @@ export class RunManager extends EventEmitter {
   private deferred = new Map<string, { until: number; since: number }>();
   /** Préparation asynchrone juste avant l'envoi à la machine (ex. démarrer le navigateur de test sur la VM Docker). */
   prepare?: (run: RunRow, node: NodeConf, task: TaskSpec) => TaskSpec | Promise<TaskSpec>;
+  /** Un run relancé: son modèle et son effort d'après le choix actuel de sa tâche (le moteur les connaît). */
+  retune?: (run: RunRow, task: TaskSpec) => TaskSpec;
   log: (msg: string) => void;
 
   constructor(o: RunManagerOptions) {
@@ -743,7 +745,7 @@ export class RunManager extends EventEmitter {
     // déjà relancé (double clic, page pas à jour): jamais deux sessions dans le même worktree. Une discussion finie ne compte pas.
     for (let n = r.resolved_by ? this.get(r.resolved_by) : undefined, k = 0; n && k < 100; n = n.resolved_by ? this.get(n.resolved_by) : undefined, k++)
       if (n.purpose !== 'chat' || !['done', 'failed', 'lost', 'cancelled'].includes(n.state)) throw new Error('ce run a déjà été relancé : rafraîchis la page');
-    const task = noReuse(JSON.parse(r.task) as TaskSpec);
+    const old = noReuse(JSON.parse(r.task) as TaskSpec); const task = this.retune?.(r, old) ?? old;
     // un run qui avait démarré garde son worktree (et sa branche): git refuse deux worktrees sur la même branche. « Jamais
     // démarré »: la note entière d'un démarrage raté, en tête (jamais un mot pris ailleurs, comme le titre d'une image non
     // transmise « bouton absent.png »); un « nœud injoignable (essai n) » resté sur un run qui a démarré ensuite ne compte pas

@@ -14,22 +14,23 @@ audit() {
   printf '%s %s\n' "$(date -u +%FT%TZ)" "${c:0:200}" >>"$f" 2>/dev/null || return 0
   if [[ $(wc -c <"$f" 2>/dev/null || echo 0) -gt 1048576 ]]; then tail -n 2000 "$f" >"$f.tmp" && mv "$f.tmp" "$f"; fi
 }
-case "${cmd:-}" in status|tail|stderr|logs|health|preview-http|docker-http|vscode-pipe|vscode-status|vscode-requests|github-status|docker-active|docker-stacks|docker-status|docker-watch|docker-ps|docker-clogs|docker-tail|docker-client-status|docker-browser-pipe|git-graph|git-branches|git-diff|repo-check) ;; *) audit ;; esac
+case "${cmd:-}" in status|tail|stderr|logs|health|preview-http|docker-http|vscode-pipe|vscode-status|vscode-requests|github-status|docker-active|docker-stacks|docker-status|docker-watch|docker-ps|docker-clogs|docker-tail|docker-client-status|docker-browser-pipe|git-graph|git-branches|git-diff|git-drop-check|repo-check) ;; *) audit ;; esac
 id_ok() { [[ "${1:-}" =~ ^[A-Za-z0-9_-]{8,64}$ ]]; }
 case "${cmd:-}" in
   start|status|cancel|push|cleanup|commit)
     # commit: message sur stdin, dans l'espace de travail de la session (refusé par le hub si l'agent travaille encore)
     id_ok "$a1" || bad
     exec "$HUB/bin/run.sh" "$cmd" "$a1" ;;
-  git-graph|git-branches|git-diff|git-branch|git-push|git-pr)
+  git-graph|git-branches|git-diff|git-branch|git-push|git-pr|git-drop-check|git-drop)
     # Git du projet depuis le clone principal: arbre, branches d'origin, diff d'une branche, nouvelle branche, push, pull
     # request (gh). Dernier argument facultatif: la branche de base (« git-graph <dépôt> [base] », « git-diff <dépôt>
-    # <branche> [base] »…); « git-branches <dépôt> » n'en a pas.
+    # <branche> [base] »…); « git-branches <dépôt> » n'en a pas. « git-drop[-check] <dépôt> [base] »: les branches d'une
+    # tâche supprimée, une par ligne sur stdin (git.sh les vérifie).
     [[ "${a1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || bad
     # branche: ni « origin/… », « refs/… », « remotes/… » ni HEAD (une branche locale origin/main masquerait la vraie)
     okb() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$ && "$1" != *..* && ! "$1" =~ ^(origin|refs|remotes)/ && "/$1/" != */HEAD/* ]]; }
     if [[ "$cmd" == git-branches ]]; then [[ -z "${a2:-}" ]] || bad; br=""; base=""
-    elif [[ "$cmd" == git-graph ]]; then [[ -z "${a3:-}" ]] || bad; br=""; base="${a2:-}"
+    elif [[ "$cmd" == git-graph || "$cmd" == git-drop || "$cmd" == git-drop-check ]]; then [[ -z "${a3:-}" ]] || bad; br=""; base="${a2:-}"
     else okb "${a2:-}" || bad; br="$a2"; base="${a3:-}"; fi
     [[ -z "$base" ]] || okb "$base" || bad
     exec "$HUB/bin/git.sh" "${cmd#git-}" "$a1" "$br" "$base" ;;

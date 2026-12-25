@@ -7,7 +7,7 @@
 // sa description, l'avancement du workflow, ses sous-tâches, ses pièces jointes, sa branche; à droite l'activité: commentaires,
 // réponses des agents, événements, et l'envoi d'un message à l'agent qui y travaille.
 import { S, $, h, fill, api, toast, act, confirmDialog, showModal, typing, token, imagePicker, uploadImage, thumbs, openLightbox } from './core.js';
-import { icon, order, explainStuck, pipesOf, isCommon, FAST_TIP } from './flow.js';
+import { icon, order, explainStuck, pipesOf, isCommon, FAST_TIP, MODELS, EFFORTS, tuneName } from './flow.js';
 import { teamModel, activityOf, GROUPS, confOf, knownRuns } from './team.js';
 import { openDiff, newBranchDialog, prDialog, commitDialog, loadGit, reposText, loadBranches, baseSelect } from './gitview.js';
 import { quickTitle } from './blocks.js';
@@ -22,7 +22,7 @@ export const COLS = [
 ];
 const ORDER = COLS.map((c) => c.id);
 /** Aide clavier des cartes (lue par les lecteurs d'écran, invisible à l'écran). */
-const kbdHelp = () => h('p', { id: 'tk-kbd-help', class: 'sr-only', text: 'Entrée ou Espace : ouvrir la tâche. Alt + flèche gauche ou droite : changer de colonne. Alt + flèche haut ou bas : monter ou descendre. À la souris ou au doigt (appui long) : glisser la carte.' });
+const kbdHelp = () => h('p', { id: 'tk-kbd-help', class: 'sr-only', text: 'Entrée ou Espace : ouvrir la tâche. Alt + flèche gauche ou droite : changer de colonne. Alt + flèche haut ou bas : monter ou descendre. Suppr : supprimer la tâche. À la souris ou au doigt (appui long) : glisser la carte.' });
 const STATUS_FR = Object.fromEntries(COLS.map((c) => [c.id, c.label]));
 const PRIO = { urgent: 'Urgente', high: 'Haute', medium: 'Moyenne', low: 'Basse', none: 'Aucune' };
 const LIVE_ST = ['running', 'starting', 'pending', 'waiting_human'];
@@ -355,12 +355,14 @@ export function taskCard(t, { compact = false, drag = true } = {}) {
       if ((e.key === 'Enter' || e.key === ' ') && !e.altKey) { e.preventDefault(); S.hooks.openDrawer({ type: 'task', id: t.id }); return; }
       // le clavier fait ce que fait la souris en glissant la carte
       const mv = e.altKey && { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
-      if (mv) { e.preventDefault(); moveTask(t, ...mv, !!e.currentTarget.closest('.mb')); }
+      if (mv) { e.preventDefault(); moveTask(t, ...mv, !!e.currentTarget.closest('.mb')); return; }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && !t.parentId && e.target === e.currentTarget) { e.preventDefault(); deleteTask(t); }
     } },
   cover ? h('div', { class: 'tk-cover', 'aria-hidden': 'true' }, coverImg(cover)) : null,
   h('div', { class: 'tk-top' }, h('span', { class: 'tk-key', text: t.key }), h('span', { class: 'grow' }),
     t.ext ? h('span', { class: 'bdg outline', text: t.ext.source || 'externe', title: 'Tâche venue d\'un outil externe' }) : null,
-    t.children ? h('span', { class: 'tk-sub', title: 'Sous-tâches de l\'équipe' }, icon('check', 'xs'), `${t.children.done}/${t.children.total}`) : null),
+    t.children ? h('span', { class: 'tk-sub', title: 'Sous-tâches de l\'équipe' }, icon('check', 'xs'), `${t.children.done}/${t.children.total}`) : null,
+    compact || t.parentId ? null : trashBtn(t)),
   h('div', { class: 'tk-title', text: t.title }),
   blocked ? h('div', { class: 'tk-blocked' }, icon('x', 'xs'), h('span', { text: blocked })) : null,
   !compact && ws.length === 1 && (w.node || (w.act && w.act.text)) ? h('div', { class: 'tk-act', title: `${w.label}${w.node ? ` sur ${w.node}` : ''}${w.act && w.act.text ? ` — ${w.act.text}` : ''}` },
@@ -371,6 +373,12 @@ export function taskCard(t, { compact = false, drag = true } = {}) {
     t.pipeline ? h('span', { class: 'tk-wf', title: `Workflow ${t.pipeline}` }, icon('merge', 'xs'), h('span', { text: wfName(t.pipeline) })) : null) : null);
   if (drag) dragSource(el, t);
   return el;
+}
+/** La corbeille d'une carte (au survol; toujours là au doigt): elle n'ouvre pas la tâche et ne prend pas la carte. */
+function trashBtn(t) {
+  const stop = (e) => e.stopPropagation();
+  return h('button', { type: 'button', class: 'ghost tk-del', tabindex: '-1', 'data-key': `tk-del-${t.id}`, title: 'Supprimer la tâche', 'aria-label': `Supprimer ${t.key}`, onpointerdown: stop, onkeydown: stop,
+    onclick: (e) => { stop(e); if (!justDragged()) deleteTask(t); } }, icon('trash', 'xs'));
 }
 /** Repères d'une carte: ≡ description, trombone, bulles, drapeau de priorité, et l'agent au travail (point vivant). */
 function metaRow(t, ws, { nAtt, nCom, prio, compact }) {
@@ -524,6 +532,71 @@ function drop(P) {
     position = a && b ? (a.position + b.position) / 2 : a ? a.position + 1 : b ? b.position - 1 : 0;
   }
   requestMove(t, status, position, { via: 'drag' });
+}
+
+// ---------- supprimer une tâche: la fenêtre dit ce qui part (workflow, branches, travail pas fusionné) avant de supprimer ----------
+/** Un clic sur la corbeille (fiche, menu « ⋯ », carte) ou la touche Suppr sur une carte. */
+export function deleteTask(t) {
+  if (follows(t)) { toast('Sous-tâche d\'une équipe : elle suit le workflow de sa tâche.'); return; }
+  const st = { closed: false, busy: false, plan: null, err: '', branches: true };
+  const body = h('div', { class: 'pdel-body' }); const foot = h('div', { class: 'row end pdel-foot' }); const live = h('div', { class: 'sr-only', 'aria-live': 'polite' });
+  const close = showModal(h('div', { class: 'modal-card pdel tdel' },
+    h('h3', {}, h('span', { class: 'pdel-ic', 'aria-hidden': 'true' }, icon('trash', 'xs')), h('span', {}, 'Supprimer ', h('b', { class: 'pdel-name', text: t.key }), ' ?')), body, live, foot), () => { st.closed = true; });
+  const cancel = h('button', { id: 'confirm-cancel', text: 'Annuler', onclick: () => close() });
+  const go = h('button', { id: 'confirm-ok', class: 'primary danger solid', onclick: () => remove() });
+  const subs = () => items().filter((x) => x.parentId === t.id);
+  const active = () => (st.plan ? ['running', 'waiting', 'stuck'].includes(st.plan.state) || st.plan.working > 0 : wfActive(t));
+  const label = () => fill(go, icon('trash', 'xs'), st.busy ? 'Suppression…' : active() ? 'Arrêter et supprimer' : 'Supprimer');
+  const sum = (b, k) => b.repos.reduce((n, r) => n + (Number(r[k]) || 0), 0);
+  /** Ce qu'une branche emporte: son travail pas encore fusionné, ou rien. */
+  const loss = (b) => {
+    const c = sum(b, 'commits'); const d = sum(b, 'dirty');
+    const parts = [c ? plural(c, 'commit pas encore fusionné', 'commits pas encore fusionnés') : null, d ? plural(d, 'fichier pas commité', 'fichiers pas commités') : null].filter(Boolean);
+    return parts.length ? { bad: true, text: `Tu perds ${parts.join(' et ')}.` } : { bad: false, text: b.repos.some((r) => r.pr === 'merged') ? 'Tout son travail est déjà fusionné : rien ne se perd.' : 'Aucun travail à elle : rien ne se perd.' };
+  };
+  const row = (ic, b, sub, bad) => h('li', {}, icon(ic, 'xs'), h('div', { class: 'pdel-li' }, h('span', { class: 'tdel-br', text: b.branch }), h('span', { class: `pdel-sub${bad ? ' bad' : ''}` }, sub)));
+  function branchPart() {
+    if (!st.plan && !st.err) return h('div', { class: 'pdel-load' }, h('span', { class: 'pdel-spin', 'aria-hidden': 'true' }), 'Je regarde ce que contient sa branche…');
+    if (st.err) return h('div', { class: 'pdel-err' }, h('b', { text: 'Branche pas vérifiée : ' }), `${st.err}. Si tu supprimes la tâche, sa branche reste.`);
+    const goes = st.plan.branches.filter((b) => !b.why); const stays = st.plan.branches.filter((b) => b.why);
+    const box = h('input', { type: 'checkbox', id: 'tdel-branches', checked: st.branches || null, onchange: (e) => { st.branches = e.target.checked; } });
+    const linkOf = (b) => { const r = b.repos.find((x) => x.url && ['open', 'target'].includes(x.pr)); return r ? h('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer', text: 'Voir la pull request' }) : null; };
+    return [
+      goes.length ? h('section', { class: 'pdel-sec gone' },
+        h('label', { class: 'tdel-check', for: 'tdel-branches' }, box, h('b', { text: goes.length > 1 ? `Supprimer aussi ses ${goes.length} branches` : 'Supprimer aussi sa branche' })),
+        h('ul', { class: 'pdel-list' }, goes.map((b) => { const l = loss(b); return row('branch', b, l.text, l.bad); }))) : null,
+      stays.length ? h('section', { class: 'pdel-sec keep' }, h('h4', { text: stays.length > 1 ? 'Branches gardées' : 'Branche gardée' }),
+        h('ul', { class: 'pdel-list' }, stays.map((b) => { const a = linkOf(b); return row('branch', b, [cap(b.why), '. ', a]); }))) : null,
+      goes.length && st.plan.missed.length ? h('p', { class: 'pdel-lead', text: `${st.plan.missed.join(', ')} ne répond pas : une copie de la branche peut y rester.` }) : null,
+    ];
+  }
+  function paint() {
+    if (st.closed) return;
+    const n = subs().length;
+    fill(body, h('p', { class: 'tdel-title', text: t.title }),
+      h('p', { class: 'pdel-lead', text: `La tâche${n > 1 ? `, ses ${n} sous-tâches` : n ? ', sa sous-tâche' : ''}, ses commentaires et ses pièces jointes disparaissent pour de bon.${active() ? ' Son workflow s\'arrête, et ses agents aussi.' : ''}` }),
+      branchPart());
+    label(); go.disabled = st.busy || (!st.plan && !st.err);
+  }
+  async function remove() {
+    if (st.busy) return; st.busy = true; paint(); live.textContent = 'Suppression en cours';
+    const box = $('#tdel-branches'); if (box) box.disabled = true;
+    const want = !st.err && st.branches && !!st.plan;
+    try {
+      // sa fiche se ferme d'abord: le tableau perd la tâche avant la fin (ses branches partent ensuite), elle relirait une tâche partie
+      const d = S.drawer; if (d && d.type === 'task' && [t.id, ...subs().map((k) => k.id)].includes(d.id)) S.hooks.closeDrawer();
+      const r = await api(`/api/tasks/${t.id}?stop=1${want ? '&branches=1' : ''}`, 'DELETE');
+      const kept = r.branches.filter((b) => !b.deleted); const gone = r.branches.length - kept.length; const left = [...new Set(r.branches.flatMap((b) => (b.deleted ? b.left : [])))];
+      toast([`${t.key} supprimée${gone ? (gone > 1 ? `, ses ${gone} branches aussi` : ', sa branche aussi') : ''}.`, kept.length ? `Branche gardée : ${kept[0].why}.` : '', left.length ? `Une copie peut rester sur ${left.join(', ')}.` : ''].filter(Boolean).join(' '));
+      close();
+      await loadTasks(t.project).catch(() => {}); S.hooks.render(); S.hooks.refresh();
+    } catch (e) {
+      st.busy = false; if (st.closed) { toast(`${t.key} pas supprimée : ${e.message}`); return; }
+      paint(); body.append(h('div', { class: 'pdel-err' }, h('b', { text: 'Pas supprimée : ' }), e.message)); live.textContent = `Pas supprimée : ${e.message}`;
+    }
+  }
+  fill(foot, cancel, go); paint(); cancel.focus();
+  api(`/api/tasks/${t.id}/removal`).then((p) => { st.plan = p; }, (e) => { st.err = e.message; }).then(() => { const was = document.activeElement === cancel; paint(); if (was && !st.closed) go.focus(); });
 }
 
 // ---------- déplacer une tâche: les mêmes règles partout (glisser, clavier, menu du statut) ----------
@@ -788,7 +861,7 @@ function currentStep(snap) {
   if (snap.state === 'stuck' && snap.stuckStep) { const s = all.find((x) => x.id === snap.stuckStep); if (s) return s; }
   return all.find((s) => ['wait'].includes(STEP_CLS[s.state])) || all.find((s) => STEP_CLS[s.state] === 'run') || (snap.state === 'stuck' ? all.find((s) => STEP_CLS[s.state] === 'bad') : null) || null;
 }
-const EV_KIND = { status: 'pulse', launched: 'play', review: 'eye', fix: 'refresh', validated: 'check', done: 'check', cancelled: 'stop', stuck: 'x', pr: 'pr', sync: 'merge' };
+const EV_KIND = { status: 'pulse', launched: 'play', review: 'eye', fix: 'refresh', validated: 'check', done: 'check', cancelled: 'stop', stuck: 'x', pr: 'pr', sync: 'merge', model: 'cpu', effort: 'brain' };
 const EV_ICON = [[/^statut/i, 'pulse'], [/correction/i, 'refresh'], [/valid/i, 'check'], [/bloqu|échec|erreur/i, 'x'], [/annul|arrêt/i, 'stop'], [/relanc|lanc/i, 'play'], [/relecture/i, 'eye'], [/termin|fini|livr/i, 'check'], [/pièce|image/i, 'paperclip']];
 
 export async function taskPanel(el, d, head) {
@@ -967,10 +1040,6 @@ function panel(d, t0) {
     await act(() => api(`/api/pipeline-runs/${t.pipelineRunId}/cancel`, 'POST', {}), 'Workflow arrêté.');
     refresh(true);
   }
-  async function del(t) {
-    if (!await confirmDialog({ title: `Supprimer ${t.key} ?`, text: 'La tâche, ses sous-tâches, ses commentaires et ses pièces jointes disparaissent du tableau (la branche Git reste).', ok: 'Supprimer', danger: true })) return;
-    act(async () => { await api(`/api/tasks/${t.id}`, 'DELETE'); await loadTasks(t.project); S.hooks.closeDrawer(); }, 'Tâche supprimée.');
-  }
 
   // ---- en-tête: clé, titre, statut, priorité, « ⋯ », et la phrase qui dit ce qui se passe ----
   function statusBtn(t, key) {
@@ -986,13 +1055,13 @@ function panel(d, t0) {
       () => Object.keys(PRIO).map((k) => ({ label: PRIO[k], radio: true, on: k === p, icon: h('span', { class: `td-flag p-${k}`, 'aria-hidden': 'true' }, icon('flag', 'xs')), run: () => { if (k !== p) save({ priority: k }, `Priorité : ${PRIO[k].toLowerCase()}.`); } })), 'Priorité');
   }
   function moreBtn(t) {
-    const delWhy = wfActive(t) ? 'Un workflow travaille sur cette tâche : arrête-le d\'abord.' : follows(t) ? 'Sous-tâche d\'une équipe : elle suit le workflow.' : '';
+    const delWhy = follows(t) ? 'Sous-tâche d\'une équipe : elle suit le workflow.' : '';
     const open = t.live && ['running', 'waiting', 'stuck'].includes(t.live.pipelineState);
     return menuBtn({ class: 'ghost sm td-more', 'data-key': 'tp-more', 'aria-label': 'Plus d\'actions sur la tâche', title: 'Plus d\'actions' }, [icon('dots')], () => [
       t.pipelineRunId ? { label: 'Voir le workflow', icon: icon('merge', 'xs'), run: () => openWorkflow(t) } : null,
       open ? { label: 'Arrêter le workflow…', icon: icon('stop', 'xs'), run: () => stopWorkflow(t) } : null,
       '-',
-      { label: 'Supprimer la tâche…', icon: icon('trash', 'xs'), danger: true, why: delWhy, run: () => del(t) },
+      { label: 'Supprimer la tâche…', icon: icon('trash', 'xs'), danger: true, why: delWhy, run: () => deleteTask(t) },
     ], 'Actions de la tâche');
   }
   function titleEl(t) {
@@ -1016,7 +1085,8 @@ function panel(d, t0) {
       h('div', { class: 'td-crumbs' }, h('span', { class: 'td-key', text: t.key }),
         t.parentId ? h('button', { type: 'button', class: 'ghost sm td-parent', 'data-key': 'tp-parent', onclick: () => S.hooks.openDrawer({ type: 'task', id: t.parentId }) }, icon('right', 'xs'), parent ? `Sous-tâche de ${parent.key}` : 'Tâche parente') : null,
         t.ext ? (t.ext.url ? h('a', { class: 'bdg outline', href: t.ext.url, target: '_blank', rel: 'noopener noreferrer', text: `${t.ext.source || 'externe'} ↗` }) : h('span', { class: 'bdg outline', text: t.ext.source || 'externe' })) : null,
-        h('span', { class: 'grow' }), moreBtn(t)),
+        h('span', { class: 'grow' }),
+        follows(t) ? null : h('button', { type: 'button', class: 'ghost sm td-del', 'data-key': 'tp-del', onclick: () => deleteTask(t) }, icon('trash', 'xs'), 'Supprimer'), moreBtn(t)),
       h('div', { class: 'td-title-row' }, titleEl(t), h('div', { class: 'td-chips' }, statusBtn(t, 'tp-status'), prioBtn(t, 'tp-prio'))),
       stateLine(t));
   }
@@ -1158,6 +1228,8 @@ function panel(d, t0) {
               : muted(t.parentId && t.status === 'done' ? 'Un dev de l\'équipe' : 'Personne')),
       row('merge', 'Workflow', wf),
       skipEl ? row('check', 'Étapes', skipEl) : null,
+      t.parentId ? null : row('cpu', 'Modèle', tunePick(t, 'model', 'Modèle', MODELS)),
+      t.parentId ? null : row('brain', 'Effort', tunePick(t, 'effort', 'Effort', EFFORTS)),
       row('branch', 'Branche', t.branch ? h('span', { class: 'td-val-row' }, h('span', { class: 'td-br', title: t.branch }, icon('branch', 'xs'), h('span', { text: t.branch })), push) : muted('Pas encore de branche')),
       row('clock', 'Créée', h('span', {}, timeEl(t.createdAt), t.origin && t.origin !== 'hub' ? muted(` · ${{ auto: 'par un workflow', team: 'par le manager', observer: 'par l\'observateur' }[t.origin] || t.origin}`) : null)),
       row('pencil', 'Modifiée', timeEl(t.updatedAt)));
@@ -1332,6 +1404,17 @@ function panel(d, t0) {
     })));
   }
 
+  // ---- modèle Claude et niveau d'effort de tous les agents de cette tâche: ceux du workflow, ou les tiens. Gardés pour les
+  // prochains lancements; pendant un lancement, pour les agents qui n'ont pas démarré ----
+  function tunePick(t, key, label, list) {
+    const v = t[key] || ''; const busy = wfActive(t);
+    const opts = [['', 'Comme le workflow'], ...list, ...(v && !list.some(([k]) => k === v) ? [[v, v]] : [])];
+    const set = (x) => { if (x === v) return; act(async () => { const r = await api(`/api/tasks/${t.id}`, 'PATCH', { [key]: x }); t[key] = r[key]; refresh(true); },
+      `${label} : ${x ? tuneName(list, x) : 'comme le workflow'}${busy ? ', pour les agents qui n\'ont pas encore démarré' : ''}.`); };
+    const name = v ? tuneName(list, v) : 'Comme le workflow';
+    return menuBtn({ class: `ghost td-val${v ? '' : ' soft'}`, 'data-key': `tp-${key}`, 'aria-label': `${label} des agents de ${t.key} : ${name}. Changer` }, [h('span', { text: name }), icon('chevron', 'xs')],
+      () => opts.map(([k, text]) => ({ label: text, radio: true, on: k === v, run: () => set(k) })), label);
+  }
   // ---- étapes du workflow pour cette tâche: décochée, une étape est sautée (ex. Test et Sécurité, pour tester toi-même
   // l'application à la relecture). Gardé pour les prochains lancements; pendant un lancement, celles qui n'ont pas commencé ----
   function skipPick(t) {

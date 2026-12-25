@@ -132,6 +132,10 @@ const MIGRATIONS: [table: string, column: string, ddl: string][] = [
   ['pipeline_runs', 'base', 'TEXT'],
   ['tasks', 'base', 'TEXT'],
   ['tasks', 'skip', 'TEXT'],
+  // branche créée par « Créer la branche » de la tâche: la seule, avec celles des workflows (hub/…), que sa suppression peut emporter
+  ['tasks', 'own_branch', 'TEXT'],
+  // modèle Claude et niveau d'effort choisis pour une tâche (et son lancement): null, ceux de chaque étape du workflow
+  ['tasks', 'model', 'TEXT'], ['tasks', 'effort', 'TEXT'], ['pipeline_runs', 'model', 'TEXT'], ['pipeline_runs', 'effort', 'TEXT'],
   // connaissance du projet proposée par une étape « knowledge: true », en attente de la relecture humaine qui la suit
   ['pipeline_runs', 'knowledge', 'TEXT'], ['pipeline_runs', 'knowledge_at', 'INT'], ['pipeline_runs', 'knowledge_step', 'TEXT'],
   // application de la prochaine relecture, construite pendant l'étape d'avant (run « preview » sans relecture encore)

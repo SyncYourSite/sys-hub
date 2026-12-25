@@ -4,6 +4,12 @@
 import { S, h, svg, fill } from './core.js';
 
 /** Le lancement « Rapide » d'une petite tâche, dit pareil partout. */
+// Les modèles Claude (claude --model) et les niveaux d'effort (claude --effort): plus il est haut, plus l'agent réfléchit (et
+// consomme) avant d'agir. Sans l'entrée vide: elle dit autre chose selon l'endroit (étape: le compte, tâche: le workflow)
+export const MODELS = [['sonnet', 'Sonnet · équilibré'], ['opus', 'Opus · très capable'], ['fable', 'Fable · demande un Claude Code récent'], ['haiku', 'Haiku · rapide et économique']];
+export const EFFORTS = [['low', 'Bas · rapide, pour les petites tâches'], ['medium', 'Moyen'], ['high', 'Élevé'], ['xhigh', 'Très élevé'], ['max', 'Max · le plus poussé, le plus lent']];
+/** Le nom court d'un modèle ou d'un effort (un nom complet de modèle reste tel quel). */
+export const tuneName = (list, v) => { const x = list.find(([k]) => k === v); return x ? x[1].split(' · ')[0] : v; };
 export const FAST_TIP = 'Petite tâche : un seul dev, puis ta relecture. Le manager, le test et la sécurité sont sautés.';
 // icônes 24×24 au trait (dessinées pour le hub)
 const ICONS = {

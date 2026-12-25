@@ -3,17 +3,16 @@
 // par le hub, enregistrement dans Brains (projects/<projet>/pipelines/<fichier>.yml). Mode YAML pour tout le reste.
 // Un workflow commun (global/pipelines/<fichier>.yml) sert à tous les projets: il travaille sur celui choisi au lancement.
 import { S, $, h, fill, api, toast, confirmDialog } from './core.js';
-import { icon, iconOf, purpose, explain, renderFlow, projects, COMMON, isCommon } from './flow.js';
+import { icon, iconOf, purpose, explain, renderFlow, projects, COMMON, isCommon, MODELS as ALL_MODELS, EFFORTS as ALL_EFFORTS } from './flow.js';
 import { allProjects } from './projects.js';
 
 const W = () => (S.wf ||= { id: null, def: null, draft: null, desc: '', dirty: false, sel: null, mode: 'form', check: null, meta: null, rev: 0 });
 const TYPE_FR = { input: 'Ta tâche (point de départ)', agent: 'Agent Claude Code', script: 'Script automatique (sans IA)', gate: 'Ta relecture', command: 'Commande du hub', team: 'Équipe de devs (en parallèle)' };
 const WHEN_FR = { always: 'quand elle a fini', pass: 'si réussi', fail: 'si échec', ok: 'si tu valides', fix: 'si tu demandes une correction' };
 const WHENS_FOR = (t) => (t === 'input' ? ['always'] : t === 'gate' ? ['ok', 'fix'] : t === 'agent' || t === 'script' || t === 'team' ? ['always', 'pass', 'fail'] : ['always']);
-// niveau d'effort de claude (--effort): plus il est haut, plus l'agent réfléchit (et consomme) avant d'agir
-const EFFORTS = [['', 'celui du compte'], ['low', 'Bas · rapide, pour les petites tâches'], ['medium', 'Moyen'], ['high', 'Élevé'], ['xhigh', 'Très élevé'], ['max', 'Max · le plus poussé, le plus lent']];
+const EFFORTS = [['', 'celui du compte'], ...ALL_EFFORTS];
 const effortField = (s, hint) => field('Effort', sel('wfi-effort', s.effort || '', [...EFFORTS, ...(s.effort && !EFFORTS.some(([v]) => v === s.effort) ? [[s.effort, s.effort]] : [])], (v) => { setOrDel(s, 'effort', v); changed(); }), hint);
-const MODELS = [['', 'celui du compte'], ['auto', 'Auto · choisi par l\'analyse selon la taille de la tâche'], ['sonnet', 'Sonnet · équilibré'], ['opus', 'Opus · le plus capable'], ['haiku', 'Haiku · rapide et économique']];
+const MODELS = [['', 'celui du compte'], ['auto', 'Auto · choisi par l\'analyse selon la taille de la tâche'], ...ALL_MODELS];
 const TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash(node --test*)', 'Bash(npm test*)', 'Bash(git status*)', 'Bash(git diff*)', 'Bash(git log*)', 'Bash(git add*)', 'Bash(git commit*)', 'Bash(docker *)', 'Bash(docker compose *)', 'WebFetch', 'WebSearch', 'Agent'];
 const ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
 const PROJECT_RE = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;   // comme le hub: acme.github.io, MyApp

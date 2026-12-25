@@ -26,6 +26,12 @@ case "${1:-} ${2:-}" in
   "repo view") [[ -f "$D/hosts" && "${3:-}" == octo-stub/* ]] ;;
   "pr create") [[ -f "$D/hosts" ]] || { echo "To get started with GitHub CLI, please run:  gh auth login" >&2; exit 4; }
     printf '%s\n' "$*" >>"$D/pr-calls"; echo "https://github.com/octo-stub/demo/pull/1" ;;
+  # pull requests simulées: $STUB_STATE/gh/prs.json = [{head,base,state,url,headRefOid}]
+  "pr list") [[ -f "$D/hosts" ]] || { echo "To get started with GitHub CLI, please run:  gh auth login" >&2; exit 4; }
+    head=''; base=''; state=open; q=.; shift 2
+    while (( $# )); do case "$1" in --head) head=$2 ;; --base) base=$2 ;; --state) state=$2 ;; --jq) q=$2 ;; esac; shift 2; done
+    [[ -f "$D/prs.json" ]] || echo '[]' >"$D/prs.json"
+    jq --arg h "$head" --arg b "$base" --arg s "$state" 'map(select(($h=="" or .head==$h) and ($b=="" or .base==$b) and ($s=="all" or (.state|ascii_downcase)==$s)))' "$D/prs.json" | jq -r "$q" ;;
   "pr view") [[ -f "$D/pr-state" ]] && cat "$D/pr-state" || { echo "no pull requests found" >&2; exit 1; } ;;
   *) echo "gh (stub): commande non simulée: $*" >&2; exit 2 ;;
 esac

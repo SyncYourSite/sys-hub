@@ -14,7 +14,7 @@
 import { S, $, h, fill, api, toast, act, ago, fmtCost, confirmDialog, nodeState, labelFor } from './core.js';
 import { feedOf, loadFeed, questionUI, approvalUI, retryUI } from './blocks.js';
 import { renderConsole, composer, shortPath } from './console.js';
-import { icon, projectLinks, pipesOf, pipeLabel, FAST_TIP } from './flow.js';
+import { icon, projectLinks, pipesOf, pipeLabel, FAST_TIP, MODELS, EFFORTS } from './flow.js';
 import { teamModel, activityOf, botState, GROUPS, confOf, RECENT_MS, pinStore, knownRuns } from './team.js';
 import { renderTeamSide } from './shell.js';
 import { miniBoard, loadTasks } from './tasks.js';
@@ -1156,14 +1156,17 @@ function newTaskDialog(launch = false) {
   const title = h('input', { placeholder: 'Ex. : Ajouter la connexion avec Apple' });
   const desc = h('textarea', { rows: 4, placeholder: 'Détails, critères de réussite… (optionnel)' });
   const wf = h('select', {}, pipes.map((x) => h('option', { value: x.id, text: pipeLabel(x), selected: x.id === (conf.workflow || (pipes[0] && pipes[0].id)) })));
+  // modèle et effort de ses agents: gardés sur la tâche, modifiables ensuite dans sa fiche
+  const tune = (id, list) => h('select', { id }, [['', 'Comme le workflow'], ...list].map(([v, text]) => h('option', { value: v, text })));
+  const model = tune('nt-model', MODELS); const effort = tune('nt-effort', EFFORTS);
   // un double clic ne crée pas deux tâches; un lancement refusé ne recrée pas la tâche au deuxième essai
   let busy = false; let made = null;
   const go = async (andLaunch, fast = false) => {
     if (!title.value.trim()) { title.focus(); return; }
     if (busy) return; busy = true;
     try {
-      if (!made) made = await api('/api/tasks', 'POST', { project: p, title: title.value, description: desc.value });
-      else if (made.title !== title.value.trim() || (made.description || '') !== desc.value) made = await api(`/api/tasks/${made.id}`, 'PATCH', { title: title.value, description: desc.value });
+      if (!made) made = await api('/api/tasks', 'POST', { project: p, title: title.value, description: desc.value, model: model.value, effort: effort.value });
+      else if (made.title !== title.value.trim() || (made.description || '') !== desc.value || (made.model || '') !== model.value || (made.effort || '') !== effort.value) made = await api(`/api/tasks/${made.id}`, 'PATCH', { title: title.value, description: desc.value, model: model.value, effort: effort.value });
       const t = made;
       if (andLaunch) { await api(`/api/tasks/${t.id}/launch`, 'POST', { pipeline: wf.value, ...(fast ? { fast } : {}) }); toast(fast ? `${t.key} lancée en rapide : un seul dev, puis ta relecture.` : `${t.key} lancée : l'équipe la prend.`); } else toast(`${t.key} ajoutée à « À faire ».`);
       close(); await loadTasks(p); S.hooks.refresh();
@@ -1172,6 +1175,7 @@ function newTaskDialog(launch = false) {
   const close = openModal(h('div', { class: 'modal-card' }, h('h3', {}, icon(launch ? 'play' : 'plus'), launch ? ' Lancer une tâche' : ' Nouvelle tâche'),
     h('div', { class: 'field' }, labelFor('Titre', title), title), h('div', { class: 'field' }, labelFor('Description', desc), desc),
     pipes.length ? h('div', { class: 'field' }, labelFor('Workflow', wf), wf) : h('div', { class: 'hint', text: 'Ce projet n\'a pas encore de workflow : la tâche attendra dans « À faire ».' }),
+    pipes.length ? h('div', { class: 'nt-tune' }, h('div', { class: 'field' }, labelFor('Modèle', model), model), h('div', { class: 'field' }, labelFor('Effort', effort), effort)) : null,
     h('div', { class: 'row end' }, h('button', { onclick: () => close() }, 'Annuler'), h('button', { class: launch ? '' : 'primary', onclick: () => go(false) }, 'Ajouter à « À faire »'),
       pipes.length ? h('button', { id: 'nt-fast', title: FAST_TIP, onclick: () => go(true, true) }, icon('bolt', 'xs'), 'Rapide') : null,
       pipes.length ? h('button', { class: launch ? 'primary' : '', onclick: () => go(true) }, icon('play', 'xs'), 'Créer et lancer') : null)));

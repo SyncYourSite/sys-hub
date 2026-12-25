@@ -12,7 +12,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Db } from './db.ts';
-import { TASK_MAX, toWho, whoOf, type PipelineEngine } from './pipeline.ts';
+import { TASK_MAX, okEffort, okModel, toWho, whoOf, type PipelineEngine } from './pipeline.ts';
 import type { RunManager } from './runs.ts';
 import type { RunRow, TaskSpec } from './types.ts';
 import { teamOfStep, PROJECT_RE, okBase, type ProjectConf } from './projectconf.ts';
@@ -46,6 +46,10 @@ interface Row {
   /** Étapes du workflow à sauter pour cette tâche (JSON, ex. ["test","security"]): données au lancement, et au lancement en
    *  cours quand on les change. null: toutes. */
   skip: string | null;
+  /** Branche que le hub a créée pour cette tâche (« Créer la branche »): supprimée avec elle si rien d'autre ne s'en sert. */
+  own_branch: string | null;
+  /** Modèle Claude et niveau d'effort de ses agents (null: ceux du workflow). */
+  model: string | null; effort: string | null;
 }
 /** Champs réservés au hub (sous-tâches d'équipe, cartes automatiques): jamais repris d'une requête. */
 /** Étapes à sauter d'une tâche: identifiants d'étapes (comme dans le workflow), 30 au plus. */
@@ -69,7 +73,7 @@ export interface TaskOpts {
    *  d'uploads (pièces jointes et images des commentaires), donnés aux premiers agents. */
   /** base: la branche de base choisie pour la tâche (vide: celle du projet). */
   /** skip: les étapes à sauter (celles que ce workflow n'a pas sont ignorées). fast: lancement rapide d'une petite tâche. */
-  start: (pipeline: string, task: string, repo: string, branch?: string, images?: string[], base?: string, skip?: string[], fast?: boolean) => Promise<string>;
+  start: (pipeline: string, task: string, repo: string, branch?: string, images?: string[], base?: string, skip?: string[], fast?: boolean, tuning?: { model?: string; effort?: string }) => Promise<string>;
   /** Images envoyées par l'humain: pièces jointes des tâches, images des commentaires. */
   uploads?: Uploads;
   /** Identifiant Brains d'un workflow d'après son nom (cartes des workflows lancés ailleurs). */
@@ -191,7 +195,7 @@ export class TaskBoard extends EventEmitter {
     return {
       id: r.id, key: `${keyPrefix(r.project)}-${r.num}`, project: r.project, title: r.title, description: r.description ?? '', status: r.status,
       priority: r.priority ?? 'none', parentId: r.parent_id, teamRef: r.team_ref, pipeline: r.pipeline, pipelineRunId: r.pipeline_run_id, branch: r.branch, base: r.base ?? null,
-      skip: skipOf(r.skip),
+      skip: skipOf(r.skip), model: r.model ?? null, effort: r.effort ?? null,
       assignee: r.assignee, blocked: r.blocked, ext: r.ext_id ? { source: r.ext_source, id: r.ext_id, url: r.ext_url } : null,
       position: r.position ?? 0, createdAt: r.created_at, updatedAt: r.updated_at, doneAt: r.done_at, origin: r.origin ?? 'hub',
       children: kids.length ? { total: kids.length, done: kids.filter(k => k.status === 'done').length } : null,
@@ -227,7 +231,7 @@ export class TaskBoard extends EventEmitter {
 
   // ───────────── écriture ─────────────
   /** Nouvelle tâche. `input` vient d'un humain (titre, description, priorité, statut); `internal` seulement du hub. */
-  create(project: string, input: { title?: unknown; description?: unknown; priority?: unknown; status?: unknown }, internal: Internal = {}) {
+  create(project: string, input: { title?: unknown; description?: unknown; priority?: unknown; status?: unknown; model?: unknown; effort?: unknown }, internal: Internal = {}) {
     if (!PROJECT_RE.test(project)) throw new Error('projet invalide');
     const title = String(input.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
     if (!title) throw new Error('titre requis');
@@ -236,18 +240,19 @@ export class TaskBoard extends EventEmitter {
     if (input.priority != null && input.priority !== '' && !PRIORITIES.includes(String(input.priority))) throw new Error('priorité inconnue');
     const status = (input.status || 'todo') as TaskStatus; const priority = String(input.priority || 'none');
     if (internal.branch != null && !okBranch(internal.branch)) throw new Error('branche invalide');
+    const model = okModel(input.model); const effort = okEffort(input.effort);
     const id = `t_${randomBytes(6).toString('hex')}`; const now = Date.now();
     // le numéro compte aussi les tâches supprimées: une clé (DEMO-12) désigne toujours la même tâche (branches, PR, contexte)
     const num = (this.db.get<{ n: number | null }>('SELECT MAX(num) n FROM tasks WHERE project=?', project)?.n ?? 0) + 1;
     const top = this.db.get<{ p: number | null }>('SELECT MIN(position) p FROM tasks WHERE project=? AND status=? AND deleted_at IS NULL', project, status)?.p ?? 0;
-    this.db.run(`INSERT INTO tasks(id,project,num,title,description,status,priority,parent_id,team_ref,branch,assignee,position,created_at,updated_at,done_at,origin) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      id, project, num, title, String(input.description ?? '').slice(0, 20_000), status, priority, internal.parentId ?? null, internal.teamRef ?? null, internal.branch ?? null, internal.assignee ?? null, top - 1, now, now, status === 'done' ? now : null, internal.origin ?? 'hub');
+    this.db.run(`INSERT INTO tasks(id,project,num,title,description,status,priority,parent_id,team_ref,branch,assignee,position,created_at,updated_at,done_at,origin,model,effort) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      id, project, num, title, String(input.description ?? '').slice(0, 20_000), status, priority, internal.parentId ?? null, internal.teamRef ?? null, internal.branch ?? null, internal.assignee ?? null, top - 1, now, now, status === 'done' ? now : null, internal.origin ?? 'hub', model, effort);
     this.emit('change', { project, id });
     return this.get(id);
   }
 
   /** by: « toi » pour une modification depuis l'interface, « hub » quand le hub la fait (pull request ouverte…). */
-  update(id: string, p: { title?: unknown; description?: unknown; status?: unknown; priority?: unknown; position?: unknown; branch?: unknown; base?: unknown; skip?: unknown }, by: By = 'toi') {
+  update(id: string, p: { title?: unknown; description?: unknown; status?: unknown; priority?: unknown; position?: unknown; branch?: unknown; base?: unknown; skip?: unknown; model?: unknown; effort?: unknown }, by: By = 'toi') {
     const r = this.need(id); const cols: Partial<Row> = {};
     if (p.title !== undefined) { const t = String(p.title).replace(/\s+/g, ' ').trim().slice(0, 200); if (!t) throw new Error('titre requis'); cols.title = t; }
     if (p.description !== undefined) cols.description = String(p.description).slice(0, 20_000);
@@ -271,13 +276,46 @@ export class TaskBoard extends EventEmitter {
       if (list.join(',') !== was.join(',')) this.event(id, 'skip', list.length ? `Étapes sautées : ${list.join(', ')}` : 'Toutes les étapes du workflow seront lancées', by);
       cols.skip = list.length ? JSON.stringify(list) : null; live = list;
     }
+    // modèle et effort des agents de cette tâche: gardés pour les prochains lancements, et donnés tout de suite au lancement
+    // en cours (les agents déjà partis gardent les leurs)
+    const tuning: { model?: string | null; effort?: string | null } = {};
+    if (p.model !== undefined) tuning.model = okModel(p.model);
+    if (p.effort !== undefined) tuning.effort = okEffort(p.effort);
+    if (r.parent_id && Object.keys(tuning).length) throw new Error('le modèle et l\'effort se choisissent sur la tâche parente');
+    if (tuning.model !== undefined && tuning.model !== (r.model ?? null)) this.event(id, 'model', tuning.model ? `Modèle Claude : ${tuning.model}` : 'Modèle Claude : celui du workflow', by);
+    if (tuning.effort !== undefined && tuning.effort !== (r.effort ?? null)) this.event(id, 'effort', tuning.effort ? `Effort : ${tuning.effort}` : 'Effort : celui du workflow', by);
+    Object.assign(cols, tuning);
     this.touch(id, cols, by);
+    if (Object.keys(tuning).length && r.pipeline_run_id) {
+      const pr = this.db.get<{ state: string }>('SELECT state FROM pipeline_runs WHERE id=?', r.pipeline_run_id);
+      if (pr && !['done', 'cancelled'].includes(pr.state)) this.o.engine.setTuning(r.pipeline_run_id, tuning);
+    }
     if (live && r.pipeline_run_id) {
       const pr = this.db.get<{ state: string }>('SELECT state FROM pipeline_runs WHERE id=?', r.pipeline_run_id);
       const known = new Set((this.o.engine.snapshot(r.pipeline_run_id)?.steps ?? []).filter(s => s.type !== 'input').map(s => s.id));
       if (pr && !['done', 'cancelled'].includes(pr.state)) this.o.engine.setSkip(r.pipeline_run_id, live.filter(x => known.has(x)));
     }
     return this.get(id);
+  }
+
+  /** « Créer la branche »: elle est à cette tâche (une branche seulement choisie ne l'est pas). */
+  madeBranch(id: string, branch: string) { this.need(id); this.touch(id, { branch, own_branch: branch }); }
+
+  /** Les branches que cette tâche a fait créer (ses lancements, ceux de l'équipe, « Créer la branche ») et les lancements qui
+   *  sont à elle. À lire avant remove(), qui efface les liens vers les lancements. */
+  owned(id: string): { ids: string[]; runs: string[]; branches: string[]; foreign: string[] } {
+    const r = this.need(id); const key = `${keyPrefix(r.project)}-${r.num}`.toLowerCase();
+    const rows = this.db.all<Row>('SELECT * FROM tasks WHERE (id=? OR parent_id=?) AND deleted_at IS NULL', id, id);
+    const runs = [...new Set([r.pipeline_run_id, ...this.db.all<{ pipeline_run_id: string }>('SELECT pipeline_run_id FROM task_runs WHERE task_id=?', id).map(x => x.pipeline_run_id)].filter((x): x is string => !!x))];
+    const all = new Set<string>(); for (const x of rows) for (const b of [x.branch, x.own_branch]) if (b) all.add(b);
+    for (const p of runs) {
+      const b = this.db.get<{ branch: string | null }>('SELECT branch FROM pipeline_runs WHERE id=?', p)?.branch; if (b) all.add(b);
+      for (const t of this.db.all<{ branch: string | null }>('SELECT DISTINCT branch FROM team_tasks WHERE pipeline_run_id=?', p)) if (t.branch) all.add(t.branch);
+    }
+    // hub/…: nommée par le hub pour un lancement; feat/<clé>…: le nom proposé par « Créer la branche » (avant own_branch)
+    const mine = (b: string) => b.startsWith('hub/') || rows.some(x => x.own_branch === b) || b === `feat/${key}` || b.startsWith(`feat/${key}-`)
+      || [...all].some(x => b.startsWith(`${x}-`) && rows.some(y => y.own_branch === x));
+    return { ids: rows.map(x => x.id), runs, branches: [...all].filter(mine), foreign: [...all].filter(b => !mine(b)) };
   }
 
   remove(id: string) {
@@ -384,7 +422,7 @@ export class TaskBoard extends EventEmitter {
     // le serveur (git refuserait de l'ouvrir une 2e fois), comme ses branches d'équipe <branche>-<tâche>.
     const mine = r.branch && !r.branch.startsWith('hub/') && okBranch(r.branch) ? r.branch : undefined;
     const own = mine && !this.db.get('SELECT 1 AS x FROM pipeline_runs WHERE repo=? AND branch=? LIMIT 1', r.project, mine) ? mine : undefined;
-    try { prId = await this.o.start(pipeline, text, r.project, own, images.length ? images : undefined, r.base ?? undefined, skipOf(r.skip), opts.fast === true); }
+    try { prId = await this.o.start(pipeline, text, r.project, own, images.length ? images : undefined, r.base ?? undefined, skipOf(r.skip), opts.fast === true, { ...(r.model ? { model: r.model } : {}), ...(r.effort ? { effort: r.effort } : {}) }); }
     finally { this.launching--; this.launchingIds.delete(id); }
     // chaque lancement reste à sa carte: un ancien (relancée depuis) ne crée jamais de carte « auto » ni ne change son statut
     for (const p of [r.pipeline_run_id, prId]) if (p) this.db.run('INSERT OR IGNORE INTO task_runs(pipeline_run_id, task_id, created_at) VALUES(?,?,?)', p, id, Date.now());
