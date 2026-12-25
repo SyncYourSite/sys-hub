@@ -268,7 +268,7 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 ### Des outils autour des agents
 
 - **VS Code dans le navigateur** (openvscode-server, relayé par le hub) : ouvre la copie du code de n'importe quel agent. Le chat Claude de VS Code peut lancer le workflow choisi, ou parler directement à un agent.
-- **Brains** : un dépôt Git de contexte partagé (rôles des agents, workflows, infrastructure, notes des projets). Seul le hub y écrit, après ta relecture. Tu peux le parcourir et le modifier dans **Obsidian**, qui tourne dans son propre conteneur. Tes changements apparaissent sous forme de diff, à publier ou à annuler.
+- **Brains** : un dépôt Git de contexte partagé (rôles des agents, workflows, infrastructure, notes des projets). Seul le hub y écrit, après ta relecture. Tu peux le parcourir et le modifier dans **Obsidian**, qui tourne dans son propre conteneur. Tes changements apparaissent sous forme de diff, à publier ou à annuler. Un skill, un rôle ou un workflow ajouté sur GitHub depuis un autre poste arrive tout seul dans le hub (toutes les deux minutes), puis sur tes machines.
 
 <p align="center"><img src="docs/screenshots/activity.png" alt="Le fil d'activité en direct" width="49%"> <img src="docs/screenshots/light-theme.png" alt="Thème clair" width="49%"></p>
 

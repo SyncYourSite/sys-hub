@@ -847,7 +847,8 @@ export function createServerFor(hub: Hub): Server {
       if (m === 'POST' && b && c) {
         if (!hub.nodes().some(n => n.id === b)) throw new HttpError(404, 'nœud inconnu');
         if (c === 'health') return send(res, 200, await runs.health(b, !!body.deep));
-        if (c === 'sync') return send(res, 200, await runs.sync(b));
+        // les Brains de GitHub d'abord dans le hub, puis sur la machine; une erreur de la machine est dite, jamais « Synchronisé »
+        if (c === 'sync') { await hub.brainsSync.pull(); const r = await runs.sync(b); await runs.health(b).catch(() => {}); return send(res, 200, { ...r, hub: hub.brainsSync.error }); }
         // les scripts du hub sur la machine, remplacés maintenant avec la clé du hub (jamais pendant une installation)
         if (c === 'scripts') { if (hub.setup.isRunning(b)) throw new HttpError(409, 'installation en cours'); await hub.scripts.update(b); return send(res, 200, hub.scripts.view(b)); }
         if (c === 'pause') { runs.setPaused(b, !!body.paused); return send(res, 200, { ok: true }); }

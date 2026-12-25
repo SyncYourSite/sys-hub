@@ -85,6 +85,8 @@ The Brains is a Git repository. It holds your agent roles, your workflows and th
 
 The hub needs its own clone of the Brains, and it must be able to push to it. When you change something in the web page, for example when you add a machine, a workflow or a role, the hub commits the change. Your machines then pull it.
 
+The other way round, what you push to GitHub from another computer (branch `main`) reaches the hub every two minutes, then each machine at its next health check. If the hub and GitHub changed the same file, the hub touches nothing: the **Activité** page names the file to sort out.
+
 1. **Give the hub a key.** It is stored in the `hub-home` volume:
 
    ```sh

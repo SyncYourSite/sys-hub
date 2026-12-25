@@ -616,6 +616,9 @@ export class RunManager extends EventEmitter {
       purpose: o.purpose === null ? undefined : o.purpose ?? (p.purpose === 'chat' ? 'chat' : undefined),
     });
     this.db.run('UPDATE runs SET resolved_by=?, waiting_for=NULL WHERE id=?', child, parentId);
+    // interrompue par ton message: c'est la reprise qui finira l'étape. Sans cette marque, un redémarrage du hub prenait la
+    // session interrompue pour une étape finie, et le workflow avançait pendant que l'agent travaillait encore
+    if (p.interrupting) this.db.run('UPDATE runs SET handled=1 WHERE id=?', parentId);
     if (p.state === 'waiting_human') this.setState(parentId, 'done', { finished_at: Date.now(), handled: 1 });
     this.emit('run:resolved', { parent: this.get(parentId), child: this.get(child) });
     return child;
@@ -797,7 +800,12 @@ export class RunManager extends EventEmitter {
       this.db.run(`UPDATE nodes SET state='down' WHERE id=?`, nodeId); this.emit('node:state', nodeId); throw e;
     }
   }
-  async sync(nodeId: string) { const n = this.node(nodeId); if (!n) throw new Error('nœud inconnu'); const r = await this.transport.exec(n, 'sync'); return JSON.parse(r.stdout.trim().split('\n').pop() || '{}'); }
+  async sync(nodeId: string) { const n = this.node(nodeId); if (!n) throw new Error('nœud inconnu'); const r = await this.transport.exec(n, 'sync');
+    if (r.code !== 0) throw new Error(`Brains pas synchronisés sur ${nodeId} : ${r.stderr.trim().split('\n').pop()?.slice(0, 300) || `code ${r.code}`}`);
+    const j = JSON.parse(r.stdout.trim().split('\n').pop() || '{}');
+    if (j.fetch === 'ko') throw new Error(`${nodeId} n'arrive pas à lire le dépôt des Brains (réseau, ou accès Git de la machine)`);
+    return j;
+  }
   async clone(nodeId: string, name: string, slug: string) { const n = this.node(nodeId); if (!n) throw new Error('nœud inconnu'); const r = await this.transport.exec(n, `clone ${name} ${slug}`); return JSON.parse(r.stdout.trim().split('\n').pop() || '{}'); }
   setPaused(nodeId: string, paused: boolean) { this.db.run('UPDATE nodes SET paused=? WHERE id=?', paused ? 1 : 0, nodeId); this.emit('node:state', nodeId); if (!paused) void this.schedule(); }
   nodeRows(): Record<string, any>[] {

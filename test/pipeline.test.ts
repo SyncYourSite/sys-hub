@@ -278,6 +278,23 @@ describe('pipeline: redémarrage du hub', () => {
     } finally { if (hub2) await hub2.stop(); await (async () => { try { await t.close(); } catch { /* déjà fermé */ } })(); }
   });
 
+  it('agent interrompu par ton message, qui te pose ensuite une question: un redémarrage ne prend pas l\'étape pour finie', async () => {
+    const t = makeHub({ github: true, nodes: NODES });
+    try {
+      const id = await t.hub.engine.start(flow({ buildPrompt: 'STUB sleep 30' }), 'Tâche');
+      const a = await waitFor(() => stepRuns(t, id, 'build').find(x => x.state === 'running' && x.session_id), 20_000, 'build en cours');
+      const b = await t.hub.runs.interruptAndSend(a.id, 'STUB write .hub/question.json {"question":"On continue ?"}');
+      await waitFor(() => t.hub.runs.get(b)!.state === 'waiting_human', 20_000, 'la reprise pose une question'); await t.hub.engine.idle();
+      const state = () => t.hub.db.get<{ state: string }>('SELECT state FROM pipeline_runs WHERE id=?', id)!.state;
+      assert.equal(state(), 'waiting', 'le workflow t\'attend');
+      for (const handled of [1, 0]) {                               // 0: base d'une version d'avant, où l'interrompu restait « non traité »
+        t.hub.db.run('UPDATE runs SET state=?, handled=? WHERE id=?', 'done', handled, a.id);
+        t.hub.engine.recover(); await t.hub.engine.idle();
+        assert.equal(stepRuns(t, id, 'test').length, 0, 'le test ne part pas pendant que l\'agent attend ta réponse'); assert.equal(state(), 'waiting');
+      }
+    } finally { await t.close(); }
+  });
+
   it('reprise sans doublon: un run terminé « non traité » est rejoué mais ses flèches déjà tirées sont ignorées', async () => {
     const t = makeHub({ github: true, nodes: NODES });
     try {

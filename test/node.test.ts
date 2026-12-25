@@ -141,6 +141,20 @@ describe('scripts de nœud (entry.sh / run.sh / sync.sh / health.sh / clone.sh)'
     assert.ok(existsSync(join(claudeDir, 'skills', 'perso', 'SKILL.md')), 'le skill local reste');
   });
 
+  it('sync: ne dépend pas de l\'ordre de tri de la machine (Ubuntu 26.04: « comm: file 2 is not in sorted order »)', () => {
+    const claudeDir = join(sb.root, 'nodes', 'dev', 'claude-home'); const dir = join(sb.root, 'tri'); mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'comm'), '#!/bin/sh\necho "comm: file 2 is not in sorted order" >&2\nexit 1\n', { mode: 0o755 });
+    const base = join(sb.brains, 'global', 'claude', 'skills');
+    for (const f of ['Zeta/SKILL.md', 'alpha/.source.json', 'alpha/SKILL.md', 'a-b/SKILL.md']) { mkdirSync(join(base, f, '..'), { recursive: true }); writeFileSync(join(base, f), f); }
+    const run = () => spawnSync('bash', [join(hubHome, 'bin', 'sync.sh')], { env: { ...env, PATH: `${dir}:${env.PATH}` }, encoding: 'utf8' });
+    const a = run(); assert.equal(a.status, 0, a.stderr); assert.equal(JSON.parse(a.stdout).fetch, 'ok');
+    rmSync(join(base, 'alpha'), { recursive: true });
+    const b = run(); assert.equal(b.status, 0, b.stderr);
+    assert.ok(!existsSync(join(claudeDir, 'skills', 'alpha', 'SKILL.md')) && existsSync(join(claudeDir, 'skills', 'Zeta', 'SKILL.md')), 'seul le skill retiré disparaît');
+    for (const d of ['Zeta', 'a-b']) rmSync(join(base, d), { recursive: true });
+    assert.equal(run().status, 0);
+  });
+
   it('clone: propriétaire sur liste blanche seulement, existant détecté', () => {
     assert.match(ssh('clone zz me/zz').out, /proprietaire non autorise/);
     writeFileSync(join(hubHome, 'owners.allow'), 'me\n');

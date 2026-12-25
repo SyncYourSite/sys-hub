@@ -85,6 +85,8 @@ Les Brains sont un dépôt Git. On y trouve les rôles de tes agents, tes workfl
 
 Le hub a besoin de son propre clone des Brains, et il doit pouvoir y pousser. Quand tu changes quelque chose dans la page, par exemple quand tu ajoutes une machine, un workflow ou un rôle, le hub fait un commit du changement. Tes machines le récupèrent ensuite.
 
+Dans l'autre sens, ce que tu pousses sur GitHub depuis un autre poste (branche `main`) arrive dans le hub toutes les deux minutes, puis sur chaque machine à son contrôle de santé suivant. Si le hub et GitHub ont changé le même fichier, le hub ne touche à rien : la page **Activité** nomme le fichier à régler.
+
 1. **Donne une clé au hub.** Elle est gardée dans le volume `hub-home` :
 
    ```sh

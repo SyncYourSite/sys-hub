@@ -137,7 +137,7 @@ export function renderNodesPage() {
         ['late', 'failed', 'old', 'locked'].includes(n.scripts?.state) && !todo ? h('button', { class: 'primary', 'data-act': 'scripts', text: 'Mettre à jour les scripts', onclick: () => updateScripts(n) }) : null,
         h('button', { text: 'Vérifier', onclick: () => act(() => api(`/api/nodes/${n.id}/health`, 'POST', {}), 'Santé mise à jour.') }),
         h('button', { text: 'Vérifier le login (usage)', title: 'Lance un claude -p minimal: consomme un peu d\'usage', onclick: () => act(() => api(`/api/nodes/${n.id}/health`, 'POST', { deep: true }), 'Test du login terminé.') }),
-        h('button', { text: 'Synchroniser Brains', onclick: () => act(() => api(`/api/nodes/${n.id}/sync`, 'POST', {}), 'Synchronisé.') }),
+        h('button', { text: 'Synchroniser Brains', title: 'Reprend les Brains de GitHub, dans le hub puis sur cette machine (le hub le fait aussi tout seul)', onclick: () => act(async () => { const r = await api(`/api/nodes/${n.id}/sync`, 'POST', {}); if (r.hub) throw new Error(`machine synchronisée, mais pas le hub : ${r.hub}`); }, 'Synchronisé.') }),
         h('button', { text: n.paused ? 'Reprendre' : 'Pause', onclick: () => act(() => api(`/api/nodes/${n.id}/pause`, 'POST', { paused: !n.paused })) }),
         h('button', { 'data-act': 'containers', text: 'Conteneurs', title: 'Les conteneurs Docker de la machine : démarrer, arrêter, supprimer, redémarrage automatique, journal', onclick: () => openDrawer({ type: 'containers', node: n.id }) }),
         h('button', { 'data-act': 'audit', text: 'Journal', title: 'Ce que la machine a enregistré de chaque commande reçue', onclick: () => openDrawer({ type: 'audit', node: n.id }) }),

@@ -6,6 +6,7 @@
 import { spawn } from 'node:child_process';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
+import { brainsLock, pushBrains } from './brainsgit.ts';
 
 export const ROLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 export const SKILL_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -177,7 +178,8 @@ export function removeSkill(b: string, name: string): void {
 }
 
 /** Publie les changements d'agents: commit des seuls chemins des agents dans Brains, puis push (les machines synchronisent ensuite). */
-export async function publishAgents(b: string, message: string): Promise<{ commit: string | null; pushed: boolean; error?: string }> {
+export const publishAgents = (b: string, message: string): Promise<{ commit: string | null; pushed: boolean; error?: string }> => brainsLock(b, () => publishNow(b, message));
+async function publishNow(b: string, message: string): Promise<{ commit: string | null; pushed: boolean; error?: string }> {
   if (!existsSync(join(b, '.git'))) return { commit: null, pushed: false, error: 'Brains n\'est pas un dépôt Git : change enregistré localement seulement' };
   const g = (...a: string[]) => run('git', ['-C', b, ...a], { timeoutMs: 45_000 });
   const paths = AGENT_PATHS.filter(p => existsSync(join(b, p)));
@@ -187,6 +189,6 @@ export async function publishAgents(b: string, message: string): Promise<{ commi
   const c = await run('git', ['-C', b, ...ident, 'commit', '-q', '-m', message.slice(0, 200), '--', ...paths], { timeoutMs: 45_000 });
   if (c.code !== 0) return { commit: null, pushed: false, error: `commit : ${gitErr(c.err)}` };
   const commit = (await g('rev-parse', '--short', 'HEAD')).out.trim();
-  const p = await g('push', '-q', 'origin', 'HEAD:main');
-  return p.code === 0 ? { commit, pushed: true } : { commit, pushed: false, error: `push vers Brains impossible (${gitErr(p.err)}) : les machines ne verront le changement qu'après un push` };
+  const p = await pushBrains(b);
+  return p.ok ? { commit, pushed: true } : { commit, pushed: false, error: `push vers Brains impossible (${p.error}) : les machines ne verront le changement qu'après un push` };
 }

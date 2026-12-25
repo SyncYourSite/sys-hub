@@ -627,6 +627,8 @@ export class PipelineEngine extends EventEmitter {
   recover() {
     for (const pr of this.db.all<{ id: string }>(`SELECT id FROM pipeline_runs WHERE state NOT IN ('done','cancelled')`)) {
       this.healValidated(pr.id);
+      // interrompues par un message avant que resumeRun ne les marque (version d'avant): leur reprise finit l'étape, pas elles
+      this.db.run(`UPDATE runs SET handled=1 WHERE pipeline_run_id=? AND handled=0 AND interrupting=1 AND resolved_by IS NOT NULL`, pr.id);
       for (const r of this.db.all<RunRow>(`SELECT * FROM runs WHERE pipeline_run_id=? AND handled=0 AND state IN ('done','failed','lost','cancelled') ORDER BY created_at`, pr.id)) {
         this.enqueue(() => this.onFinished(r));
       }

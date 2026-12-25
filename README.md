@@ -257,7 +257,7 @@ forced command carries the orders, and a single journal records everything.
 ### Tools around the agents
 
 - **VS Code in the browser** (openvscode-server, relayed by the hub): open any agent's copy of the code. The Claude chat in VS Code can launch the selected workflow, or talk directly to one agent.
-- **Brains**: a Git repository of shared context, holding agent roles, workflows, infrastructure and project notes. Only the hub writes to it, after your review. You can browse and edit it in **Obsidian**, which runs in its own container. Changes appear as a diff to publish or discard.
+- **Brains**: a Git repository of shared context, holding agent roles, workflows, infrastructure and project notes. Only the hub writes to it, after your review. You can browse and edit it in **Obsidian**, which runs in its own container. Changes appear as a diff to publish or discard. A skill, role or workflow pushed to GitHub from another computer reaches the hub on its own (every two minutes), then your machines.
 
 <p align="center"><img src="docs/screenshots/activity.png" alt="The live activity feed" width="49%"> <img src="docs/screenshots/light-theme.png" alt="Light theme" width="49%"></p>
 
