@@ -782,11 +782,18 @@ export class RunManager extends EventEmitter {
   }
 
   // ---------- nœuds ----------
+  /** Dernière réponse retenue par machine: le numéro de son contrôle, et si la machine répondait. */
+  private healthSeq = 0; private healthLast = new Map<string, { seq: number; up: boolean }>();
+  /** Deux contrôles se croisent: une réponse partie avant ne contredit jamais un contrôle plus récent (en ligne ↔ hors ligne). */
+  private outdated(nodeId: string, seq: number, up: boolean): boolean {
+    const last = this.healthLast.get(nodeId); if (last && last.seq > seq) return last.up !== up;
+    this.healthLast.set(nodeId, { seq, up }); return false;
+  }
   async health(nodeId: string, deep = false) {
-    const n = this.node(nodeId); if (!n) throw new Error('nœud inconnu');
+    const n = this.node(nodeId); if (!n) throw new Error('nœud inconnu'); const seq = ++this.healthSeq;
     try {
       const r = await this.transport.exec(n, deep ? 'health deep' : 'health');
-      const j = JSON.parse(r.stdout.trim().split('\n').pop() || '{}');
+      const j = JSON.parse(r.stdout.trim().split('\n').pop() || '{}'); if (this.outdated(nodeId, seq, true)) return j;
       const dockerVm = n.caps.length > 0 && n.caps.every(c => c === 'docker');      // VM Docker: pas d'agent, pas de claude attendu
       const bad = r.code !== 0 || (!dockerVm && (j.claude_version === 'absent' || Object.values(j.repos ?? {}).includes('ko') || j.claude_login === 'ko'));
       this.db.run(
@@ -797,6 +804,7 @@ export class RunManager extends EventEmitter {
       this.emit('node:state', nodeId); if (r.code === 0) this.emit('node:health', nodeId);
       return j;
     } catch (e) {
+      if (this.outdated(nodeId, seq, false)) throw e;
       this.db.run(`UPDATE nodes SET state='down' WHERE id=?`, nodeId); this.emit('node:state', nodeId); throw e;
     }
   }

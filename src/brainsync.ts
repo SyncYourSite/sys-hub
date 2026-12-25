@@ -1,4 +1,4 @@
-import { pullBrains, type BrainsPull } from './brainsgit.ts';
+import { knownHead, pullBrains, type BrainsPull } from './brainsgit.ts';
 import type { NodeConf } from './types.ts';
 
 // Les Brains, les mêmes partout: GitHub → le hub → les machines. Un skill, un rôle ou un workflow ajouté sur GitHub (depuis un
@@ -55,10 +55,13 @@ export class BrainsSync {
   }
 
   /** Après chaque contrôle de santé: une machine d'agents qui n'a pas les Brains de GitHub est synchronisée. */
-  onHealth(id: string): void {
-    const n = this.d.node(id); const head = this.head; if (this.stopped || !n || !head || dockerOnly(n)) return;
+  async onHealth(id: string): Promise<void> {
+    const n = this.d.node(id); if (this.stopped || !n || !this.head || dockerOnly(n)) return;
     const have = this.d.health(id)?.brains_commit;
-    if (typeof have !== 'string' || !/^[0-9a-f]{7,40}$/.test(have) || head.startsWith(have)) return;      // « none »: pas encore de Brains, c'est l'installation
+    if (typeof have !== 'string' || !/^[0-9a-f]{7,40}$/.test(have) || this.head.startsWith(have)) return;      // « none »: pas encore de Brains, c'est l'installation
+    // le hub a pu publier depuis sa dernière lecture: la machine est alors à jour, et c'est notre commit connu qui est vieux
+    const head = await knownHead(this.d.brains) ?? this.head; if (this.stopped) return;
+    this.head = head; if (head.startsWith(have)) return;
     const t = this.tried.get(id); if (t?.head === head && (t.ok || Date.now() - t.at < BrainsSync.RETRY_MS)) return;
     if (this.d.busy(id)) return;
     this.tried.set(id, { head, at: Date.now(), ok: true });

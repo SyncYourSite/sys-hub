@@ -61,6 +61,10 @@ export async function pushBrains(b: string): Promise<{ ok: boolean; error?: stri
   }
   return { ok: false, error: errOf(p.err) };
 }
+/** Le commit de GitHub tel que le clone du hub le connaît maintenant: une lecture ou un envoi du hub, quel qu'il soit, le met à jour. */
+export async function knownHead(b: string): Promise<string | null> {
+  const r = await git(b, ['rev-parse', '-q', '--verify', 'refs/remotes/origin/main']); return r.code === 0 ? r.out.trim() || null : null;
+}
 const errOf = (s: string) => s.trim().split('\n').filter(Boolean).pop()?.slice(0, 300) ?? 'erreur git';
 
 export async function brainsChanges(b: string): Promise<BrainsChange[]> {

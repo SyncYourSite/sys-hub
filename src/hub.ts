@@ -274,7 +274,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     busy: id => setup.isRunning(id) || !!db.get(`SELECT 1 FROM runs WHERE node_id=? AND state='starting' LIMIT 1`, id),
     log: (node, level, text) => { logs.add({ source: 'hub', node, level, kind: 'brains', text }); },
   });
-  runs.on('node:health', (id: string) => { scripts.onHealth(id); brainsSync.onHealth(id); });
+  runs.on('node:health', (id: string) => { scripts.onHealth(id); void brainsSync.onHealth(id); });
   const setup: SetupEngine = new SetupEngine({
     db, brains: cfg.brains, data: cfg.data, localMode, nodes: () => nodes, reload,
     clone: (id, name, slug) => runs.clone(id, name, slug), health: (id, deep) => runs.health(id, deep), sync: id => runs.sync(id), setPaused: (id, p) => runs.setPaused(id, p),

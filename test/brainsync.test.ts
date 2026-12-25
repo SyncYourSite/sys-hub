@@ -82,6 +82,16 @@ describe('Brains: le hub reprend ce qui arrive sur GitHub', () => {
     assert.equal(r2.error, undefined); assert.equal(t.hub.brainsSync.error, null);
   });
 
+  it('le hub vient de publier: une machine qui a déjà ce commit n\'est pas synchronisée pour rien; une en retard, si', async () => {
+    let have = ''; const calls: string[] = [];
+    const s = new BrainsSync({ brains: b, node: id => ({ id, caps: ['build'], max_parallel: 1 }), health: () => ({ brains_commit: have }), busy: () => false, reload: () => {},
+      sync: async id => { calls.push(id); }, log: () => {} });
+    await s.pull(); const before = s.head!; put(b, 'projects/demo/suite.md', 'suite\n');
+    assert.equal((await publishBrains(b, ['projects/demo/suite.md'], 'suite')).pushed, true); const now = gitOut(remote, 'rev-parse', 'main'); assert.notEqual(now, before);
+    have = now.slice(0, 7); await s.onHealth('m'); assert.deepEqual(calls, []); assert.equal(s.head, now);
+    have = before.slice(0, 7); await s.onHealth('m'); assert.deepEqual(calls, ['m']);
+  });
+
   it('hub arrêté pendant qu\'il lit GitHub: rien n\'est écrit dans sa base fermée', async () => {
     const seen: string[] = []; const s = new BrainsSync({ brains: b, node: () => undefined, health: () => null, busy: () => false, sync: async () => {},
       reload: () => { seen.push('reload'); }, log: (_n, _l, x) => { seen.push(x); } });
@@ -106,15 +116,15 @@ describe('Brains: les machines suivent', () => {
     s.head = H; return { s, calls, logs };
   };
   it('en retard: synchronisée une fois; à jour, sans Brains ou VM Docker: laissée tranquille', async () => {
-    const late = make('bbbbbbb', async () => {}); late.s.onHealth('m'); late.s.onHealth('m'); await waitFor(() => late.logs.length);
+    const late = make('bbbbbbb', async () => {}); await Promise.all([late.s.onHealth('m'), late.s.onHealth('m')]); await waitFor(() => late.logs.length);
     assert.deepEqual(late.calls, ['m']); assert.match(late.logs[0]!, /info Brains à jour sur m \(aaaaaaa\)/);
-    for (const x of [make('aaaaaaa', async () => {}), make('none', async () => {}), make(undefined, async () => {}), make('bbbbbbb', async () => {}, ['docker'])]) { x.s.onHealth('m'); assert.deepEqual(x.calls, []); }
+    for (const x of [make('aaaaaaa', async () => {}), make('none', async () => {}), make(undefined, async () => {}), make('bbbbbbb', async () => {}, ['docker'])]) { await x.s.onHealth('m'); assert.deepEqual(x.calls, []); }
   });
   it('échec: dit dans le journal, réessayé plus tard, et tout de suite si GitHub avance encore', async () => {
     const x = make('bbbbbbb', async () => { throw new Error('Brains pas synchronisés sur m : panne'); });
-    x.s.onHealth('m'); await waitFor(() => x.logs.length); assert.match(x.logs[0]!, /warn .*panne/);
-    x.s.onHealth('m'); assert.equal(x.calls.length, 1, 'pas de nouvel essai à chaque contrôle');
-    x.s.head = 'c'.repeat(40); x.s.onHealth('m'); assert.equal(x.calls.length, 2);
+    await x.s.onHealth('m'); await waitFor(() => x.logs.length); assert.match(x.logs[0]!, /warn .*panne/);
+    await x.s.onHealth('m'); assert.equal(x.calls.length, 1, 'pas de nouvel essai à chaque contrôle');
+    x.s.head = 'c'.repeat(40); await x.s.onHealth('m'); assert.equal(x.calls.length, 2);
   });
   it('sur une vraie machine de test: sync raté = erreur, jamais « Synchronisé »', async () => {
     const t = makeHub({ start: false });
@@ -125,6 +135,25 @@ describe('Brains: les machines suivent', () => {
       await assert.rejects(t.hub.runs.sync('dev'), /pas synchronisés sur dev : comm: file 2/);
       t.hub.transport.exec = async (n, c, i) => c === 'sync' ? { code: 0, stdout: '{"brains_commit":"abc","fetch":"ko"}\n', stderr: '' } : real(n, c, i);
       await assert.rejects(t.hub.runs.sync('dev'), /n'arrive pas à lire le dépôt des Brains/);
+    } finally { await t.close(); }
+  });
+});
+
+describe('contrôles de santé qui se croisent', () => {
+  it('une réponse partie avant ne remet pas en ligne un serveur tombé depuis, ni l\'inverse', async () => {
+    const t = makeHub({ start: false }); const state = () => t.hub.db.get<{ state: string }>('SELECT state FROM nodes WHERE id=?', 'dev')?.state;
+    try {
+      await t.hub.runs.health('dev'); assert.equal(state(), 'ok');
+      const real = t.hub.transport.exec.bind(t.hub.transport); let slow: () => void = () => {}; let mode = '';
+      t.hub.transport.exec = async (n, c, i) => {
+        const m = mode; if (m === 'lent' || m === 'lent puis panne') await new Promise<void>(r => { slow = r; });
+        if (m.endsWith('panne')) throw new Error('ssh: Connection refused'); return real(n, c, i);
+      };
+      mode = 'lent'; const old = t.hub.runs.health('dev'); mode = 'panne'; await assert.rejects(t.hub.runs.health('dev')); assert.equal(state(), 'down');
+      slow(); assert.ok((await old).claude_version); assert.equal(state(), 'down', 'la vieille réponse est ignorée');
+      mode = ''; await t.hub.runs.health('dev'); assert.equal(state(), 'ok', 'un contrôle plus récent le remet en ligne');
+      mode = 'lent puis panne'; const late = t.hub.runs.health('dev'); mode = ''; await t.hub.runs.health('dev');
+      slow(); await assert.rejects(late); assert.equal(state(), 'ok', 'un vieux délai dépassé ne le fait pas passer hors ligne');
     } finally { await t.close(); }
   });
 });
