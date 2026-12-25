@@ -115,7 +115,8 @@ export class RunManager extends EventEmitter {
 
   // ---------- lecture ----------
   get(id: string) { return this.db.get<RunRow>('SELECT * FROM runs WHERE id=?', id); }
-  list(limit = 200) { return this.db.all<RunRow>('SELECT * FROM runs ORDER BY created_at DESC, id DESC LIMIT ?', limit); }
+  /** Sans les tours de l'assistant du mode debug (un toutes les 45 s): ils vivent dans sa page. */
+  list(limit = 200) { return this.db.all<RunRow>(`SELECT * FROM runs WHERE purpose IS NOT 'debug' ORDER BY created_at DESC, id DESC LIMIT ?`, limit); }
   node(id: string | null | undefined) { return this.getNodes().find(n => n.id === id); }
   denials(row: RunRow): Denial[] { return row.denials ? JSON.parse(row.denials) : []; }
   questionOf(row: RunRow): Question | null { return row.question ? JSON.parse(row.question) : null; }
@@ -229,10 +230,11 @@ export class RunManager extends EventEmitter {
     return run;
   }
 
+  // (mode debug: ni l'application, ni son assistant, un seul à la fois, que quelqu'un attend devant son écran)
   // l'application d'une relecture (run « preview ») ne prend pas de place: elle attend la décision humaine, parfois des jours,
   // et ne doit ni bloquer les agents de la machine ni attendre qu'une place se libère
   private load(nodeId: string) {
-    return this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM runs WHERE node_id=? AND state IN ('starting','running') AND (purpose IS NULL OR purpose != 'preview')`, nodeId)!.n;
+    return this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM runs WHERE node_id=? AND state IN ('starting','running') AND (purpose IS NULL OR purpose NOT IN ('preview','debug-app','debug'))`, nodeId)!.n;
   }
   private pickNode(run: RunRow): NodeConf | undefined {
     // un run qui continue le worktree d'un autre part sur la machine de ce worktree, et nulle part ailleurs
@@ -243,7 +245,7 @@ export class RunManager extends EventEmitter {
     for (const n of cands) {
       const paused = this.db.get<{ paused: number }>('SELECT paused FROM nodes WHERE id=?', n.id)?.paused;
       if (paused) continue;
-      const l = run.purpose === 'preview' ? 0 : this.load(n.id);
+      const l = ['preview', 'debug-app', 'debug'].includes(run.purpose ?? '') ? 0 : this.load(n.id);
       if (l < n.max_parallel && l < bestLoad) { best = n; bestLoad = l; }
     }
     return best;
@@ -637,6 +639,7 @@ export class RunManager extends EventEmitter {
     const t = String(text ?? '').trim() || (att.length ? IMAGES_ONLY : ''); if (!t) throw new Error('message vide');
     if (t.length > 20_000) throw new Error('message trop long');
     // avant toute interruption: un script en marche (l'application d'une relecture…) serait arrêté pour rien
+    if (r.purpose === 'debug-app' || r.purpose === 'debug') throw new Error('cette session appartient au mode debug : écris à l\'assistant depuis la page « Mode debug »');
     if (r.purpose === 'preview') throw new Error('l\'application de test ne lit pas de messages : ouvre-la depuis sa relecture (À traiter)');
     if ((JSON.parse(r.task) as TaskSpec).kind === 'script') throw new Error('un script ne se discute pas: relance-le');
     if (r.state === 'waiting_human' && r.waiting_for === 'question') return { id: this.answerWith(r.id, t, att), mode: 'answer' };

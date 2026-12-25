@@ -640,7 +640,7 @@ echo home="$(as_agent 'echo $HOME')"
         const tmp = mkdtempSync(join(tmpdir(), 'syshub-scripts-'));
         try {
           installNodeScripts(tmp);
-          const files = ['bin', 'scripts', ...['mcp', 'browser'].filter(d => existsSync(join(tmp, d)))];
+          const files = ['bin', 'scripts', ...['mcp', 'browser', 'sim'].filter(d => existsSync(join(tmp, d)))];
           const hash = createHash('sha256');
           for (const f of ['bin/entry.sh', 'bin/run.sh', 'bin/mcp-apply.sh']) if (existsSync(join(tmp, f))) hash.update(readFileSync(join(tmp, f)));
           writeFileSync(join(tmp, 'VERSION'), hash.digest('hex').slice(0, 12) + '\n');

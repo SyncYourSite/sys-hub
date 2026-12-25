@@ -4,6 +4,7 @@
 import { h, act, api, S, copyText, reducedMotion } from './core.js';
 import { icon } from './flow.js';
 import { buildLog } from './buildlog.js';
+import { openDebug } from './debug.js';
 
 // pourquoi il n'y a pas d'application, en mots simples; ask: un réglage du projet manque (bouton vers les réglages)
 const NONE = {
@@ -91,5 +92,6 @@ export function previewBlock(g, rerender) {
       else if (pv.reason === 'not-started') body.append(h('div', { class: 'rva-acts' }, restart(g, rerender, 'Lancer l\'application')));
     }
   }
+  if (open && g.branch && g.project) box.append(h('div', { class: 'rva-acts rva-dbg' }, h('button', { class: 'ghost sm', 'data-key': 'pv-debug', title: 'Services externes simulés, assistant à côté, bugs transformés en tâches', onclick: () => openDebug(g.project, g.branch) }, icon('test', 'xs'), 'Tester en mode debug')));
   return box;
 }

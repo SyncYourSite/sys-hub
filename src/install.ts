@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 export const PKG_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
-/** Installe les scripts de nœud (node/*.sh → bin, node/scripts/*.sh → scripts, node/mcp/*.mjs → mcp, node/browser → browser) dans <dest>. */
+/** Installe les scripts de nœud (node/*.sh → bin, node/scripts/*.sh → scripts, node/mcp/*.mjs → mcp, node/browser → browser, node/sim → sim) dans <dest>. */
 export function installNodeScripts(dest: string): void {
   const src = join(PKG_ROOT, 'node');
   mkdirSync(join(dest, 'bin'), { recursive: true }); mkdirSync(join(dest, 'scripts'), { recursive: true });
@@ -14,8 +14,11 @@ export function installNodeScripts(dest: string): void {
     mkdirSync(join(dest, 'mcp'), { recursive: true });
     for (const f of readdirSync(md)) if (f.endsWith('.mjs')) { cpSync(join(md, f), join(dest, 'mcp', f)); chmodSync(join(dest, 'mcp', f), 0o755); }
   }
-  const bd = join(src, 'browser');                       // navigateur de test (image construite sur la VM Docker)
-  if (existsSync(bd)) { mkdirSync(join(dest, 'browser'), { recursive: true }); for (const f of readdirSync(bd)) cpSync(join(bd, f), join(dest, 'browser', f)); }
+  // navigateur de test, faux services externes du mode debug (images construites sur la VM Docker)
+  for (const d of ['browser', 'sim']) {
+    const bd = join(src, d);
+    if (existsSync(bd)) { mkdirSync(join(dest, d), { recursive: true }); for (const f of readdirSync(bd)) cpSync(join(bd, f), join(dest, d, f)); }
+  }
   const sd = join(src, 'scripts');
   if (existsSync(sd)) for (const f of readdirSync(sd)) if (f.endsWith('.sh')) { cpSync(join(sd, f), join(dest, 'scripts', f)); chmodSync(join(dest, 'scripts', f), 0o755); }
 }

@@ -7,7 +7,7 @@ import { allProjects, openDeleteProject, projOf } from './projects.js';
 import { teamModel, teamTree } from './team.js';
 
 export const NAV = [
-  { label: 'Projet', items: [['cockpit', 'Cockpit', 'layout'], ['tasks', 'Tâches', 'kanban'], ['canvas', 'Projets', 'repo'], ['workflows', 'Workflows', 'merge'], ['code', 'VS Code', 'code'], ['activity', 'Activité', 'pulse'], ['sessions', 'Sessions', 'term']] },
+  { label: 'Projet', items: [['cockpit', 'Cockpit', 'layout'], ['tasks', 'Tâches', 'kanban'], ['canvas', 'Projets', 'repo'], ['workflows', 'Workflows', 'merge'], ['debug', 'Mode debug', 'test'], ['code', 'VS Code', 'code'], ['activity', 'Activité', 'pulse'], ['sessions', 'Sessions', 'term']] },
   { label: 'Administration', items: [['settings', 'Réglages du projet', 'gear'], ['nodes', 'Serveurs', 'server'], ['infra', 'Infrastructure', 'box'], ['mcp', 'Connexions', 'plug'], ['agents', 'Agents & skills', 'agent'], ['search', 'Brains', 'brain']] },
 ];
 export const TAB_IDS = NAV.flatMap((g) => g.items.map((i) => i[0]));

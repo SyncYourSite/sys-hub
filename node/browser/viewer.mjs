@@ -66,20 +66,75 @@ const clients = new Set();
 const broadcast = (ev, data) => { const s = `event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`; for (const c of clients) c.write(s); };
 const info = () => { const p = cur && pages.get(cur.targetId); return { url: p?.url ?? '', title: p?.title ?? '', tabs: pages.size }; };
 
+// ---------- mode debug: ce qui se passe dans la page (erreurs, requêtes en échec, pages, clics), lu par le hub ----------
+// Rien n'est relevé tant que le hub ne lit pas /log. Jamais ce qui est tapé: seulement le nom du champ.
+let watching = false; let device = null; let held = false; let lastField = ''; let lastTs = 0;
+const events = []; let evn = 0; const reqs = new Map();
+const short = (s, n = 500) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
+const note = (k, x) => { events.push({ n: ++evn, at: Date.now(), k, url: info().url.slice(0, 500), ...x }); if (events.length > 1000) events.shift(); };
+const watch = async (s) => { for (const d of ['Runtime', 'Network', 'Log']) await send(`${d}.enable`, {}, s).catch(() => {}); };
+const mine = (s) => cur && s === cur.sessionId;
+// à l'attache, Chromium rejoue les anciens messages de la page: chacun n'est noté qu'une fois
+const fresh = (ts) => { if (!(ts > lastTs)) return false; lastTs = ts; return true; };
+const DEVICES = {
+  iphone: { width: 393, height: 852, deviceScaleFactor: 2, mobile: true, ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1' },
+  ipad: { width: 820, height: 1180, deviceScaleFactor: 1, mobile: true, ua: 'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1' },
+  desktop: { width: W, height: H, deviceScaleFactor: 1, mobile: false, ua: '' },
+};
+async function emulate(s) {
+  const { ua, ...m } = DEVICES[device];
+  await send('Emulation.setDeviceMetricsOverride', m, s); await send('Emulation.setTouchEmulationEnabled', { enabled: m.mobile, maxTouchPoints: m.mobile ? 5 : 1 }, s);
+  await send('Emulation.setUserAgentOverride', { userAgent: ua || agent }, s);
+}
+let agent = '';
+async function setDevice(d) {
+  if (!Object.hasOwn(DEVICES, d)) throw new Error('taille inconnue');
+  agent ||= (await send('Browser.getVersion')).userAgent.replace('HeadlessChrome', 'Chrome');
+  device = d; if (!cur) return; await emulate(cur.sessionId); await stopCast(); if (clients.size) await startCast(); await send('Page.reload', {}, cur.sessionId);
+}
+// l'élément sous la souris (ou celui où l'on tape): son genre et son nom affiché, jamais sa valeur
+const NAME = `((e)=>{if(!e)return null;const c=e.closest('button,a,input,select,textarea,summary,label,[role=button],[role=tab],[role=option],[role=menuitem]');const t=c||e;const own=[...t.childNodes].filter((x)=>x.nodeType===3).map((x)=>x.data).join(' ');const g=t.tagName.toLowerCase();const f=/^(input|select|textarea)$/.test(g);const l=f&&t.labels&&t.labels[0]?t.labels[0].innerText:'';const b=g==='input'&&/^(submit|button|reset)$/.test(t.type)?t.value:'';return{tag:g,type:f?String(t.type||''):'',name:(t.getAttribute('aria-label')||l||b||(f?t.placeholder||t.name:c?t.innerText:own.trim())||t.title||(c?t.id:'')||'').replace(/\\s+/g,' ').trim().slice(0,80)}})`;
+const elem = async (expr) => (await send('Runtime.evaluate', { expression: `${NAME}(${expr})`, returnByValue: true, timeout: 500 }, cur.sessionId).catch(() => null))?.result?.value ?? null;
+on('Runtime.consoleAPICalled', (p, s) => {
+  if (!mine(s) || !fresh(p.timestamp) || !['error', 'assert'].includes(p.type)) return;
+  const f = p.stackTrace?.callFrames?.[0];
+  note('console', { text: short(p.args.map((a) => a.value ?? a.description ?? a.type).join(' '), 1500), at_code: f?.url ? `${f.url}:${f.lineNumber + 1}`.slice(0, 300) : undefined });
+});
+on('Runtime.exceptionThrown', (p, s) => {
+  if (!mine(s) || !fresh(p.timestamp)) return; const d = p.exceptionDetails;
+  note('error', { text: short(d.exception?.description?.split('\n')[0] || d.text, 1000), stack: String(d.exception?.description || '').slice(0, 2500), at_code: d.url ? `${d.url}:${d.lineNumber + 1}`.slice(0, 300) : undefined });
+});
+const NOISE = /\/(favicon\.ico|apple-touch-icon[^/]*\.png)$|\.map$/;
+on('Network.requestWillBeSent', (p, s) => { if (!mine(s)) return; reqs.set(p.requestId, { m: p.request.method, u: p.request.url, t: p.timestamp, type: p.type }); if (reqs.size > 500) reqs.delete(reqs.keys().next().value); });
+on('Network.responseReceived', (p, s) => {
+  const r = reqs.get(p.requestId); if (!mine(s) || !r) return; r.s = p.response.status;
+  if (r.s >= 400 && !NOISE.test(new URL(r.u).pathname)) note('request', { method: r.m, path: r.u.slice(0, 500), status: r.s, type: p.type });
+});
+on('Network.loadingFinished', (p, s) => {
+  const r = reqs.get(p.requestId); reqs.delete(p.requestId); if (!mine(s) || !r) return;
+  const ms = Math.round((p.timestamp - r.t) * 1000); if (ms > 5000 && r.s < 400 && ['Document', 'XHR', 'Fetch'].includes(r.type)) note('slow', { method: r.m, path: r.u.slice(0, 500), status: r.s, ms });
+});
+on('Network.loadingFailed', (p, s) => { const r = reqs.get(p.requestId); reqs.delete(p.requestId); if (!mine(s) || !r || p.canceled || p.errorText === 'net::ERR_ABORTED' || r.s >= 400) return; note('request', { method: r.m, path: r.u.slice(0, 500), status: 0, text: short(p.blockedReason || p.errorText, 200) }); });
+on('Page.frameNavigated', ({ frame: f }, s) => { if (watching && mine(s) && !f.parentId && /^https?:/.test(f.url)) { lastField = ''; note('nav', { to: f.url.slice(0, 500) }); } });
+on('Page.navigatedWithinDocument', (p, s) => { if (watching && mine(s) && /^https?:/.test(p.url)) { lastField = ''; note('nav', { to: p.url.slice(0, 500) }); } });
+const hold = (v) => { held = v; broadcast('hold', { on: held }); };
+
 async function show(targetId) {
   if (cur?.targetId === targetId) return;
   const old = cur; cur = null;
   if (old) { send('Page.stopScreencast', {}, old.sessionId).catch(() => {}); send('Target.detachFromTarget', { sessionId: old.sessionId }).catch(() => {}); }
   try {
     const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
-    cur = { targetId, sessionId }; last = null;
+    cur = { targetId, sessionId }; last = null; if (dialog) { dialog = null; broadcast('dialog', dialog); }
     await send('Page.enable', {}, sessionId);
+    if (watching) await watch(sessionId);
+    if (device) await emulate(sessionId);
     if (clients.size) await startCast();
     broadcast('page', info());
     await retitle(null, sessionId);            // page déjà chargée avant l'attache: aucun événement de chargement ne viendra
   } catch (e) { log('attache impossible', e.message); }
 }
-const startCast = () => cur && send('Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: W, maxHeight: H, everyNthFrame: 1 }, cur.sessionId).catch(() => {});
+const startCast = () => cur && send('Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: device ? 1200 : W, maxHeight: device ? 1200 : H, everyNthFrame: 1 }, cur.sessionId).catch(() => {});
 const stopCast = () => cur && send('Page.stopScreencast', {}, cur.sessionId).catch(() => {});
 function pickLatest() {
   const list = [...pages.entries()].sort((a, b) => b[1].at - a[1].at);
@@ -110,10 +165,38 @@ on('Page.screencastFrame', ({ data, metadata, sessionId: sid }, sessionId) => {
 });
 
 // ---------- entrées (seulement si tu prends la main dans la page) ----------
+/** Code de touche: celui du caractère pour les lettres, chiffres et l'espace seulement. Pour la ponctuation ce serait celui d'une
+ *  touche d'édition (« . » = 46 = Suppr, « ' » = 39 = Flèche droite) et le caractère serait perdu. */
+const vkOf = (key) => VK[key] ?? OEM[key] ?? (/^[a-z0-9 ]$/i.test(key) ? key.toUpperCase().charCodeAt(0) : 0);
+const OEM = { ';': 186, '=': 187, ',': 188, '-': 189, '.': 190, '/': 191 };
 const VK = { Enter: 13, Backspace: 8, Tab: 9, Escape: 27, Delete: 46, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35, PageUp: 33, PageDown: 34 };
+// un geste après l'autre, dans l'ordre: « relâcher » ne double jamais « appuyer ». Un geste qui ouvre une boîte de dialogue ne rend
+// la main qu'à sa fermeture: on ne l'attend pas plus de 2 s. Reprendre la main et répondre à une boîte passent devant.
+let line = Promise.resolve();
+const DIRECT = ['take', 'hold', 'dialog'];
+function inputs(body) {
+  const l = (Array.isArray(body) ? body.slice(0, 200) : [body]).filter((j) => j && typeof j === 'object');
+  if (l.every((j) => DIRECT.includes(j.t))) return Promise.all(l.map(input));
+  const mine = line.then(async () => { for (const j of l) await (j.t === 'device' ? input(j) : Promise.race([input(j), new Promise((r) => setTimeout(r, 2000))])); });
+  line = mine.catch(() => {}); return mine;
+}
+let dialog = null;                             // boîte de dialogue de la page (alert, confirm, prompt) qui attend une réponse
+on('Page.javascriptDialogOpening', (p, s) => { if (!mine(s)) return; dialog = { type: p.type, text: String(p.message || '').slice(0, 1000), value: String(p.defaultPrompt || '').slice(0, 300) }; broadcast('dialog', dialog); });
+on('Page.javascriptDialogClosed', (p, s) => { if (!mine(s)) return; dialog = null; broadcast('dialog', dialog); });
 async function input(j) {
   if (!cur) return;
   const s = cur.sessionId; const x = Math.max(0, Number(j.x) || 0), y = Math.max(0, Number(j.y) || 0);
+  if (j.t === 'device') return setDevice(String(j.d));
+  if (j.t === 'hold') return hold(j.on === true);           // l'assistant contrôle l'écran: tes clics n'arrivent plus…
+  if (j.t === 'take') { hold(false); note('take', {}); return; }   // …jusqu'à ce que tu reprennes la main (le hub l'arrête)
+  if (j.t === 'dialog') { if (held || !dialog) return; return send('Page.handleJavaScriptDialog', { accept: j.ok === true, ...(j.ok === true && dialog.type === 'prompt' ? { promptText: String(j.text ?? '').slice(0, 3000) } : {}) }, cur.sessionId); }
+  if (held && ['move', 'down', 'up', 'wheel', 'key', 'text'].includes(j.t)) return;
+  if (watching && j.t === 'down') { lastField = ''; const e = await elem(`document.elementFromPoint(${x},${y})`); if (e) note('act', { act: 'click', ...e }); }
+  if (watching && (j.t === 'text' || (j.t === 'key' && (String(j.key).length === 1 || j.key === 'Enter')))) {
+    const e = await elem('document.activeElement');
+    if (e && j.key === 'Enter') note('act', { act: 'enter', ...e });
+    else if (e && /^(input|textarea|select)$/.test(e.tag) && `${e.tag}/${e.name}` !== lastField) { lastField = `${e.tag}/${e.name}`; note('act', { act: 'fill', ...e }); }
+  }
   const mods = (j.alt ? 1 : 0) | (j.ctrl ? 2 : 0) | (j.meta ? 4 : 0) | (j.shift ? 8 : 0);
   switch (j.t) {
     case 'move': return send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers: mods }, s);
@@ -122,10 +205,11 @@ async function input(j) {
     case 'key': {
       const key = String(j.key || '').slice(0, 32); if (!key) return;
       const text = key.length === 1 && !(mods & 6) ? key : key === 'Enter' ? '\r' : undefined;
-      const base = { key, code: String(j.code || '').slice(0, 32), modifiers: mods, windowsVirtualKeyCode: VK[key] ?? (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0) };
+      const base = { key, code: String(j.code || '').slice(0, 32), modifiers: mods, windowsVirtualKeyCode: vkOf(key) };
       await send('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', ...base, ...(text ? { text } : {}) }, s);
       return send('Input.dispatchKeyEvent', { type: 'keyUp', ...base }, s);
     }
+    case 'text': return send('Input.insertText', { text: String(j.text || '').slice(0, 3000) }, s);
     case 'nav': { const u = String(j.url || '').trim(); if (!/^(https?:\/\/|about:blank$)/i.test(u) || u.length > 2000) return; return send('Page.navigate', { url: u }, s); }
     case 'back': { const h = await send('Page.getNavigationHistory', {}, s); const e = h.entries[h.currentIndex - 1]; if (e) return send('Page.navigateToHistoryEntry', { entryId: e.id }, s); return; }
     case 'reload': return send('Page.reload', {}, s);
@@ -150,6 +234,8 @@ const server = createServer(async (req, res) => {
   if (u.pathname === '/events' && req.method === 'GET') {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
     res.write(`event: page\ndata: ${JSON.stringify(info())}\n\n`); if (last) res.write(`event: frame\ndata: ${JSON.stringify(last)}\n\n`);
+    res.write(`event: hold\ndata: ${JSON.stringify({ on: held })}\n\n`);
+    res.write(`event: dialog\ndata: ${JSON.stringify(dialog)}\n\n`);
     clients.add(res); if (clients.size === 1) startCast();
     const ping = setInterval(() => res.write(': ping\n\n'), 15000);
     req.on('close', () => { clearInterval(ping); clients.delete(res); if (!clients.size) stopCast(); });
@@ -157,9 +243,18 @@ const server = createServer(async (req, res) => {
   }
   if (u.pathname === '/input' && req.method === 'POST') {
     if (!/^application\/json/.test(req.headers['content-type'] || '')) { res.writeHead(415).end(); return; }
-    let b = ''; req.on('data', (d) => { b += d; if (b.length > 4096) req.destroy(); });
-    req.on('end', async () => { try { await input(JSON.parse(b)); res.writeHead(204).end(); } catch (e) { res.writeHead(400).end(String(e.message)); } });
+    let b = ''; req.on('data', (d) => { b += d; if (b.length > 65536) req.destroy(); });
+    req.on('end', async () => { try { await inputs(JSON.parse(b)); res.writeHead(204).end(); } catch (e) { res.writeHead(400).end(String(e.message)); } });
     return;
+  }
+  if (u.pathname === '/log' && req.method === 'GET') {      // mode debug: événements après ?after=, et la page affichée
+    if (!watching) { watching = true; lastTs = Date.now(); if (cur) await watch(cur.sessionId); }
+    const after = Number(u.searchParams.get('after')) || 0;
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify({ last: evn, ...info(), device: device || 'desktop', held, viewers: clients.size, events: events.filter((e) => e.n > after).slice(0, 200) })); return;
+  }
+  if (u.pathname === '/shot' && req.method === 'GET') {
+    const r = cur && await send('Page.captureScreenshot', { format: 'jpeg', quality: 75 }, cur.sessionId).catch(() => null);
+    if (!r) { res.writeHead(503).end(); return; } res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'no-store' }).end(Buffer.from(r.data, 'base64')); return;
   }
   if (u.pathname === '/state') { res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ...info(), live: !!cur, viewers: clients.size })); return; }
   res.writeHead(404).end();
@@ -176,31 +271,42 @@ const PAGE = `<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>
 #url[readonly]{color:var(--mut)}.dot{width:8px;height:8px;border-radius:50%;background:var(--mut)}.dot.live{background:var(--ok);box-shadow:0 0 0 3px #4fbf7f33}
 .st{color:var(--mut);white-space:nowrap}main{position:absolute;inset:44px 0 0 0;display:flex;align-items:center;justify-content:center;overflow:hidden}
 #scr{max-width:100%;max-height:100%;display:none;outline:none;user-select:none;-webkit-user-drag:none}#scr.ctl{cursor:crosshair;box-shadow:0 0 0 2px var(--acc)}
+#hold{position:absolute;left:0;right:0;bottom:14px;display:none;justify-content:center;align-items:center;gap:10px;z-index:2}#hold>div{display:flex;gap:12px;align-items:center;background:#1e1f23;border:1px solid var(--acc);border-radius:12px;padding:8px 8px 8px 14px;box-shadow:0 6px 24px #0008}#hold button{font:inherit;min-height:36px;padding:0 14px;border-radius:9px;border:0;background:var(--acc);color:#1c1505;font-weight:600;cursor:pointer}
+body.dbg #ctl{display:none}body.dbg #scr.ctl{box-shadow:0 0 0 1px var(--line);cursor:default}body.held #scr{box-shadow:0 0 0 3px var(--acc)}body.held #hold{display:flex}
+#dlg{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:#0006;z-index:3}#dlg.on{display:flex}#dlg>form{width:min(420px,calc(100% - 32px));background:#1e1f23;border:1px solid var(--line);border-radius:14px;padding:18px;box-shadow:0 12px 40px #000a}#dlg p{margin:0 0 14px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto}#dlg input{width:100%;box-sizing:border-box;font:inherit;margin:0 0 14px;padding:9px 10px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}#dlg .b{display:flex;justify-content:flex-end;gap:8px}#dlg button{font:inherit;min-height:36px;padding:0 14px;border-radius:9px;border:1px solid var(--line);background:none;color:var(--ink);cursor:pointer}#dlg button[type=submit]{background:var(--ink);color:var(--bg);border-color:var(--ink);font-weight:600}
 #wait{color:var(--mut);text-align:center;padding:20px}
 </style></head><body>
 <div class="bar"><span class="dot" id="dot"></span>
 <button id="back" title="Page précédente" disabled>←</button><button id="rl" title="Recharger" disabled>⟳</button>
 <input id="url" readonly spellcheck="false" placeholder="L'agent n'a encore ouvert aucune page">
 <span class="st" id="st">connexion…</span><button id="ctl" title="Cliquer et taper dans ce navigateur (l'agent s'en sert aussi : évite de le gêner)">Prendre la main</button></div>
-<main><div id="wait">Le navigateur démarre…<br><small>L'image apparaît dès que l'agent ouvre une page.</small></div><img id="scr" alt="Écran du navigateur de test" tabindex="0"></main>
+<main><div id="wait">Le navigateur démarre…<br><small>L'image apparaît dès que l'agent ouvre une page.</small></div><img id="scr" alt="Écran du navigateur de test" tabindex="0"><div id="hold" role="status"><div><span>L'assistant contrôle l'écran</span><button id="take">Reprendre la main</button></div></div><div id="dlg" role="dialog" aria-modal="true" aria-labelledby="dt"><form><p id="dt"></p><input id="dv" aria-label="Réponse"><div class="b"><button type="button" id="dn">Annuler</button><button type="submit" id="dy">OK</button></div></form></div></main>
 <script>
-const $=(i)=>document.getElementById(i);let ctl=false,dev={w:1,h:1},busy=false;const T=encodeURIComponent(new URLSearchParams(location.search).get('t')||'');
-const post=(j)=>fetch('/input?t='+T,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(j)}).catch(()=>{});
+const $=(i)=>document.getElementById(i);let ctl=false,dev={w:1,h:1};const T=encodeURIComponent(new URLSearchParams(location.search).get('t')||'');
+const send=(b)=>fetch('/input?t='+T,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b)}).catch(()=>{});
+const q=[];let sending=false;
+async function post(j){const l=q[q.length-1];if(j.t==='move'&&l&&l.t==='move')q[q.length-1]=j;else if(j.t==='wheel'&&l&&l.t==='wheel'){l.dx+=j.dx;l.dy+=j.dy;}else q.push(j);if(sending)return;sending=true;while(q.length)await send(q.splice(0,50));sending=false;}
 function set(c){ctl=c;$('ctl').classList.toggle('on',c);$('ctl').textContent=c?'Rendre la main':'Prendre la main';$('scr').classList.toggle('ctl',c);$('url').readOnly=!c;$('back').disabled=$('rl').disabled=!c;if(c)$('scr').focus();}
 $('ctl').onclick=()=>set(!ctl);$('back').onclick=()=>post({t:'back'});$('rl').onclick=()=>post({t:'reload'});
 $('url').onkeydown=(e)=>{if(e.key==='Enter'&&ctl){let u=$('url').value.trim();if(u&&!/^[a-z]+:/i.test(u))u='http://'+u;post({t:'nav',url:u});$('scr').focus();}};
+const dbg=new URLSearchParams(location.search).get('debug')==='1';if(dbg){document.body.classList.add('dbg');set(true);$('url').placeholder='Adresse de l\\'application';$('wait').textContent='Le navigateur démarre…';}
+$('take').onclick=()=>{q.length=0;send({t:'take'});};
+const answer=(ok)=>send({t:'dialog',ok,text:$('dv').value});$('dlg').firstChild.onsubmit=(e)=>{e.preventDefault();answer(true);};$('dn').onclick=()=>answer(false);
 const es=new EventSource('/events?t='+T);
 es.addEventListener('frame',(e)=>{const f=JSON.parse(e.data);dev={w:f.w,h:f.h};const i=$('scr');i.src='data:image/jpeg;base64,'+f.d;i.style.display='block';$('wait').style.display='none';});
 es.addEventListener('page',(e)=>{const p=JSON.parse(e.data);if(!ctl||document.activeElement!==$('url'))$('url').value=p.url==='about:blank'?'':p.url;document.title=(p.title||'Navigateur de test')+' · en direct';$('st').textContent=p.tabs>1?p.tabs+' onglets':'en direct';});
+es.addEventListener('dialog',(e)=>{const d=JSON.parse(e.data);$('dlg').classList.toggle('on',!!d&&ctl);if(!d||!ctl)return;$('dt').textContent=d.type==='beforeunload'?'Quitter cette page ? Les changements ne seront peut-être pas gardés.':d.text;$('dv').style.display=d.type==='prompt'?'':'none';$('dv').value=d.value;$('dn').style.display=d.type==='alert'?'none':'';(d.type==='prompt'?$('dv'):$('dy')).focus();});
+es.addEventListener('hold',(e)=>{document.body.classList.toggle('held',JSON.parse(e.data).on);});
 es.onopen=()=>{$('dot').classList.add('live');$('st').textContent='en direct';};es.onerror=()=>{$('dot').classList.remove('live');$('st').textContent='reconnexion…';};
 const pos=(e)=>{const r=$('scr').getBoundingClientRect();return{x:Math.round((e.clientX-r.left)/r.width*dev.w),y:Math.round((e.clientY-r.top)/r.height*dev.h)};};
 const mods=(e)=>({alt:e.altKey,ctrl:e.ctrlKey,meta:e.metaKey,shift:e.shiftKey});
 const s=$('scr');s.addEventListener('mousedown',(e)=>{if(!ctl)return;e.preventDefault();s.focus();post({t:'down',b:e.button,...pos(e),...mods(e)});});
 s.addEventListener('mouseup',(e)=>{if(ctl)post({t:'up',b:e.button,...pos(e),...mods(e)});});
-s.addEventListener('mousemove',(e)=>{if(!ctl||busy)return;busy=true;post({t:'move',...pos(e)}).then(()=>{busy=false;});});
+s.addEventListener('mousemove',(e)=>{if(ctl)post({t:'move',...pos(e)});});
 s.addEventListener('wheel',(e)=>{if(!ctl)return;e.preventDefault();post({t:'wheel',dx:e.deltaX,dy:e.deltaY,...pos(e)});},{passive:false});
 s.addEventListener('contextmenu',(e)=>{if(ctl)e.preventDefault();});
-s.addEventListener('keydown',(e)=>{if(!ctl)return;e.preventDefault();post({t:'key',key:e.key,code:e.code,...mods(e)});});
+document.addEventListener('paste',(e)=>{if(!ctl||document.activeElement===$('url'))return;const t=e.clipboardData&&e.clipboardData.getData('text');if(t){e.preventDefault();post({t:'text',text:t.slice(0,3000)});}});
+s.addEventListener('keydown',(e)=>{if(!ctl)return;if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='v')return;e.preventDefault();post({t:'key',key:e.key,code:e.code,...mods(e)});});
 </script></body></html>`;
 
 await connect();

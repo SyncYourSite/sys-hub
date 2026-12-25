@@ -216,9 +216,9 @@ export class ProjectApps {
       if (r) {
         const review = r.purpose === 'preview' ? this.review(r) : null;
         // la session et ses reprises (réponse, discussion): celle qui travaille en ce moment porte le même propriétaire
-        const rs = review ? [] : this.o.db.all<R>(`SELECT ${COLS} FROM runs WHERE (id=? OR instr(task, ?) > 0) AND state IN (${ph}) AND (purpose IS NULL OR purpose <> 'merge') ORDER BY created_at DESC, id LIMIT 1`,
+        const rs = review ? [] : this.o.db.all<R>(`SELECT ${COLS} FROM runs WHERE (id=? OR instr(task, ?) > 0) AND state IN (${ph}) AND (purpose IS NULL OR purpose NOT IN ('merge','debug-app')) ORDER BY created_at DESC, id LIMIT 1`,
           owner, `"owner":"${owner}"`, ...ACTIVE);
-        return { ...base, kind: 'run', label: review ? `relecture de ${r.branch ?? '?'}` : `session ${r.role ?? r.step_id ?? owner}`,
+        return { ...base, kind: 'run', label: r.purpose === 'debug-app' ? `mode debug (${r.branch ?? '?'})` : review ? `relecture de ${r.branch ?? '?'}` : `session ${r.role ?? r.step_id ?? owner}`,
           run: { id: r.id, role: r.role, stepId: r.step_id, nodeId: r.node_id, state: r.state, branch: r.branch }, task: this.taskOf(r.pipeline_run_id),
           agents: rs.map(x => this.agent(x)), review };
       }

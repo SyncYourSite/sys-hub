@@ -1,4 +1,4 @@
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,6 +6,26 @@ import { stringify } from 'yaml';
 import { PKG_ROOT, installNodeScripts } from './install.ts';
 import type { HubConfig } from './hub.ts';
 
+/** Met un dossier de l'exemple (examples/…) sur une branche d'un dépôt du bac à sable (démo, tests du mode debug). */
+export function pushExample(sb: Sandbox, repo: string, branch: string, example: string) {
+  const d = mkdtempSync(join(sb.root, 'ex-')); git(sb.root, 'clone', sb.origin(repo), d); git(d, 'checkout', '-B', branch);
+  cpSync(join(PKG_ROOT, 'examples', example), d, { recursive: true }); git(d, 'add', '-A'); git(d, 'commit', '-m', `Exemple ${example}`); git(d, 'push', 'origin', branch);
+}
+/** Démo et tests: le vrai Chrome de cet ordinateur sert de navigateur partagé au mode debug (sans fenêtre). null: aucun trouvé. */
+export function useChrome(sb: Sandbox): string | null {
+  const c = [process.env.CHROME_PATH, '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find((p): p is string => !!p && existsSync(p)) ?? null;
+  const f = join(sb.stubState, 'docker.json'); const st = existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : { containers: [], networks: [], volumes: [] };
+  if (c) writeFileSync(f, JSON.stringify({ ...st, chrome: c })); return c;
+}
+/** Ferme les navigateurs du mode debug lancés par le faux docker (détachés: ils survivraient à la démo ou au test). */
+export function stopChrome(sb: Sandbox) {
+  try {
+    for (const c of JSON.parse(readFileSync(join(sb.stubState, 'docker.json'), 'utf8')).containers ?? []) {
+      const p = Number(c._pid); if (!c._cdp || !(p > 1)) continue;
+      if (execFileSync('ps', ['-o', 'command=', '-p', String(p)], { encoding: 'utf8' }).includes('viewer.mjs')) process.kill(-p, 'SIGTERM');
+    }
+  } catch { /* déjà fermés, ou aucun */ }
+}
 /** Environnement jetable: dépôts Git (origine + clones par nœud), nœuds locaux, Brains d'exemple, faux `claude`. */
 export interface SandboxOpts {
   root?: string;

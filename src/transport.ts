@@ -37,6 +37,8 @@ const WHITELIST = [
   /^docker-http [A-Za-z0-9][A-Za-z0-9_.-]{0,127} [1-9][0-9]{0,4}$/,
   // …ou publiée sur l'adresse de la VM (réglage de la VM): un relais TCP dans un conteneur à côté, port choisi par Docker
   /^docker-publish [A-Za-z0-9][A-Za-z0-9_.-]{0,127} [1-9][0-9]{0,4}$/,
+  // mode debug: réglages de la session (simulateurs, variables) déposés avant le démarrage, et journaux de ses conteneurs
+  /^debug-env r_[a-z0-9]{6,40}$/, /^docker-tail [pr]_[a-z0-9]{6,40} [1-9][0-9]{9}$/,
   // conteneurs d'une machine depuis l'interface (bouton « Conteneurs »): liste, actions, redémarrage auto, journal
   /^docker-ps$/, /^docker-ctl (start|stop|restart|rm) [A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/,
   /^docker-policy [A-Za-z0-9][A-Za-z0-9_.-]{0,127} (no|always|unless-stopped|on-failure)$/, /^docker-clogs [A-Za-z0-9][A-Za-z0-9_.-]{0,127}( [0-9]{1,4})?$/,

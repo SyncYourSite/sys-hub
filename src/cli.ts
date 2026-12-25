@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHub, loadConfig, type Hub } from './hub.ts';
 import { createServerFor } from './server.ts';
 import { installNodeScripts } from './install.ts';
-import { buildSandbox } from './sandbox.ts';
+import { buildSandbox, pushExample, stopChrome, useChrome } from './sandbox.ts';
 import { DEMO_PIPELINE, DEMO_TEAM_PIPELINE } from './demo-pipeline.ts';
 import { seedDemoApps } from './apps.ts';
 import { seedObserverDemo } from './observer-demo.ts';
@@ -130,6 +130,8 @@ async function demo() {
   const qaDocker = join(dir, 'nodes', 'qa-hub', 'hub', 'docker'); mkdirSync(qaDocker, { recursive: true });
   writeFileSync(join(qaDocker, 'env'), 'DOCKER_HOST=ssh://syshub-docker\nHUB_DOCKER_ADDR=docker-vm\n');
   await hub.memory.setNotes('demo', 'Site vitrine en HTML et CSS simples, sans framework.\nToujours vérifier le menu sur mobile.').catch(() => {});
+  // mode debug: une petite application avec des bugs voulus, sur sa branche; le navigateur partagé est le Chrome de cet ordinateur
+  pushExample(sb, 'demo', 'feat/boutique', 'debug-app'); if (useChrome(sb)) await hub.transport.exec(hub.nodes().find(n => n.id === 'docker-vm')!, 'docker-browser-image').catch(() => {});
   const l = await listen(hub, host, hub.cfg.port);
   for (const n of hub.nodes()) void hub.runs.health(n.id).catch(() => {});
   const where = host === '0.0.0.0' || host === '::' ? ` (toutes les interfaces : ouvre le port publié, par ex. http://127.0.0.1:${l.url.slice(l.url.lastIndexOf(':') + 1)})` : '';
@@ -148,7 +150,7 @@ async function demo() {
     // HÉBERGEMENT: les applications site et api tournent déjà sur docker-vm pour cette équipe (faux docker, mesures comprises)
     seedDemoApps(sb.stubState, crew.pipelineRunId);
   }
-  onSignals(async () => { await l.close(); await hub.stop(); });
+  onSignals(async () => { await l.close(); await hub.stop(); stopChrome(sb); });
 }
 
 function validate() {

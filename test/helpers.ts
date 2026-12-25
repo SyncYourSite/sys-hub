@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { buildSandbox, type Sandbox, type SandboxOpts } from '../src/sandbox.ts';
+import { buildSandbox, stopChrome, type Sandbox, type SandboxOpts } from '../src/sandbox.ts';
 import { createHub, type Hub } from '../src/hub.ts';
 import type { RunRow, RunState } from '../src/types.ts';
 
@@ -33,6 +33,7 @@ export async function stopLeftovers(sb: Sandbox): Promise<void> {
       const p = Number(c._pid); if (p > 1 && out('ps', ['-o', 'command=', '-p', String(p)]).includes('__keep')) { pids.add(p); groups.add(p); }
     }
   } catch { /* pas de faux docker dans ce test */ }
+  stopChrome(sb);
   if (!pids.size) return;
   for (const g of groups) { try { process.kill(-g, 'SIGTERM'); } catch { /* déjà fini */ } }
   for (const p of pids) { try { process.kill(p, 'SIGTERM'); } catch { /* déjà fini */ } }

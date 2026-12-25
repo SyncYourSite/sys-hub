@@ -49,8 +49,12 @@ const keep = (c) => { const p = spawn(process.execPath, [fileURLToPath(import.me
 const kill = (c) => { if (!c._pid) return; try { process.kill(-c._pid, 'SIGTERM'); } catch { try { process.kill(c._pid, 'SIGTERM'); } catch { /* déjà fini */ } } };
 /** Conteneur d'aperçu: un port libre de la machine joue le port exposé, 127.0.0.1 l'adresse sur le réseau Docker. */
 async function previewCtr({ name, image, labels, env, cmd, dir: cwd, net, exposed, fixed }) {
-  const id = newId(); const port = cmd !== undefined ? (fixed ?? await freePort()) : null;
-  const ports = port ? [port] : exposed;
+  const id = newId(); const sim = labels['com.docker.compose.service'] === 'hub-sim';
+  // simulateurs du mode debug: le vrai programme (node/sim), sur ses vrais ports; « hub-sim » n'a pas de nom sur cette machine
+  if (sim) { cmd = ['node', join(dirname(fileURLToPath(import.meta.url)), '../../node/sim/server.mjs')]; exposed = [8026, 8027, 1025]; env = [...env, `SIM_PORT=${fixed ?? 8026}`]; }
+  env = env.map((x) => x.replaceAll('hub-sim', '127.0.0.1'));
+  const port = cmd !== undefined ? (fixed ?? (sim ? 8026 : await freePort())) : null;
+  const ports = port && !sim ? [port] : exposed;
   return { Id: id, Name: `/${name}`, Created: new Date().toISOString(), State: { Status: 'created' },
     Config: { Image: image, Labels: labels, Env: env, ExposedPorts: Object.fromEntries(ports.map((p) => [`${p}/tcp`, {}])), ...(cmd ? { Cmd: cmd } : {}) },
     NetworkSettings: { Ports: {}, Networks: { [net || 'bridge']: { IPAddress: '127.0.0.1' } } },
@@ -151,9 +155,18 @@ switch (a[0]) {
   case 'logs': {
     const n = a.includes('--tail') ? Number(a[a.indexOf('--tail') + 1]) : 1000; const c = find(a[a.length - 1]);
     if (!c) { process.stderr.write(`Error: No such container: ${a[a.length - 1]}\n`); process.exit(1); }
-    const f = `${ctrDir(c.Id)}.log`; out(existsSync(f) ? readFileSync(f, 'utf8').split('\n').filter(Boolean).slice(-n).join('\n') : ''); break;
+    const f = `${ctrDir(c.Id)}.log`;
+    // --since: l'heure de chaque ligne est celle où elle a été vue la première fois (le fichier de la fausse VM n'en a pas)
+    if (a.includes('--since')) {
+      const l = existsSync(f) ? readFileSync(f, 'utf8').split('\n').slice(0, -1) : []; const tf = `${ctrDir(c.Id)}.ts`; const ts = existsSync(tf) ? JSON.parse(readFileSync(tf, 'utf8')) : [];
+      while (ts.length < l.length) ts.push(new Date(Date.now() + ts.length / 1000).toISOString().replace('Z', `${String(ts.length % 1_000_000).padStart(6, '0')}Z`)); if (existsSync(dirname(tf))) writeFileSync(tf, JSON.stringify(ts));
+      const from = Number(a[a.indexOf('--since') + 1]) * 1000; out(l.map((x, i) => [ts[i], x]).filter(([t]) => Date.parse(t.slice(0, 23) + 'Z') >= from).slice(-n).map((x) => x.join(' ')).join('\n')); break;
+    }
+    out(existsSync(f) ? readFileSync(f, 'utf8').split('\n').filter(Boolean).slice(-n).join('\n') : ''); break;
   }
   case 'network': case 'volume': {
+    if (a[0] === 'network' && a[1] === 'create') { const l = {}; for (let i = 2; i < a.length - 1; i++) if (a[i] === '--label') { const x = a[++i]; l[x.split('=')[0]] = x.split('=').slice(1).join('='); } st.networks.push({ name: a[a.length - 1], labels: l }); save(); out(newId()); break; }
+    if (a[0] === 'network' && a[1] === 'connect') { if (!st.networks.some((n) => n.name === a[2]) || !find(a[3])) { process.stderr.write('No such network or container\n'); process.exit(1); } (st.connects ||= []).push([a[2], a[3]]); save(); break; }
     const key = a[0] === 'network' ? 'networks' : 'volumes';
     if (a[1] === 'ls') out(st[key].filter((x) => match(x.labels || {}, filt(a))).map((x) => x.name).join('\n'));
     else if (a[1] === 'rm') { const names = a.slice(2).filter((x) => !x.startsWith('-')); st[key] = st[key].filter((x) => !names.includes(x.name)); save(); }
@@ -222,9 +235,10 @@ switch (a[0]) {
       const val = () => v ?? a[++i];
       if (k === '--name') name = val(); else if (k === '--label' || k === '-l') { const x = val(); labels[x.split('=')[0]] = x.split('=').slice(1).join('='); }
       else if (k === '-e' || k === '--env') env.push(val());
+      else if (k === '--env-file') env.push(...readFileSync(val(), 'utf8').split('\n').filter(Boolean));
       else if (k === '--expose') expose.push(Number(val()));
       else if (k === '-p' || k === '--publish') publish.push(val());
-      else if (['--shm-size', '--memory', '--pids-limit', '--cap-drop', '--security-opt', '--add-host', '--restart', '--network', '-w', '--workdir', '--user', '-u', '--entrypoint'].includes(k)) { if (v === undefined) i++; }
+      else if (['--shm-size', '--memory', '--pids-limit', '--cap-drop', '--security-opt', '--add-host', '--restart', '--network', '--network-alias', '-w', '--workdir', '--user', '-u', '--entrypoint'].includes(k)) { if (v === undefined) i++; }
     }
     const image = a[i];
     // create: l'image est téléchargée au besoin (node:22-alpine du conteneur générique)
@@ -241,6 +255,14 @@ switch (a[0]) {
       st.containers.push(c); save();
       if (a[0] === 'run') { c.State.Status = 'running'; keep(c); save(); }
       out(c.Id); break;
+    }
+    // navigateur de test réel (st.chrome: chemin de Chrome): la vraie visionneuse, sur des ports libres de cette machine
+    if (st.chrome && labels['syshub.browser'] && /^r_/.test(labels['syshub.owner'] ?? '')) {
+      const id = newId(); const view = await freePort(); const cdp = await freePort(); mkdirSync(join(dir, 'ctr'), { recursive: true });
+      const bin = join(dir, 'ctr', 'chrome.sh'); writeFileSync(bin, `#!/bin/bash\nexec "${st.chrome}" --host-resolver-rules="MAP hub-* 127.0.0.1" "$@"\n`, { mode: 0o755 });      // le nom d'un conteneur, sans DNS de Docker
+      const p = spawn(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), '../../node/browser/viewer.mjs')], { detached: true, stdio: 'ignore', env: { ...process.env, ...parseEnv(env), CHROME_BIN: bin, VIEW_PORT: String(view), CDP_PORT: String(cdp), CHROME_PROFILE: join(dir, 'ctr', `chrome-${id.slice(0, 12)}`) } }); p.unref();
+      st.containers.push({ Id: id, Name: `/${name}`, Created: new Date().toISOString(), State: { Status: 'running' }, Config: { Image: image, Labels: labels, Env: env }, NetworkSettings: { Ports: {} }, _view_port: view, _cdp: cdp, _pid: p.pid });
+      save(); out(id); break;
     }
     const id = Array.from({ length: 64 }, () => '0123456789abcdef'[Math.floor(Math.random() * 16)]).join('');
     st.containers.push({ Id: id, Name: `/${name}`, Created: new Date().toISOString(), State: { Status: 'running' }, Config: { Image: image, Labels: labels, Env: env }, NetworkSettings: { Ports: {} }, ...(st.viewPort ? { _view_port: st.viewPort } : {}) });

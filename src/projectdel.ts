@@ -123,7 +123,7 @@ function countFiles(dir: string): number {
 }
 
 function runLabel(r: RunRow): string {
-  const what = r.purpose === 'preview' ? `Application de test${r.branch ? ` (${r.branch})` : ''}` : r.purpose === 'chat' ? `Discussion avec ${r.role ?? r.step_id ?? 'l\'agent'}`
+  const what = r.purpose === 'debug-app' ? 'Mode debug (application)' : r.purpose === 'debug' ? 'Mode debug (assistant)' : r.purpose === 'preview' ? `Application de test${r.branch ? ` (${r.branch})` : ''}` : r.purpose === 'chat' ? `Discussion avec ${r.role ?? r.step_id ?? 'l\'agent'}`
     : r.purpose === 'proposal' ? 'Proposition de workflow (architecte)' : r.purpose === 'merge' ? 'Fusion des branches' : `Session ${r.role ?? r.step_id ?? ''}`.trim();
   const wait = r.state === 'waiting_human' ? (r.waiting_for === 'approval' ? 'attend ton autorisation' : 'attend ta réponse') : RUN_FR[r.state] ?? r.state;
   return `${what} · ${r.node_id ?? 'sans serveur'} · ${wait}`;
@@ -434,8 +434,9 @@ export class ProjectDeleter {
       this.db.run('DELETE FROM observations WHERE gate_id=?', g);
       if (/^[A-Za-z0-9_-]{1,64}$/.test(g)) rmSync(join(this.hub.cfg.data, 'observations', g), { recursive: true, force: true });
     }
+    const dbg = this.hub.debug.forget(p);
     if (props) { this.hub.bus.emit('push', { type: 'proposal', data: null }); this.hub.bus.emit('push', { type: 'inbox', data: null }); }
-    return { detail: `${props} proposition${props > 1 ? 's' : ''}, ${obs} observation${obs > 1 ? 's' : ''}` };
+    return { detail: `${props} proposition${props > 1 ? 's' : ''}, ${obs} observation${obs > 1 ? 's' : ''}${dbg ? `, ${dbg} session${dbg > 1 ? 's' : ''} de debug` : ''}` };
   }
 
   /** Le fichier tel que publié (HEAD des Brains); null: jamais publié, ou Brains sans Git. */

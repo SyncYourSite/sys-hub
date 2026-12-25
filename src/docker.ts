@@ -174,11 +174,11 @@ export class DockerHosts {
       node: id, status: st, last: this.last[id] ?? null, grace: j.grace,
       stacks: [...groups.entries()].map(([owner, containers]) => {
         const p = OWNER.test(owner) && owner.startsWith('p_') ? this.o.db.get<{ pipeline: string; state: string; task: string }>('SELECT pipeline, state, task FROM pipeline_runs WHERE id=?', owner) : undefined;
-        const r = OWNER.test(owner) && owner.startsWith('r_') ? this.o.db.get<{ step_id: string | null; role: string | null; state: string; purpose: string | null; pipeline_run_id: string | null }>('SELECT step_id, role, state, purpose, pipeline_run_id FROM runs WHERE id=?', owner) : undefined;
+        const r = OWNER.test(owner) && owner.startsWith('r_') ? this.o.db.get<{ step_id: string | null; role: string | null; state: string; purpose: string | null; pipeline_run_id: string | null; repo: string }>('SELECT step_id, role, state, purpose, pipeline_run_id, repo FROM runs WHERE id=?', owner) : undefined;
         // l'application de test d'une relecture: dire laquelle, pas « session preview »
         const rp = r?.purpose === 'preview' && r.pipeline_run_id ? this.o.db.get<{ pipeline: string; task: string }>('SELECT pipeline, task FROM pipeline_runs WHERE id=?', r.pipeline_run_id) : undefined;
         return { owner, active: active.has(owner), kind: owner === 'keep' ? 'keep' : owner === '-' ? 'orphan' : p ? 'pipeline' : r ? 'run' : 'unknown',
-          label: p ? `${p.pipeline} · ${p.task.split('\n')[0]!.slice(0, 80)}` : r ? (r.purpose === 'preview' ? `Application de test · relecture${rp ? ` · ${rp.pipeline} · ${rp.task.split('\n')[0]!.slice(0, 80)}` : ''}` : `session ${r.role ?? r.step_id ?? owner}`) : owner === 'keep' ? 'gardés (syshub.keep)' : owner === '-' ? 'sans propriétaire' : owner,
+          label: p ? `${p.pipeline} · ${p.task.split('\n')[0]!.slice(0, 80)}` : r ? (r.purpose === 'debug-app' ? `Mode debug · ${r.repo}` : r.purpose === 'preview' ? `Application de test · relecture${rp ? ` · ${rp.pipeline} · ${rp.task.split('\n')[0]!.slice(0, 80)}` : ''}` : `session ${r.role ?? r.step_id ?? owner}`) : owner === 'keep' ? 'gardés (syshub.keep)' : owner === '-' ? 'sans propriétaire' : owner,
           state: p?.state ?? r?.state ?? null, containers };
       }).sort((a, b) => Number(b.active) - Number(a.active) || a.owner.localeCompare(b.owner)),
     };

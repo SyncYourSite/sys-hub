@@ -71,9 +71,76 @@ owner="${HUB_DOCKER_OWNER:-}"; app="${HUB_PREVIEW_APP:-app}"; project="${COMPOSE
 name="hub-$owner-$app"; how=""; targets='[]'; PUB='[]'
 LABELS=(--label "syshub.owner=$owner" --label "syshub.app=$app" --label "syshub.preview=${HUB_BRANCH:-oui}")
 
+# ───── mode debug (src/debug.ts) ─────
+# HUB_DEBUG: {sims, simEnv, hosts, env, browser}, écrit par le hub et effacé dès qu'il est lu (il peut contenir des clés de
+# test: jamais dans une commande ni un journal). Les faux services externes (node/sim) tournent dans un conteneur « hub-sim » à
+# côté de l'application, dont les variables les désignent; un service écrit en dur dans le code est détourné (preload.mjs).
+DBG=""; SIM=0; DBROWSER=""; SIMDIR="${HUB_HOME:-$HOME/hub}/sim"; DNET="hub-$owner-debug"; DARGS=()
+if [[ -n "${HUB_DEBUG:-}" ]]; then
+  umask 077; DBG=$(jq -ce 'select(type == "object")' "$HUB_DEBUG" 2>/dev/null); rm -f "$HUB_DEBUG"
+  # jamais sans ses réglages: l'application partirait sans simulateurs, avec de vrais envois possibles
+  [[ -n "$DBG" ]] || fail "réglages du mode debug absents ou illisibles : relance la session"
+  [[ "$(jq -r '.sims // false' <<<"$DBG")" == true ]] && SIM=1
+  DBROWSER=$(jq -r '.browser // empty' <<<"$DBG"); [[ "$DBROWSER" =~ ^syshub-browser-r_[a-z0-9]{6,40}$ ]] || DBROWSER=""
+  SIM_SECRET=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+fi
+unset HUB_DEBUG
+DEBUG_JQ='def esc: tostring | gsub("\\$"; "$$");
+  def fill: tostring | gsub("%SIM%"; "http://hub-sim:8026") | gsub("%SIM_PUBLIC%"; $pub) | gsub("%SIM_SECRET%"; $sec);
+  def envmap: if type == "array" then map(split("=") | {key: .[0], value: (.[1:] | join("="))}) | from_entries else (. // {}) end;
+  def hosts($D): ($D.hosts // {}) | map_values(fill);
+  def simenv($D): if $D.sims == true then (($D.simEnv // {}) | map_values(fill)) else {} end;
+  def redirect($D; $e): if $D.sims == true and ((hosts($D)) | length) > 0 then {NODE_OPTIONS: ([$e.NODE_OPTIONS // empty, $imp] | join(" ")), HUB_SIM_HOSTS: (hosts($D) | tojson), HUB_SIM_URL: "http://hub-sim:8026", HUB_SIM_ADDR: $addr} else {} end;'
+debug_args() {   # arguments communs des filtres du mode debug (jq)
+  local pub="http://hub-sim:8026"; [[ -n "${HUB_PORT_HUB_SIM:-}" ]] && pub="http://$HUB_DOCKER_ADDR:$HUB_PORT_HUB_SIM"
+  DJ=(--arg pub "$pub" --arg sec "$SIM_SECRET" --arg ctx "$SIMDIR" --arg addr "${HUB_DOCKER_ADDR:-}" --arg imp "--import=data:text/javascript;base64,$(base64 <"$SIMDIR/preload.mjs" | tr -d '\n')")
+}
+# Fichier compose (JSON) de la pile: variables de la session dans chaque service, et le conteneur des simulateurs
+debug_src() {
+  [[ -n "$DBG" ]] || return 0
+  (( SIM )) && [[ ! -f "$SIMDIR/server.mjs" ]] && fail "simulateurs absents sur cette machine : relance l'étape « Scripts du moteur sur la machine » de son installation"
+  local DJ; debug_args
+  jq "${DJ[@]}" --slurpfile d <(printf '%s' "$DBG") "$DEBUG_JQ"'
+    $d[0] as $D | ([.services[] | select(.build) | (.networks // {}) | if type == "array" then .[] else keys[] end] | unique) as $nets
+    | .services |= with_entries(.key as $k | .value |= (
+        (.environment | envmap) as $e | (.build != null) as $own
+        | ((if $own then (($D.env["*"] // {}) | map_values(esc)) else {} end) + (($D.env[$k] // {}) | map_values(esc))) as $mine
+        | ((if $own then simenv($D) else {} end) + $mine) as $over
+        | .environment = ($e + $over) | (if $own then .environment += redirect($D; .environment) else . end)
+        | (if $own and ((.build | type) == "object") and ((.build.args | type) == "object") then .build.args |= with_entries(if $over[.key] != null then .value = $over[.key] else . end) else . end)
+        | (if $own and $D.sims == true then .depends_on = (((.depends_on // {}) | if type == "array" then map({key: ., value: {condition: "service_started", required: true}}) | from_entries else . end) + {"hub-sim": {condition: "service_started", required: true}}) else . end)))
+    | (if $D.sims == true then .services["hub-sim"] = {build: {context: $ctx, dockerfile: "Dockerfile"}, environment: {SIM_PUBLIC: $pub, SIM_SECRET: $sec},
+        ports: [{mode: "ingress", target: 8026, protocol: "tcp"}], expose: ["1025", "8027"], networks: (if ($nets | length) > 0 then ($nets | map({key: ., value: null}) | from_entries) else {default: null} end)} else . end)' \
+    "$1" >"$1.dbg" 2>>.hub/preview-docker.log && mv -f "$1.dbg" "$1" || fail "réglages du mode debug impossibles à appliquer : $(last .hub/preview-docker.log)"
+}
+# Application d'un seul conteneur (Dockerfile, conteneur générique): un réseau à elle, avec les simulateurs
+debug_single() {
+  [[ -n "$DBG" ]] || return 0
+  local DJ; debug_args
+  to 60 docker network create --label "com.docker.compose.project=$project" --label "syshub.owner=$owner" "$DNET" >/dev/null 2>>.hub/preview-docker.log || fail "réseau du mode debug impossible à créer : $(last .hub/preview-docker.log)"
+  jq -r "${DJ[@]}" --slurpfile d <(printf '%s' "$DBG") -n "$DEBUG_JQ"' $d[0] as $D | (simenv($D) + (($D.env // {}) | [.[]] | add // {})) as $e | ($e + redirect($D; $e)) | to_entries[] | "\(.key)=\(.value)"' >.hub/debug.env 2>>.hub/preview-docker.log \
+    || fail "réglages du mode debug illisibles"
+  DARGS=(--network "$DNET" --env-file .hub/debug.env)
+  (( SIM )) || return 0
+  [[ -f "$SIMDIR/server.mjs" ]] || fail "simulateurs absents sur cette machine : relance l'étape « Scripts du moteur sur la machine » de son installation"
+  step "Démarrage des simulateurs…"
+  to 600 docker build -t "hub-$owner-hub-sim" --label "syshub.owner=$owner" "$SIMDIR" >>.hub/preview-docker.log 2>&1 || fail "simulateurs impossibles à construire : $(last .hub/preview-docker.log)"
+  to 120 docker run -d --name "hub-$owner-hub-sim" "${LABELS[@]}" --label com.docker.compose.service=hub-sim --network "$DNET" --network-alias hub-sim -e "SIM_PUBLIC=http://hub-sim:8026" -e "SIM_SECRET=$SIM_SECRET" "hub-$owner-hub-sim" >>.hub/preview-docker.log 2>&1 \
+    || fail "les simulateurs ne démarrent pas : $(last .hub/preview-docker.log)"
+}
+# Le navigateur de test rejoint les réseaux de l'application (il l'ouvre par le nom de son conteneur); fichiers avec les
+# variables effacés: l'application tourne, plus rien ne les lit
+debug_up() {
+  [[ -n "$DBG" ]] || return 0
+  rm -f .hub/debug.env .hub/preview-compose.json .hub/preview-compose.src.json
+  [[ -n "$DBROWSER" ]] || return 0
+  local x; for x in $(to 30 docker network ls -q --filter "label=com.docker.compose.project=$project" 2>/dev/null); do to 30 docker network connect "$x" "$DBROWSER" >/dev/null 2>&1; done
+}
+
 # Tout ce que cet aperçu a créé sur la VM: conteneurs, réseaux et volumes de la pile, images construites.
 docker_down() {
   local ids x
+  [[ -n "$DBG" ]] && rm -f .hub/debug.env .hub/preview-compose.json .hub/preview-compose.src.json      # ses variables aussi, même en cas d'échec
   ids=$(to 60 docker ps -aq --filter "label=syshub.owner=$owner" 2>/dev/null)
   # shellcheck disable=SC2086
   [[ -n "$ids" ]] && to 60 docker rm -f -v $ids >/dev/null 2>&1
@@ -189,6 +256,8 @@ ready_builds() {  # $1 = fichier compose (JSON): chaque service construit
 # pour une grosse image). Remplacée à chaque construction; le nettoyeur de la VM les retire si son disque se remplit.
 cache_images() {
   local n svc
+  # mode debug avec des variables à toi: une clé de test peut être entrée dans l'image (argument de construction), rien n'est gardé
+  [[ -n "$DBG" ]] && jq -e '(.env // {}) | length > 0' <<<"$DBG" >/dev/null 2>&1 && return 0
   while IFS= read -r n; do
     [[ "$n" == "hub-$owner-"* ]] || continue               # hub-<run>-<service>:latest (compose), hub-<run>-<app>:preview (Dockerfile)
     svc=${n#"hub-$owner-"}; svc=${svc%:*}; to 60 docker tag "$n" "syshub-cache/$(slug "${HUB_PROJECT:-projet}-$svc"):last" >/dev/null 2>&1
@@ -243,7 +312,7 @@ targets_of() {
   to 60 docker inspect $@ 2>/dev/null | jq -c --argjson pub "$PUB" '
     def rank($p): ([80, 8080, 3000, 8000, 5000, 4000, 5173, 4200, 8081, 8888, 3001, 9000] | index($p)) // (100 + ($p / 1000 | floor));
     [ .[] | select(.State.Status == "running") | (.Name | ltrimstr("/")) as $c | ((.Config.Labels // {})["com.docker.compose.service"] // "") as $s
-      | (.Config.ExposedPorts // {}) | keys[] | select(endswith("/tcp")) | (rtrimstr("/tcp") | tonumber) as $p
+      | select($s != "hub-sim") | (.Config.ExposedPorts // {}) | keys[] | select(endswith("/tcp")) | (rtrimstr("/tcp") | tonumber) as $p
       | select([5432, 3306, 6379, 27017, 11211, 9200, 9300, 5672, 15672, 1433, 2181, 9092, 25, 587, 22] | index($p) | not)
       | {container: $c, port: $p, service: $s, r: ((if ($pub | index($s)) then 0 else 1000 end) + rank($p))} ]
     | sort_by(.r) | map(del(.r)) | .[0:8]' 2>/dev/null || echo '[]'
@@ -256,7 +325,8 @@ docker_generic() {
     cmd=(sh -c 'if [ "$HUB_NPM_INSTALL" = 1 ] && [ ! -d node_modules ]; then echo "npm install…"; npm install --no-audit --no-fund || echo "npm install a échoué"; fi; exec npm run "$HUB_PKG"')
   else how="site statique"; cmd=(node -e "$STATIC"); fi
   step "Préparation du conteneur sur la VM Docker ($how)…"
-  to 900 docker create --name "$name" "${LABELS[@]}" -w /app -e PORT=8080 -e HOST=0.0.0.0 -e HUB_PREVIEW=1 -e "HUB_PKG=$pkg" -e "HUB_NPM_INSTALL=$deps" \
+  debug_single
+  to 900 docker create --name "$name" "${LABELS[@]}" ${DARGS[@]+"${DARGS[@]}"} -w /app -e PORT=8080 -e HOST=0.0.0.0 -e HUB_PREVIEW=1 -e "HUB_PKG=$pkg" -e "HUB_NPM_INSTALL=$deps" \
     --expose 8080 node:22-alpine "${cmd[@]}" >.hub/preview-docker.log 2>&1 || fail "conteneur impossible à créer sur la VM Docker : $(last .hub/preview-docker.log)"
   step "Copie du code de la branche dans le conteneur…"
   COPYFILE_DISABLE=1 tar -C . --exclude .git --exclude .hub --exclude node_modules -cf - . 2>>.hub/preview-docker.log \
@@ -279,7 +349,8 @@ docker_image() {
   exp=$(to 60 docker image inspect -f '{{json .Config.ExposedPorts}}' "$image" 2>/dev/null)
   [[ -z "$exp" || "$exp" == null || "$exp" == '{}' ]] && env=(-e PORT=8080 --expose 8080)     # rien d'exposé: 8080, annoncé par $PORT
   step "Démarrage du conteneur…"
-  to 120 docker run -d --name "$name" "${LABELS[@]}" -e HOST=0.0.0.0 -e HUB_PREVIEW=1 ${env[@]+"${env[@]}"} "$image" >>.hub/preview-docker.log 2>&1 \
+  debug_single
+  to 120 docker run -d --name "$name" "${LABELS[@]}" ${DARGS[@]+"${DARGS[@]}"} -e HOST=0.0.0.0 -e HUB_PREVIEW=1 ${env[@]+"${env[@]}"} "$image" >>.hub/preview-docker.log 2>&1 \
     || fail "le conteneur ne démarre pas : $(last .hub/preview-docker.log)"
   targets=$(targets_of "$name")
 }
@@ -309,6 +380,7 @@ docker_compose() {
   step "Lecture de ${cf}…"
   to 120 docker compose -f "$cf" config --format json >.hub/preview-compose.src.json 2>.hub/preview-docker.log || fail "fichier $cf illisible : $(last .hub/preview-docker.log)"
   PUB=$(jq -c '[(.services // {}) | to_entries[] | select((.value.ports // []) | length > 0) | .key]' .hub/preview-compose.src.json 2>/dev/null || echo '[]')
+  debug_src .hub/preview-compose.src.json
   jq --arg o "$owner" --arg a "$app" --arg b "${HUB_BRANCH:-oui}" "$COMPOSE_CLEAN" \
     .hub/preview-compose.src.json >.hub/preview-compose.json 2>>.hub/preview-docker.log || fail "fichier $cf : adaptation impossible pour la VM partagée"
   step "Construction et démarrage des services (docker compose) sur la VM Docker… cela peut prendre quelques minutes"
@@ -343,12 +415,14 @@ docker_stack() {
     || fail "recette de relecture illisible : $(last .hub/preview-docker.log)"
   PUB=$(jq -c '[(.services // {}) | to_entries[] | select((.value.ports // []) | length > 0) | .key]' .hub/preview-stack.json 2>/dev/null || echo '[]')
   [[ "$PUB" != '[]' ]] || fail "la recette de relecture ne publie aucun service : ajoute « ports » au front et à l'API"
+  (( SIM )) && PUB=$(jq -c '. + ["hub-sim"]' <<<"$PUB")
   local try k
   for try in 1 2 3; do
     pick_ports
     while IFS=$'\t' read -r svc p; do export "HUB_PORT_$(upname "$svc")=$p"; done < <(jq -r 'to_entries[] | "\(.key)\t\(.value)"' <<<"$pmap")
     to 120 docker compose -f "$rf" --project-directory "$PWD" config --format json >.hub/preview-compose.src.json 2>>.hub/preview-docker.log \
       || fail "recette de relecture : $(last .hub/preview-docker.log)"
+    debug_src .hub/preview-compose.src.json
     # mêmes règles que pour un fichier compose (VM partagée), puis le premier port de chaque service publié sur son port
     jq --arg o "$owner" --arg a "$app" --arg b "${HUB_BRANCH:-oui}" --argjson P "$pmap" --slurpfile src .hub/preview-compose.src.json "$COMPOSE_CLEAN"'
       | .services |= with_entries(if $P[.key] then .value.ports = [{mode: "ingress", target: ($src[0].services[.key].ports[0].target), published: ($P[.key] | tostring), protocol: "tcp"}] else . end)' \
@@ -372,14 +446,14 @@ docker_stack() {
   if [[ -z "$open" ]] || ! jq -e --arg s "$open" 'index($s) != null' <<<"$PUB" >/dev/null; then
     open=$(jq -r --slurpfile src .hub/preview-compose.src.json '
       def rank($p): ([80, 8080, 3000, 8000, 5000, 5173, 4200, 4000] | index($p)) // 100;
-      map({s: ., r: rank($src[0].services[.].ports[0].target)}) | sort_by(.r) | .[0].s' <<<"$PUB")
+      map(select(. != "hub-sim")) | map({s: ., r: rank($src[0].services[.].ports[0].target)}) | sort_by(.r) | .[0].s' <<<"$PUB")
   fi
   STACK_URL="http://$HUB_DOCKER_ADDR:$(jq -r --arg s "$open" '.[$s]' <<<"$pmap")"
 }
 
 # Tant que la relecture est ouverte: l'application doit tourner (un conteneur arrêté = échec, avec la fin de son journal).
 watch_docker() {
-  local names out miss=0 first lg
+  local names out miss=0 first lg down=0 tries=0 ok=0 x
   names=$(jq -r '[.[].container] | unique | .[]' <<<"$targets"); first=$(head -1 <<<"$names")
   while :; do
     # wait: l'arrêt (SIGINT) est traité tout de suite. 8>&-: ce sleep survit quelques secondes à l'arrêt; il gardait la
@@ -388,7 +462,18 @@ watch_docker() {
     if gone; then docker_down; exit 0; fi
     # shellcheck disable=SC2086
     if out=$(to 30 docker inspect -f '{{.State.Status}}' $names 2>.hub/preview-watch.log); then
-      miss=0; grep -qx running <<<"$out" && continue
+      miss=0
+      # mode debug: un service qui plante est justement ce qu'on cherche. Le hub l'a vu s'arrêter; il est redémarré après
+      # quelques secondes (3 fois de suite au plus), la session continue
+      if [[ -n "$DBG" ]]; then
+        x=$(paste -d' ' <(printf '%s\n' "$out") <(printf '%s\n' "$names") | awk '$1 == "exited" || $1 == "dead" { print $2 }')
+        if [[ -z "$x" ]]; then down=0; (( ++ok >= 12 )) && tries=0; continue; fi
+        ok=0; (( ++down < 3 )) && continue
+        if (( ++tries <= 3 )); then
+          down=0; for lg in $x; do say "Le conteneur $lg s'est arrêté : redémarrage."; to 60 docker start "$lg" >/dev/null 2>&1; done; continue
+        fi
+        first=$(head -1 <<<"$x")
+      elif grep -qx running <<<"$out"; then continue; fi
       lg=$(to 30 docker logs --tail 5 "$first" 2>&1 | tr '\n' ' ' | cut -c1-400)
       fail "l'application s'est arrêtée dans son conteneur${lg:+ : $lg}"   # le nom du conteneur est affiché à côté
     fi
@@ -405,6 +490,7 @@ if [[ -n "${HUB_PREVIEW_APP:-}" ]]; then
   elif ! to 30 docker version --format '{{.Server.Version}}' >/dev/null 2>.hub/preview-docker.log; then why="la VM Docker ne répond pas ($(last .hub/preview-docker.log))"
   else mode=docker; fi
 fi
+[[ -n "$DBG" && $mode != docker ]] && fail "le mode debug a besoin de la VM Docker : ${why:-aucune application à lancer}"
 
 if [[ $mode == docker ]]; then
   trap 'docker_down; jq -nc "{type:\"result\",subtype:\"success\",is_error:false,result:\"aperçu arrêté, conteneur supprimé\"}"; exit 0' INT TERM
@@ -414,6 +500,7 @@ if [[ $mode == docker ]]; then
   elif [[ -n "$cf" ]]; then docker_compose "$cf"
   elif [[ -f Dockerfile ]]; then docker_image
   else docker_generic; fi
+  debug_up
   [[ "$(jq length <<<"$targets")" -gt 0 ]] || fail "aucun port exposé par l'application (ajoute EXPOSE au Dockerfile, ou ports/expose dans le fichier compose)"
   if [[ -n "$STACK_URL" ]]; then                          # publiée sur la VM: lien direct, que le hub vérifie avant de l'annoncer
     state --arg how "$how" --argjson t "$targets" --arg addr "$HUB_DOCKER_ADDR" --arg url "$STACK_URL" '{ready:true, how:$how, where:"docker", addr:$addr, url:$url, docker:{targets:$t}}'

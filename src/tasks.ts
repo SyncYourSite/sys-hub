@@ -213,7 +213,7 @@ export class TaskBoard extends EventEmitter {
     if (!r.pipeline_run_id) return null;
     const pr = this.db.get<{ state: string; stuck_reason: string | null }>('SELECT state, stuck_reason FROM pipeline_runs WHERE id=?', r.pipeline_run_id);
     if (!pr) return null;
-    const act = this.db.all<RunRow>(`SELECT * FROM runs WHERE pipeline_run_id=? AND state IN ('pending','starting','running','waiting_human') AND (purpose IS NULL OR purpose NOT IN ('chat','preview')) ORDER BY created_at DESC`, r.pipeline_run_id);
+    const act = this.db.all<RunRow>(`SELECT * FROM runs WHERE pipeline_run_id=? AND state IN ('pending','starting','running','waiting_human') AND (purpose IS NULL OR purpose NOT IN ('chat','preview','debug','debug-app')) ORDER BY created_at DESC`, r.pipeline_run_id);
     const run = act.find(x => x.state === 'waiting_human') ?? act[0];
     const gate = this.db.get<{ id: string; step_id: string }>(`SELECT id, step_id FROM gates WHERE pipeline_run_id=? AND state='pending' ORDER BY created_at DESC LIMIT 1`, r.pipeline_run_id);
     return { pipelineState: pr.state, stuck: pr.stuck_reason, step: run?.step_id ?? gate?.step_id ?? null, role: run?.role ?? null, runId: run?.id ?? null, nodeId: run?.node_id ?? null,

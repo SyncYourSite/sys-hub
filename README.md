@@ -199,6 +199,27 @@ forced command carries the orders, and a single journal records everything.
 
 <p align="center"><img src="docs/screenshots/review-observer.png" alt="A review: the app to test, running on the Docker VM, and the observer's findings, each one ready to become a task with its screenshots" width="100%"></p>
 
+### Debug mode: test the application from A to Z
+
+- **The whole application, with nothing really sent**: pick a branch, and the hub starts its containers on the Docker VM
+  with simulated services next to them (e-mail, WhatsApp, S3 files, Didit identity checks; Mollie and Cal.com when the
+  application can simulate them with `DEV_SIMULATION`). Every message it "sends" can be read in the *Messages* tab, and its
+  links open in the test browser. To try a real test account, switch a service to *Réel* and add your ENV variables: they
+  stay on the hub, which never shows them again and refuses production keys (`live_…`).
+- **A browser shared with an assistant**: it is shown in the hub, in desktop, iPad or iPhone size. The assistant sees the
+  same page as you. Ask it what to test, or to do it for you: it takes control of the screen, and *Reprendre la main* stops
+  it at once.
+- **Everything is watched**: the hub records JavaScript errors, failed or slow requests, container errors and your actions
+  (never what you type). Claude explains each problem, and also looks at the screen to spot what raises no error, such as a
+  wrong price. *En continu* uses the most Claude usage; pick *À chaque erreur* (on each error) or *Sur demande* (on request)
+  to save it.
+- **A bug list on the side**: each problem arrives with its screenshot and the steps to reproduce it. Turn it into a task in
+  one click, ignore it, or add your own. *2e fenêtre* moves this panel to another screen.
+- The session stops when you click *Arrêter*, or by itself after 45 minutes with nobody there. The project needs a *Test &
+  Host* Docker VM.
+
+<p align="center"><img src="docs/screenshots/debug-mode.png" alt="Debug mode: the application in the shared browser, with the problems found on the side, each one ready to become a task" width="100%"></p>
+
 ### Live, everywhere
 
 - **Activity**: one journal, streamed live (SSE). It records every command sent to a machine, every agent line, every question and every refusal.

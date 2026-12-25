@@ -25,8 +25,8 @@ import { IMAGE_TYPES, UPLOAD_MAX, runAttachments } from './uploads.ts';
 import { OBS_PREFIX } from './obsidian.ts';
 
 const WEB = join(fileURLToPath(new URL('..', import.meta.url)), 'web');
-const STATIC: Record<string, string> = { '/': 'index.html', '/index.html': 'index.html', '/style.css': 'style.css', '/ui.css': 'ui.css', '/cockpit.css': 'cockpit.css' };
-for (const m of ['app', 'core', 'blocks', 'canvas', 'drawer', 'pages', 'console', 'buildlog', 'notify', 'flow', 'story', 'infra', 'agents', 'projects', 'workflows', 'claude', 'vsweb', 'github', 'bot', 'brains', 'plane', 'docker', 'shell', 'team', 'cockpit', 'tasks', 'gitview', 'settings', 'preview', 'observer', 'apps', 'containers', 'nodeedit']) STATIC[`/${m}.js`] = `${m}.js`;
+const STATIC: Record<string, string> = { '/': 'index.html', '/index.html': 'index.html', '/style.css': 'style.css', '/ui.css': 'ui.css', '/cockpit.css': 'cockpit.css', '/debug.css': 'debug.css' };
+for (const m of ['app', 'core', 'blocks', 'canvas', 'drawer', 'pages', 'console', 'buildlog', 'notify', 'flow', 'story', 'infra', 'agents', 'projects', 'workflows', 'claude', 'vsweb', 'github', 'bot', 'brains', 'plane', 'docker', 'shell', 'team', 'cockpit', 'tasks', 'gitview', 'settings', 'preview', 'observer', 'apps', 'containers', 'nodeedit', 'debug']) STATIC[`/${m}.js`] = `${m}.js`;
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
 const SEC = {
   'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
@@ -182,7 +182,7 @@ export function createServerFor(hub: Hub): Server {
   /** L'arbre Git annoté: la tâche de chaque branche et l'agent qui y travaille en ce moment. */
   const gitOverview = (project: string, g: Awaited<ReturnType<Hub['git']['graph']>>) => {
     const tasks = hub.tasks.byBranch(project);
-    const live = db.all<RunRow>(`SELECT * FROM runs WHERE repo=? AND state IN ('pending','starting','running','waiting_human') AND (purpose IS NULL OR purpose NOT IN ('chat','preview'))`, project);
+    const live = db.all<RunRow>(`SELECT * FROM runs WHERE repo=? AND state IN ('pending','starting','running','waiting_human') AND (purpose IS NULL OR purpose NOT IN ('chat','preview','debug','debug-app'))`, project);
     // la branche d'un workflow montre aussi les devs de son équipe (chacun dans sa propre branche): par le lancement, pas
     // par le nom (feat/login-v2 n'a rien à voir avec feat/login)
     const prIds = [...new Set(live.map(r => r.pipeline_run_id).filter((x): x is string => !!x))];
@@ -761,16 +761,49 @@ export function createServerFor(hub: Hub): Server {
     if (m === 'GET' && a === 'gates' && b) {
       const g = db.get<any>('SELECT id, pipeline_run_id, step_id, state, decision, comment, images, created_at, decided_at FROM gates WHERE id=?', b);
       if (!g) throw new HttpError(404, 'porte inconnue');
-      const pr = db.get<{ pipeline: string; task: string; branch: string }>('SELECT pipeline, task, branch FROM pipeline_runs WHERE id=?', g.pipeline_run_id);
+      const pr = db.get<{ pipeline: string; task: string; branch: string; repo: string | null }>('SELECT pipeline, task, branch, repo FROM pipeline_runs WHERE id=?', g.pipeline_run_id);
       // fixTarget: où repartirait une correction (null: « Demander une correction » est refusée, fixWhy dit pourquoi);
       // images: celles de la décision
       return send(res, 200, { id: g.id, pipelineRunId: g.pipeline_run_id, stepId: g.step_id, state: g.state, decision: g.decision, comment: g.comment, createdAt: g.created_at,
-        pipeline: pr?.pipeline, task: pr?.task, branch: pr?.branch, preview: hub.previews.info(b, req.headers.host), guide: await hub.previews.guide(b).catch(() => null), observer: hub.observer.view(b),
+        pipeline: pr?.pipeline, task: pr?.task, branch: pr?.branch, project: pr?.repo ?? undefined, preview: hub.previews.info(b, req.headers.host), guide: await hub.previews.guide(b).catch(() => null), observer: hub.observer.view(b),
         ...engine.fixInfo(b), images: engine.gateImages(g.images),
         // la connaissance du projet qu'une étape a écrite: enregistrée si tu valides (case cochée), seulement pendant la relecture
         knowledge: g.state === 'pending' ? engine.pendingKnowledge(g.pipeline_run_id) : null });
     }
     if (m === 'POST' && a === 'gates' && b && c === 'preview') { try { return send(res, 200, { runId: await engine.restartPreview(b) }); } catch (e) { throw bad((e as Error).message); } }
+    // ---- mode debug: application complète, navigateur partagé, assistant de test (src/debug.ts) ----
+    if (a === 'debug') {
+      const dbg = hub.debug; const ok = { ok: true };
+      try {
+        if (b === 'items' && c) {
+          if (m === 'GET' && d === 'shot') return sendImage(res, dbg.shotFile(c));
+          if (m === 'POST' && d === 'task') return send(res, 200, dbg.createTask(c));
+          if (m === 'POST' && (d === 'ignore' || d === 'restore')) { dbg.ignore(c, d === 'ignore'); return send(res, 200, ok); }
+          throw new HttpError(404, 'introuvable');
+        }
+        if (b === 'project' && c) {
+          if (!PROJECT_RE.test(c)) throw bad('projet invalide'); notRemoved(c);
+          if (m === 'GET' && !d) return send(res, 200, { sessions: dbg.list(c), setup: dbg.setup(c) });
+          if (m === 'POST' && !d) return send(res, 200, { id: dbg.start(c, body).id });
+          if (m === 'PUT' && d === 'env') return send(res, 200, { env: dbg.saveEnv(c, body.env) });
+          throw new HttpError(404, 'introuvable');
+        }
+        if (b) {
+          if (m === 'GET' && !c) return send(res, 200, dbg.view(b, url.searchParams.get('events') === '1'));
+          if (m === 'POST') {
+            if (c === 'browser') { const x = await hub.browsers.open(dbg.row(b).app_run, req.headers.host); return send(res, 200, { url: `${x.url}&debug=1` }); }
+            if (c === 'stop') { await dbg.stopSession(b); return send(res, 200, ok); }
+            if (c === 'message') { dbg.message(b, body.text, body.images); return send(res, 200, ok); }
+            if (c === 'interrupt') { dbg.interrupt(b); return send(res, 200, ok); }
+            if (c === 'watch') { dbg.setWatch(b, body.watch); return send(res, 200, ok); }
+            if (c === 'control') { dbg.setControl(b, body.on === true); return send(res, 200, ok); }
+            if (c === 'device') { await dbg.setDevice(b, body.device); return send(res, 200, ok); }
+            if (c === 'open') { await dbg.open(b, body.url); return send(res, 200, ok); }
+            if (c === 'items') return send(res, 200, dbg.addByUser(b, body));
+          }
+        }
+      } catch (e) { if (e instanceof HttpError) throw e; const err = e as Error & { code?: number }; throw new HttpError(err.code === 404 ? 404 : 400, err.message); }
+    }
     // ---- agent observateur de la relecture: une tâche par problème vu, capture, analyse par un agent TEST ----
     if (m === 'POST' && a === 'gates' && b && c === 'observer' && d === 'tasks') { try { return send(res, 200, hub.observer.createAll(b)); } catch (e) { const err = e as Error & { code?: number }; throw new HttpError(err.code === 404 ? 404 : 400, err.message); } }
     if (a === 'observations' && b) {

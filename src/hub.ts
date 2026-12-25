@@ -32,6 +32,7 @@ import { ProjectMemory } from './context.ts';
 import { autoTask } from './automode.ts';
 import { Observer } from './observer.ts';
 import { Uploads } from './uploads.ts';
+import { DebugService } from './debug.ts';
 import { Relays, parsePortRange, type PortRange } from './relay.ts';
 
 export interface HubConfig {
@@ -79,6 +80,8 @@ export interface Hub {
   pipelinesOf: (project: string) => string[]; ownPipelinesOf: (project: string) => string[];
   /** Agent observateur de la relecture humaine (erreurs, requêtes en échec, actions, captures → tâches). */
   observer: Observer;
+  /** Mode debug: l'application complète, un navigateur partagé et un assistant de test (src/debug.ts). */
+  debug: DebugService;
   /** Images envoyées par l'humain (POST /api/uploads), jointes aux commentaires, relectures, messages et tâches. */
   uploads: Uploads;
   publish: (paths: string[], message: string) => Promise<{ commit: string | null; pushed: boolean; error?: string }>; forgetConf: (project?: string) => void;
@@ -145,7 +148,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     if (t.kind && t.kind !== 'agent') return t;
     // les outils et MCP d'équipe (Réglages du projet): jamais pour une proposition de workflow (elle lit le web);
     // une étape qui a choisi ses MCP (mcp: none ou une liste) garde son choix
-    const extra = run?.purpose === 'proposal' ? { tools: [], mcp: [] } : extrasFor(t.role, confIf(t.repo));
+    const extra = run?.purpose === 'proposal' || run?.purpose === 'debug' ? { tools: [], mcp: [] } : extrasFor(t.role, confIf(t.repo));
     const teamMcp = t.mcp !== undefined ? [] : mcp.availableFor(node.id, extra.mcp);
     const names = [...new Set([...(t.mcp ?? mcp.defaultsFor(node.id)), ...teamMcp])];
     if (!names.length && !extra.tools.length) return t;
@@ -321,7 +324,11 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   setup.grantDocker = id => docker.grant(id);     // option « accès à la VM Docker » de l'installation d'une machine
   const browsers = new Browsers({ db, transport, relays, nodes: () => nodes, vmOf: id => docker.vmOf(id), log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'docker', text }); } });
   runs.on('run:finished', (r: RunRow) => browsers.release(r.id));    // navigateur de test arrêté quand plus rien ne s'en sert
-  runs.prepare = (r, n, t) => browsers.prepare(r, n, t);
+  const debug = new DebugService({ db, data: cfg.data, brains: cfg.brains, runs, transport, browsers, nodes: () => nodes, confOf, tasks: () => tasks, baseOf: p => baseFor(p, p), vmOf: id => docker.vmOf(id)?.id,
+    vmAddr: host => { const n = nodes.find(x => x.id === host); return n ? publicAddr(n) : null; }, dockerHttp: (host, ctr, port, req) => docker.http(host, ctr, port, req),
+    log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'debug', text }); } });
+  fwd(debug, 'change', 'debug');
+  runs.prepare = (r, n, t) => debug.owns(r) ? debug.prepare(r, n, t) : browsers.prepare(r, n, t);
   const ghHub = new GitHubAccount({ data: cfg.data, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'github', text }); bus.emit('push', { type: 'github', data: 'hub' }); } });
   const github = new GitHubs({ transport, node: id => nodes.find(n => n.id === id),
     log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'github', text }); },
@@ -336,8 +343,8 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   return {
     cfg, relays, db, runs, engine, previews, bus, logs, transport, mcp, setup, proposals, logins, vscode, github, ghHub, obsidian, plane, docker, browsers, nodes: () => nodes, ctx,
     tasks, git, memory: memory!, confOf, publish, pipelinesOf, ownPipelinesOf, forgetConf: (p?: string) => { if (p) confCache.delete(p); else confCache.clear(); },
-    observer, reload, uploads,
-    start: () => { indexBrains(db, cfg.brains); mcp.reload(); runs.start(); engine.recover(); previews.recover(); mcp.watch(); docker.start(); if (mcp.cur.exists && mcp.valid) void mcp.pushAll();
+    observer, debug, reload, uploads,
+    start: () => { indexBrains(db, cfg.brains); mcp.reload(); runs.start(); engine.recover(); previews.recover(); debug.recover(); mcp.watch(); docker.start(); if (mcp.cur.exists && mcp.valid) void mcp.pushAll();
       // ménage des images que plus rien ne cite (24 h après leur envoi): au démarrage puis toutes les heures
       const sweep = () => { try { uploads.sweep(); } catch (e) { log(`images : ${(e as Error).message}`); } try { browsers.sweepIdle(); } catch (e) { log(`navigateurs de test : ${(e as Error).message}`); } };
       // pull requests ouvertes: gardées à jour quand leur base avance
@@ -345,7 +352,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
       sweep(); clearInterval(sweepTimer); sweepTimer = setInterval(sweep, 3600_000); sweepTimer.unref();
       // VS Code déjà lancé sur une machine (hub redémarré): on relève tout de suite les demandes de son chat Claude
       if (cfg.transport === 'ssh') setTimeout(() => { for (const n of nodes) void vscode.status(n.id).catch(() => {}); }, 1500).unref(); },
-    stop: async () => { clearInterval(sweepTimer); clearInterval(syncTimer); docker.stop(); browsers.stopAll(); logins.stop(); github.stop(); obsidian.stopAll(); vscode.stopAll(); mcp.stop(); previews.stop(); observer.stop(); await runs.stop(); await engine.idle(); db.close(); },
+    stop: async () => { clearInterval(sweepTimer); clearInterval(syncTimer); docker.stop(); browsers.stopAll(); logins.stop(); github.stop(); obsidian.stopAll(); vscode.stopAll(); mcp.stop(); previews.stop(); debug.stop(); observer.stop(); await runs.stop(); await engine.idle(); db.close(); },
   };
 }
 
@@ -354,9 +361,9 @@ export function summary(r: RunRow) {
     id: r.id, pipelineRunId: r.pipeline_run_id, stepId: r.step_id, nodeId: r.node_id, repo: r.repo, branch: r.branch,
     role: r.role, state: r.state, waitingFor: r.waiting_for, sessionId: r.session_id, exitCode: r.exit_code,
     parentRunId: r.parent_run_id, wtOwner: r.wt_owner ?? undefined, resolvedBy: r.resolved_by, cost: r.cost_usd, note: r.note,
-    createdAt: r.created_at, finishedAt: r.finished_at, chat: r.purpose === 'chat' || undefined, preview: r.purpose === 'preview' || undefined, merge: ['merge', 'sync', 'sync-pr'].includes(r.purpose ?? '') || undefined,
+    createdAt: r.created_at, finishedAt: r.finished_at, chat: r.purpose === 'chat' || undefined, preview: r.purpose === 'preview' || r.purpose === 'debug-app' || undefined, merge: ['merge', 'sync', 'sync-pr'].includes(r.purpose ?? '') || undefined,
     browser: /"browser":true/.test(r.task) || undefined,
-    previewHost: r.purpose === 'preview' ? dockerHostOf(r.task) : undefined,   // l'application de test tourne sur cette VM Docker
+    previewHost: r.purpose === 'preview' || r.purpose === 'debug-app' ? dockerHostOf(r.task) : undefined,   // l'application de test tourne sur cette VM Docker
     // reprise de session: le run dont la session est continuée (confirmée par le nœud) et le contexte repris; ctxTokens: contexte
     // du fil principal de ce run (dernier message de l'agent)
     reusedFrom: r.reused_from ?? undefined, reuseCtx: r.reused_from ? r.reuse_ctx ?? undefined : undefined, ctxTokens: r.ctx_tokens ?? undefined,

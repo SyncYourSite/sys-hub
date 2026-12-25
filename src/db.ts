@@ -73,6 +73,21 @@ CREATE TABLE IF NOT EXISTS observations(
   id TEXT PRIMARY KEY, gate_id TEXT NOT NULL, project TEXT, at INT, kind TEXT NOT NULL, message TEXT, detail TEXT, url TEXT,
   count INT DEFAULT 1, shot TEXT, task_id TEXT);
 CREATE INDEX IF NOT EXISTS observations_gate ON observations(gate_id, kind, at);
+-- mode debug (src/debug.ts): sessions, ce que le hub relève, bugs proposés, discussion avec l'assistant
+CREATE TABLE IF NOT EXISTS debug_sessions(
+  id TEXT PRIMARY KEY, project TEXT NOT NULL, branch TEXT NOT NULL, state TEXT NOT NULL, node TEXT, host TEXT, app_run TEXT, agent_run TEXT,
+  opts TEXT, url TEXT, step TEXT, note TEXT, cursor TEXT, created_at INT, finished_at INT);
+CREATE INDEX IF NOT EXISTS debug_sessions_app ON debug_sessions(app_run);
+CREATE TABLE IF NOT EXISTS debug_events(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, ts INT, kind TEXT, source TEXT, text TEXT, item_id TEXT);
+CREATE INDEX IF NOT EXISTS debug_events_session ON debug_events(session_id, kind, seq);
+CREATE TABLE IF NOT EXISTS debug_items(
+  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, at INT, by TEXT, kind TEXT, key TEXT, title TEXT, detail TEXT, url TEXT, shot TEXT,
+  count INT DEFAULT 1, state TEXT, task_id TEXT);
+CREATE INDEX IF NOT EXISTS debug_items_session ON debug_items(session_id, key);
+CREATE TABLE IF NOT EXISTS debug_chat(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, ts INT, by TEXT, text TEXT);
+CREATE INDEX IF NOT EXISTS debug_chat_session ON debug_chat(session_id, id);
 CREATE TABLE IF NOT EXISTS task_files(
   id TEXT PRIMARY KEY, task_id TEXT NOT NULL, name TEXT, mime TEXT, path TEXT, created_at INT);
 CREATE INDEX IF NOT EXISTS task_files_task ON task_files(task_id);

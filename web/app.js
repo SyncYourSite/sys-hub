@@ -19,6 +19,7 @@ import { renderCockpit, onCockpitFeed, cockpitLoad, focusAgent } from './cockpit
 import { renderTasksPage, loadTasks } from './tasks.js';
 import { renderSettingsPage, loadProjectConf, saveContextOf } from './settings.js';
 import { onObserver } from './observer.js';
+import { renderDebugPage, onDebug } from './debug.js';
 
 // l'adresse garde la page ouverte (#cockpit, #tasks…): un rechargement revient au même endroit; le cockpit par défaut
 const tabFromHash = () => { const t = location.hash.replace(/^#/, ''); return TAB_IDS.includes(t) ? t : 'cockpit'; };
@@ -123,6 +124,7 @@ function render() {
   if (S.tab === 'cockpit') renderCockpit();
   else if (S.tab === 'tasks') renderTasksPage();
   else if (S.tab === 'settings') renderSettingsPage();
+  else if (S.tab === 'debug') renderDebugPage();
   else if (S.tab === 'activity') renderActivityPage();
   else if (S.tab === 'sessions') renderSessionsPage();
   else if (S.tab === 'infra') renderInfraPage();
@@ -214,7 +216,10 @@ async function onPreview(gateId) {
   if (S.drawer) return;
   try {
     const g = await api(`/api/gates/${gateId}`);
-    if (g.state === 'pending' && g.preview && g.preview.state === 'ready' && !S.drawer) { openDrawer({ type: 'gate', id: gateId }, { focus: false }); toast('Application de test prête : la relecture est ouverte à droite.'); }
+    if (g.state === 'pending' && g.preview && g.preview.state === 'ready' && !S.drawer) {
+      if (S.tab === 'debug') { toast('Une application est prête à relire : ouvre « À traiter » quand tu as fini ton test.'); return; }      // le panneau couvrirait ton test
+      openDrawer({ type: 'gate', id: gateId }, { focus: false }); toast('Application de test prête : la relecture est ouverte à droite.');
+    }
   } catch { /* porte disparue */ }
 }
 async function onSetup(id) {
@@ -229,6 +234,7 @@ function onPayload(type, payload) {
   else if (type === 'preview' && payload) onPreview(String(payload));
   // l'observateur de la relecture a vu du nouveau: seul son bloc du tiroir se redessine (focus et brouillon restent)
   else if (type === 'observer' && payload) void onObserver(String(payload));
+  else if (type === 'debug' && payload) onDebug(String(payload));      // mode debug: seule sa page se met à jour
   else if (type === 'docker-live') { onDockerLive(payload); onAppsLive(payload); }   // direct de la VM Docker: pas de rechargement général
   else if (type === 'proposal') { soon(); if (S.drawer && (S.drawer.type === 'proposal' || S.drawer.type === 'proposals')) setTimeout(renderDrawer, 300); }
   // la tâche ouverte dans le tiroir suit toute seule (tasks.js: agents, statut, branche, sous-tâches), sauf pendant que tu y écris

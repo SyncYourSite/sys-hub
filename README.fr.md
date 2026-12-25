@@ -207,6 +207,27 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 
 <p align="center"><img src="docs/screenshots/review-observer.png" alt="Une relecture : l'application à tester, qui tourne sur la VM Docker, et ce que l'observateur a relevé, chaque problème prêt à devenir une tâche avec ses captures" width="100%"></p>
 
+### Mode debug : tester l'application de A à Z
+
+- **L'application complète, sans rien envoyer pour de vrai** : choisis une branche, le hub lance ses conteneurs sur la VM
+  Docker avec des services simulés à côté (e-mails, WhatsApp, fichiers S3, vérification d'identité Didit ; Mollie et Cal.com
+  quand l'application sait les simuler avec `DEV_SIMULATION`). Chaque message « envoyé » se lit dans l'onglet *Messages*, et
+  ses liens s'ouvrent dans le navigateur de test. Pour essayer un vrai compte de test, passe un service sur *Réel* et ajoute
+  tes variables ENV : elles restent sur le hub, qui ne les réaffiche jamais et refuse les clés de production (`live_…`).
+- **Un navigateur partagé avec un assistant** : il s'affiche dans le hub, en taille ordinateur, iPad ou iPhone. L'assistant
+  voit la même page que toi. Demande-lui quoi tester, ou de le faire à ta place : il prend le contrôle de l'écran, et
+  *Reprendre la main* l'arrête tout de suite.
+- **Tout est surveillé** : le hub relève les erreurs JavaScript, les requêtes en échec ou lentes, les erreurs des
+  conteneurs et tes gestes (jamais ce que tu tapes). Claude explique chaque problème et regarde aussi l'écran pour repérer ce
+  qui ne fait pas d'erreur, comme un prix faux. *En continu* consomme le plus ton usage Claude ; choisis *À chaque erreur*
+  ou *Sur demande* pour l'économiser.
+- **Une liste de bugs à côté** : chaque problème y arrive avec sa capture et les étapes pour le reproduire. Tu en fais une
+  tâche en un clic, tu l'ignores, ou tu ajoutes le tien. *2e fenêtre* détache ce panneau sur un autre écran.
+- La session s'arrête quand tu cliques sur *Arrêter*, ou toute seule après 45 minutes sans personne. Il faut une VM Docker
+  *Test & hébergement* dans le projet.
+
+<p align="center"><img src="docs/screenshots/debug-mode.png" alt="Le mode debug : l'application dans le navigateur partagé, et à côté les bugs relevés, chacun prêt à devenir une tâche" width="100%"></p>
+
 ### Tout en direct
 
 - **Activité** : un journal unique, diffusé en direct (SSE). Il contient chaque commande envoyée à une machine, chaque ligne d'agent, chaque question et chaque refus.

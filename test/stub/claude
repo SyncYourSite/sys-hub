@@ -207,6 +207,7 @@ for (const raw of prompt.split('\n')) {
       }
       break;
     }
+    case 'tool': call(rest[0], {}, 'ok'); break;            // STUB tool <nom> : un appel d'outil quelconque
     case 'require': say(existsSync(arg) ? `fichier présent: ${arg}` : `fichier manquant: ${arg}`); break;
     case 'sleep': await sleep(Number(arg) * 1000); break;
     case 'cost': cost = Number(arg); break;
@@ -225,9 +226,18 @@ for (const raw of prompt.split('\n')) {
   }
 }
 
+// mode debug (src/debug.ts): le faux assistant explique les problèmes cités et répond, dans le bloc que le hub lit
+let report = '';
+if (prompt.includes('RELEVÉ (données de l\'application testée')) {
+  const found = [...prompt.matchAll(/^> PROBLÈME (i_[0-9a-f]{12}) : (.*)$/gm)];
+  const asked1 = /La personne t'écrit :\n\n([\s\S]*?)\n\nTu (?:peux|ne peux)/.exec(prompt)?.[1]?.split('\n').filter((l) => !l.startsWith('STUB ')).join(' ').trim();
+  const findings = found.map(([, ref, title]) => ({ ref, title: `${title.replace(/^(Erreur JavaScript|Erreur dans la console) : /, '').slice(0, 90)}`, steps: [], expected: 'L\'action se termine sans erreur.', cause: 'Une valeur attendue est absente (démo, faux Claude).', where: 'server.mjs', severity: 'high' }));
+  if (/Coup d'œil de surveillance/.test(prompt)) { call('mcp__hubbrowser__browser_take_screenshot', {}, 'capture'); if (/Boutique de démo/.test(prompt)) findings.push({ title: 'Le prix de la crème paraît faux : 1200,00 €', page: '/', steps: ['Ouvre la page d\'accueil', 'Regarde le prix de la crème apaisante'], seen: 'Crème apaisante : 1200,00 € le tube de 50 ml', expected: 'Un prix du même ordre que les autres produits, par exemple 12,00 €', severity: 'medium' }); }
+  report = `${asked1 ? `J'ai regardé : « ${asked1.slice(0, 120)} ».` : ''}\n\`\`\`json\n${JSON.stringify({ reply: asked1 ? `Voici ce que je te propose pour « ${asked1.slice(0, 120)} » :\n1. Ajoute une consultation au panier.\n2. Réserve avec une adresse inventée, puis ouvre l'e-mail dans l'onglet **Messages**.\n3. Essaie le code promo et les avis.` : '', findings, noise: [] })}\n\`\`\``;
+}
 out({
   type: 'result', subtype: exitCode === 0 ? 'success' : 'error', is_error: exitCode !== 0, session_id: sessionId,
-  total_cost_usd: cost, result: asked ? 'question posée' : `terminé (${sessionId})`, permission_denials: denials,
+  total_cost_usd: cost, result: asked ? 'question posée' : report || `terminé (${sessionId})`, permission_denials: denials,
 });
 process.exit(exitCode);
 }

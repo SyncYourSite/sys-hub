@@ -7,7 +7,9 @@ cmd="$1"; id="$2"; arg="${3:-}"; RUN="$HUB/runs/$id"
 wt() { cat "$RUN/wt" 2>/dev/null || true; }
 # images jointes déposées par « attach » pour ce run (hors de son dossier: start efface un dossier de run sans pid)
 STAGE="$HUB/attach/$id"
-start_fail() { rm -rf "$RUN" "$STAGE"; echo "{\"error\":\"$1\"}"; exit 65; }
+# réglages d'une session du mode debug (simulateurs, variables, parfois des clés de test), déposés par « debug-env »
+DEBUGF="$HUB/debug/$id.json"
+start_fail() { rm -rf "$RUN" "$STAGE"; rm -f "$DEBUGF"; echo "{\"error\":\"$1\"}"; exit 65; }
 
 # Identité Git des commits (ceux des agents, et le bouton « Commit » du hub): celle de l'utilisateur agent, réglée à la
 # connexion GitHub de la machine. Absente: le compte GitHub connecté la donne (github.sh ident, réglée une fois pour
@@ -314,6 +316,8 @@ start() {
   # mode auto: l'agent lance ses commandes lui-même, claude bloque ce qui est dangereux (règles du hub dans auto_mode) et
   # refuse toujours les outils de denyTools. Sans lui: seulement les outils autorisés
   automode=""; deny=""
+  # outils refusés d'office, aussi sans le mode auto (mode debug: un agent qui regarde ne clique pas)
+  [[ "$kind" == agent ]] && deny=$(jq -r '(.denyTools // []) | join(",")' "$RUN/task.json")
   if [[ "$kind" == agent && "$(jq -r '.permission // empty' "$RUN/task.json")" == auto ]]; then
     # hubFilesOnly (testeur, relecteur): un hook refuse d'écrire ailleurs que dans .hub/ (son verdict, sa question)
     only='jq -e --arg w "$WT/.hub/" '"'"'(.cwd + "/.hub/") as $c | (.tool_input.file_path // .tool_input.notebook_path // "") | (startswith($w) or startswith($c)) and (contains("/../") | not)'"'"' >/dev/null || { echo "Cette étape ne change pas le code du projet : écris seulement dans .hub/." >&2; exit 2; }'
@@ -389,6 +393,9 @@ start() {
   fi
   # la relecture lit la recette de son projet dans les Brains (projects/<projet>/review.compose.yaml), s'il en a une
   if [[ -n "$app" ]]; then export HUB_PREVIEW_APP="$app" HUB_BRANCH="$branch" HUB_PROJECT="$repo" HUB_BRAINS="$BRAINS"; fi
+  # mode debug: lu puis effacé par le script (il peut contenir des clés de test)
+  if [[ "$kind" == script && -f "$DEBUGF" ]]; then mv -f "$DEBUGF" "$RUN/debug.json"; chmod 600 "$RUN/debug.json"; export HUB_DEBUG="$RUN/debug.json"
+  elif [[ "$kind" == script && "$(jq -r '.debug // false' "$RUN/task.json")" == true ]]; then export HUB_DEBUG="$RUN/debug.json"; fi   # absents: le script refuse
   if [[ "$kind" == agent && $dock == 1 ]]; then
     cat >>"$rolefile" <<DOCK
 
@@ -523,6 +530,13 @@ case "$cmd" in
             if (( size < 8 || size > 5242880 )); then rm -f "$tmp"; echo "image vide ou trop grosse ($size octets)" >&2; exit 65; fi
             mv -f "$tmp" "$STAGE/$arg"
             printf '{"attached":true,"size":%s}\n' "$size" ;;
+  debug-env) # mode debug: JSON sur stdin, gardé pour ce compte seulement jusqu'au start
+            if [[ -f "$RUN/pid" || -f "$RUN/exit_code" ]]; then cat >/dev/null; echo '{"stored":false,"reason":"run déjà démarré"}'; exit 0; fi
+            mkdir -p "$HUB/debug"; chmod 700 "$HUB/debug"
+            find "$HUB/debug" -mindepth 1 -maxdepth 1 -type f -mtime +1 -delete 2>/dev/null || true
+            (umask 077; head -c 300000 >"$DEBUGF.tmp")
+            jq -e 'type == "object"' "$DEBUGF.tmp" >/dev/null 2>&1 || { rm -f "$DEBUGF.tmp"; echo "réglages illisibles" >&2; exit 65; }
+            mv -f "$DEBUGF.tmp" "$DEBUGF"; echo '{"stored":true}' ;;
   push)     b=$(jq -r .branch "$RUN/task.json"); git -C "$(wt)" push -u origin "$b"
             # dépôts liés: ceux où la branche a des commits à elle, ou déjà sur origin (un dépôt pas touché par la tâche ne
             # reçoit pas de branche vide); une copie détachée (testeur) n'a rien à pousser

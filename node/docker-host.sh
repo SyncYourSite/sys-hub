@@ -17,6 +17,7 @@
 #   ctl start|stop|restart|rm <c>  agit sur un conteneur de la machine (bouton « Conteneurs » de l'interface)
 #   policy <c> no|always|unless-stopped|on-failure   redémarrage automatique d'un conteneur (docker update --restart)
 #   clogs <c> [n]                  fin du journal d'un conteneur (docker logs, 200 ko au plus)
+#   tail <owner> <époque>          journaux des conteneurs d'une session depuis cette date, et leur état (JSON par ligne)
 #   http <conteneur> <port>        relais HTTP de la relecture (requête JSON sur stdin) vers l'application, dans un conteneur du hub, par son
 #                                  adresse sur le réseau Docker: rien n'est publié sur la VM
 #   publish <conteneur> <port>     VM réglée « publier les applications des relectures sur son adresse »: un petit relais TCP
@@ -316,6 +317,13 @@ case "$cmd" in
         n=200; [[ "$arg2" =~ ^[0-9]{1,4}$ ]] && n="$arg2"
         docker logs --tail "$n" --timestamps "$c" 2>&1 | tail -c 200000 ;;
     esac ;;
+  tail)
+    [[ "$arg" =~ $OWNER_RE && "$arg2" =~ ^[1-9][0-9]{9}$ ]] || die "arguments invalides"
+    containers | jq -r --arg o "$arg" '.[] | select(.owner == $o and .browser == null) | [.name, (.service // .name), .state, (.exit // 0 | tostring)] | @tsv' \
+      | while IFS=$'\t' read -r n s t x; do
+          jq -nc --arg n "$n" --arg s "$s" --arg t "$t" --arg x "$x" '{t:"c", name:$n, service:$s, state:$t, exit:($x | tonumber)}'
+          docker logs --since "$arg2" --tail 400 --timestamps "$n" 2>&1 </dev/null | tail -c 60000 | jq -R -c --arg s "$s" '{t:"l", s:$s, l:.[0:2000]}'
+        done ;;
   watch)
     # flux abandonnés par une version d'avant de ce script (hub redémarré, connexion coupée: leur parent est devenu 1).
     # Bloqués dans « kill -0 %1 » (voir plus bas), ils ignorent SIGTERM: arrêtés de force, avec leurs docker events/stats
