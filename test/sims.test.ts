@@ -2,9 +2,12 @@
 // et le module chargé dans l'application pour détourner les adresses écrites en dur.
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHmac } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { tmpdir } from 'node:os';
 import { connect, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -81,6 +84,19 @@ describe('simulateurs du mode debug', () => {
     return { hooks, me, api, form, act, state, close: () => { app.closeAllConnections(); app.close(); } };
   }
 
+  it('services PHP: le vrai nom du service en HTTPS, avec le certificat de la session; la notification revient au service web', async () => {
+    const d = mkdtempSync(join(tmpdir(), 'sim-tls-')); const [p, b, s, tls] = [await freePort(), await freePort(), await freePort(), await freePort()]; const got: string[] = [];
+    const app = createServer((q, r) => { got.push(`${q.method} ${q.url}`); r.end(); }); await new Promise<void>(r => app.listen(0, '127.0.0.1', r)); let sim2: ChildProcess | null = null;
+    try {
+      execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=essai', '-addext', 'subjectAltName=DNS:api.mollie.com,DNS:autre.example', '-keyout', join(d, 'k'), '-out', join(d, 'c')], { stdio: 'ignore' }); const cert = readFileSync(join(d, 'c'), 'utf8');
+      sim2 = spawn(process.execPath, [join(SIM, 'server.mjs')], { env: { ...process.env, SIM_PORT: String(p), SIM_BOX_PORT: String(b), SIM_SMTP_PORT: String(s), SIM_PUBLIC: `http://127.0.0.1:${p}`, SIM_TLS_PORT: String(tls), SIM_TLS_KEY: readFileSync(join(d, 'k'), 'utf8'), SIM_TLS_CERT: cert, SIM_HOSTS: '{"api.mollie.com":"http://hub-sim:8026/mollie"}', SIM_APPS: `localhost:${(app.address() as AddressInfo).port}` }, stdio: 'ignore' });
+      await waitFor(async () => (await fetch(`http://127.0.0.1:${b}/_box`).catch(() => null))?.ok, 10_000, 'simulateurs');
+      const call = (host: string, path: string, body?: object, ca: string | undefined = cert) => new Promise<{ status: number; body: any }>((ok, ko) => { const r = httpsRequest({ host: '127.0.0.1', port: tls, servername: host, headers: { host, authorization: 'Bearer test_simulateurdumodedebugsimulateur', 'content-type': 'application/json' }, path, method: body ? 'POST' : 'GET', ca }, res => { let x = ''; res.on('data', c => { x += c; }); res.on('end', () => ok({ status: res.statusCode!, body: JSON.parse(x) })); }); r.on('error', ko); r.end(body ? JSON.stringify(body) : undefined); });
+      const pay = await call('api.mollie.com', '/v2/payments', { amount: { currency: 'EUR', value: '10.00' }, description: 'x', redirectUrl: 'http://a.test/', webhookUrl: 'https://ma-boutique.test/webhooks/mollie?a=1' }); assert.equal(pay.status, 201); assert.match(pay.body.id, /^tr_/);
+      assert.equal((await call('autre.example', '/')).status, 404); await assert.rejects(call('api.mollie.com', '/v2/payments', undefined, ''), /self-signed|certificate/, 'refusé sans ce certificat');
+      const act = await fetch(`http://127.0.0.1:${b}/_act`, { method: 'POST', body: JSON.stringify({ on: 'mollie', what: 'pay', id: pay.body.id, to: 'paid' }) }); assert.ok(act.ok); await waitFor(() => got.length, 5000, 'notification'); assert.deepEqual(got, ['POST /webhooks/mollie?a=1']);
+    } finally { sim2?.kill('SIGKILL'); app.close(); rmSync(d, { recursive: true, force: true }); }
+  });
   it('Mollie: chaque paiement attend une décision, l\'application est prévenue, remboursement au centime, total par clinique', async () => {
     const c = await client();
     try {

@@ -51,7 +51,7 @@ const kill = (c) => { if (!c._pid) return; try { process.kill(-c._pid, 'SIGTERM'
 async function previewCtr({ name, image, labels, env, cmd, dir: cwd, net, exposed, fixed, simPort = 8026 }) {
   const id = newId(); const sim = labels['com.docker.compose.service'] === 'hub-sim';
   // simulateurs du mode debug: le vrai programme (node/sim), sur ses vrais ports; « hub-sim » n'a pas de nom sur cette machine
-  if (sim) { cmd = ['node', join(dirname(fileURLToPath(import.meta.url)), '../../node/sim/server.mjs')]; exposed = [8026, 8027, 1025]; env = [...env, `SIM_PORT=${fixed ?? 8026}`]; }
+  if (sim) { cmd = ['node', join(dirname(fileURLToPath(import.meta.url)), '../../node/sim/server.mjs')]; exposed = [8026, 8027, 1025]; env = [...env, `SIM_PORT=${fixed ?? 8026}`, 'SIM_TLS_PORT=0']; }
   env = env.map((x) => x.replaceAll('hub-sim:8026', `127.0.0.1:${simPort}`).replaceAll('hub-sim', '127.0.0.1'));      // publié: il n'écoute que là
   const port = cmd !== undefined ? (fixed ?? (sim ? 8026 : await freePort())) : null;
   const ports = port && !sim ? [port] : exposed;
@@ -104,7 +104,7 @@ switch (a[0]) {
         if ((st.nextCrash ?? []).includes(id)) { process.stderr.write('#36 4.1 FATAL: An unexpected Turbopack error occurred. A panic log has been written to /tmp/next-panic-1.log.\n#36 4.1 TurbopackInternalError: Failed to open database\nfailed to solve: process "/bin/sh -c pnpm build" did not complete successfully: exit code: 1\n'); process.exit(17); }
         if (st.nextError) { process.stderr.write("#36 90.2 Failed to type check.\n#36 90.2 ./src/app/page.tsx:3:7 Type error: Type 'string' is not assignable to type 'number'.\nfailed to solve: process \"/bin/sh -c pnpm build\" did not complete successfully: exit code: 1\n"); process.exit(17); }
       }
-      st.lastUp = { configs: y.configs ?? {}, services: Object.fromEntries(Object.entries(y.services ?? {}).map(([k, sv]) => [k, { configs: sv.configs ?? [] }])) };      // fichiers posés dans les conteneurs
+      st.lastUp = { configs: y.configs ?? {}, services: Object.fromEntries(Object.entries(y.services ?? {}).map(([k, sv]) => [k, { configs: sv.configs ?? [], networks: sv.networks ?? null }])) };      // fichiers posés dans les conteneurs
       project ||= y.name || basename(base).toLowerCase(); const net = `${project}_default`; const P = 'com.docker.compose.project';
       if (!st.networks.some((n) => n.name === net)) st.networks.push({ name: net, labels: { [P]: project } });
       const simPort = Number((y.services?.['hub-sim']?.ports ?? []).find((p) => typeof p === 'object' && p.published)?.published) || 8026;

@@ -7,8 +7,13 @@ const host = (req) => String(req.socket.remoteAddress ?? '').replace(/^::ffff:/,
 
 export function createApp() {
   const svcs = new Map(); const tokens = new Map(); let base = null, lastTry = 0, holdUntil = 0, cache = null, cacheAt = 0, busy = null;
-  const of = (req) => { const p = String(req.headers['x-sim-port'] ?? ''); if (!/^[1-9]\d{0,4}$/.test(p) || Number(p) > 65535) return null; const h = host(req); return `http://${h.includes(':') ? `[${h}]` : h}:${p}`; };
-  const seen = (req) => { const u = of(req); if (!u) return; if (!svcs.has(u)) { svcs.set(u, Date.now()); lastTry = 0; if (svcs.size > 20) svcs.delete(svcs.keys().next().value); } };
+  // un service PHP n'ajoute rien à ses appels: le port qu'il a dit (/_hello), sinon le service web de la pile (SIM_APPS: « app:8080 »)
+  const said = new Map(); const web = /^([A-Za-z0-9][\w.-]*):([1-9]\d{0,4})(\s|$)/.exec(process.env.SIM_APPS ?? '');
+  const of = (req) => {
+    const h = host(req); let p = String(req.headers['x-sim-port'] ?? ''); if (!/^[1-9]\d{0,4}$/.test(p) || Number(p) > 65535) p = said.get(h) ?? '';
+    return p ? `http://${h.includes(':') ? `[${h}]` : h}:${p}` : web ? `http://${web[1]}:${web[2]}` : null;
+  };
+  const seen = (req) => { const u = of(req); if (!u) return; if (req.headers['x-sim-port'] && u.endsWith(`:${req.headers['x-sim-port']}`)) { said.set(host(req), String(req.headers['x-sim-port'])); if (said.size > 20) said.delete(said.keys().next().value); } if (!svcs.has(u)) { svcs.set(u, Date.now()); lastTry = 0; if (svcs.size > 20) svcs.delete(svcs.keys().next().value); } };
   const any = () => base ?? [...svcs.keys()][0] ?? 'http://127.0.0.1:4000';
   const get = (url, o = {}) => fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(10_000), ...o });
   /** L'application a son propre simulateur (x-sim-path: le chemin d'origine): il répond à notre place. */

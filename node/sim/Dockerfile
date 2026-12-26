@@ -4,5 +4,5 @@
 FROM node:22-alpine
 COPY server.mjs app.mjs mollie.mjs calcom.mjs /opt/sim/
 USER node
-EXPOSE 8026 8027 1025
+EXPOSE 443 8026 8027 1025
 CMD ["node", "/opt/sim/server.mjs"]

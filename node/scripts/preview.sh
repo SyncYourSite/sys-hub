@@ -99,16 +99,31 @@ debug_args() {   # arguments communs des filtres du mode debug (jq)
   local pub="http://hub-sim:8026"; [[ -n "${HUB_PORT_HUB_SIM:-}" ]] && pub="http://$HUB_DOCKER_ADDR:$HUB_PORT_HUB_SIM"
   DJ=(--arg pub "$pub" --arg sec "$SIM_SECRET" --arg ctx "$SIMDIR" --arg addr "${HUB_DOCKER_ADDR:-}" --arg imp "--import=data:text/javascript;base64,$(base64 <"$SIMDIR/preload.mjs" | tr -d '\n')")
 }
+# Un service écrit en dur dans du code PHP (« https://api.mollie.com »): sur le réseau de la session, ce nom mène au conteneur
+# des simulateurs. Il répond en HTTPS avec un certificat tiré ici, que seuls les conteneurs PHP de la session acceptent (posé
+# dans /etc/ssl/certs, où curl et PHP cherchent). Rien n'est changé dans le projet ni dans PHP: vaut pour tous ses appels.
+TLS_KEY=""; TLS_CRT=""; TLS_HASH=""
+sim_tls() {
+  local d h; [[ -z "$TLS_CRT" ]] || return 0
+  h=$(jq -r '(.hosts // {}) | keys[] | select(test("^[a-z0-9.-]+$"))' <<<"$DBG"); [[ -n "$h" ]] || return 0
+  d=$(mktemp -d "${TMPDIR:-/tmp}/hub-tls.XXXXXX") || return 0
+  { printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=Simulateurs du hub\n[ext]\nbasicConstraints=critical,CA:TRUE\nsubjectAltName=%s\n' "$(sed 's/^/DNS:/' <<<"$h" | paste -sd, -)"; } >"$d/c"
+  if openssl req -x509 -newkey rsa:2048 -nodes -days 30 -config "$d/c" -keyout "$d/k" -out "$d/x" >/dev/null 2>&1; then
+    TLS_KEY=$(cat "$d/k"); TLS_CRT=$(cat "$d/x"); TLS_HASH=$(openssl x509 -noout -hash -in "$d/x" 2>/dev/null)
+  fi
+  rm -rf "$d"; [[ "$TLS_HASH" =~ ^[0-9a-f]{8}$ && "$TLS_KEY" == *PRIVATE* ]] && return 0
+  TLS_CRT=""; say "Attention, openssl manque sur cette machine : un appel PHP vers $(tr '\n' ' ' <<<"$h")écrit en dur dans le code irait au vrai service."
+}
 # Fichier compose (JSON) de la pile: variables de la session dans chaque service, et le conteneur des simulateurs
 debug_src() {
   [[ -n "$DBG" ]] || return 0
   (( SIM )) && [[ ! -f "$SIMDIR/server.mjs" ]] && fail "simulateurs absents sur cette machine : relance l'étape « Scripts du moteur sur la machine » de son installation"
-  local DJ php='[]' svc ctx hubphp ini; debug_args
-  # services PHP: leurs appels à un service externe sont détournés par hub.php, posé dans le conteneur (« configs »)
+  local DJ php='[]' svc ctx; debug_args
+  # services PHP: pas de module à charger comme pour Node, c'est le réseau qui les mène aux simulateurs (sim_tls)
   while IFS=$'\t' read -r svc ctx; do [[ -f "$ctx/composer.json" ]] && php=$(jq -c --arg s "$svc" '. + [$s]' <<<"$php"); done \
     < <(jq -r '(.services // {}) | to_entries[] | .key as $k | .value.build | select(. != null) | [$k, (if type == "string" then . else (.context // ".") end)] | @tsv' "$1" 2>/dev/null)
-  hubphp=$(cat "$SIMDIR/hub.php" 2>/dev/null); ini=$(cat "$SIMDIR/hub-php.ini" 2>/dev/null)
-  jq "${DJ[@]}" --argjson php "$php" --arg hubphp "$hubphp" --arg ini "$ini" --slurpfile d <(printf '%s' "$DBG") "$DEBUG_JQ"'
+  [[ "$php" == '[]' || $SIM == 0 ]] || sim_tls
+  jq "${DJ[@]}" --argjson php "$php" --arg key "$TLS_KEY" --arg crt "$TLS_CRT" --arg hash "$TLS_HASH" --slurpfile d <(printf '%s' "$DBG") "$DEBUG_JQ"'
     $d[0] as $D | ([.services[] | select(.build) | .image // empty]) as $built | ([.services[$php[]].image // empty]) as $phpimg
     | ([.services[] | select(.build) | (.networks // {}) | if type == "array" then .[] else keys[] end] | unique) as $nets
     | .services |= with_entries(.key as $k | .value |= (
@@ -117,17 +132,20 @@ debug_src() {
         | ((if $own then (($D.env["*"] // {}) | map_values(esc)) else {} end) + (($D.env[$k] // {}) | map_values(esc))) as $mine
         | ((if $own then simenv($D) else {} end) + (if $isphp then phpenv($D) else {} end) + $mine) as $over
         | .environment = ($e + $over) | (if $own then .environment += redirect($D; .environment) else . end)
-        | (if $isphp and $D.sims == true and $hubphp != "" then
+        | (if $isphp and $D.sims == true then
             (((.ports // [])[0] | if type == "object" then .target else null end) // "" | tostring) as $port
-            | .environment += {PHP_INI_SCAN_DIR: ":/opt/hub-php"} + (if $port != "" then {HUB_SIM_PORT: $port} else {} end)
-            | .configs = ((.configs // []) + [{source: "hub-php", target: "/opt/hub-php/hub.php"}, {source: "hub-php-ini", target: "/opt/hub-php/hub.ini"}, {source: "hub-php-ini", target: "/usr/local/etc/php/conf.d/zz-hub-sim.ini"}, {source: "hub-php-env", target: "/opt/hub-php/env.json"}])
+            | (if $port != "" then .environment.HUB_SIM_PORT = $port else . end)
+            | (if $crt != "" then .configs = ((.configs // []) + [{source: "hub-sim-ca", target: "/etc/ssl/certs/\($hash).0"}]) else . end)
           else . end)
         | (if $own and ((.build | type) == "object") and ((.build.args | type) == "object") then .build.args |= with_entries(if $over[.key] != null then .value = $over[.key] else . end) else . end)
         | (if $own and $D.sims == true then .depends_on = (((.depends_on // {}) | if type == "array" then map({key: ., value: {condition: "service_started", required: true}}) | from_entries else . end) + {"hub-sim": {condition: "service_started", required: true}}) else . end)))
-    | (if $D.sims == true and $hubphp != "" and ($php | length) > 0 then .configs = ((.configs // {}) + {"hub-php": {content: ($hubphp | esc)}, "hub-php-ini": {content: $ini},
-        "hub-php-env": {content: ({HUB_SIM_HOSTS: (hosts($D) | tojson), HUB_SIM_URL: "http://hub-sim:8026", HUB_SIM_ADDR: $addr} | tojson | esc)}}) else . end)
-    | (if $D.sims == true then .services["hub-sim"] = {build: {context: $ctx, dockerfile: "Dockerfile"}, environment: {SIM_PUBLIC: $pub, SIM_SECRET: $sec},
-        ports: [{mode: "ingress", target: 8026, protocol: "tcp"}], expose: ["1025", "8027"], networks: (if ($nets | length) > 0 then ($nets | map({key: ., value: null}) | from_entries) else {default: null} end)} else . end)' \
+    | (hosts($D) | with_entries(select(.key | startswith("/") | not))) as $far
+    | ((.networks // {}) | with_entries(select((.value | type) == "object" and .value.external != null and .value.external != false) | .value = true)) as $shared   # un réseau partagé avec d’autres applications: jamais détourné
+    | ([$php[] as $k | .services[$k].environment.HUB_SIM_PORT | select(. != null) | "\($k):\(.)"] | join(" ")) as $apps
+    | (if $D.sims == true and $crt != "" then {aliases: ($far | keys)} else null end) as $net
+    | (if $net then .configs = ((.configs // {}) + {"hub-sim-ca": {content: $crt}}) else . end)
+    | (if $D.sims == true then .services["hub-sim"] = {build: {context: $ctx, dockerfile: "Dockerfile"}, environment: ({SIM_PUBLIC: $pub, SIM_SECRET: $sec, SIM_APPS: $apps} + (if $net then {SIM_TLS_KEY: $key, SIM_TLS_CERT: $crt, SIM_HOSTS: ($far | tojson | esc)} else {} end)),
+        ports: [{mode: "ingress", target: 8026, protocol: "tcp"}], expose: ["1025", "8027"], networks: (if ($nets | length) > 0 then ($nets | map({key: ., value: (if $shared[.] then null else $net end)}) | from_entries) else {default: $net} end)} else . end)' \
     "$1" >"$1.dbg" 2>>.hub/preview-docker.log && mv -f "$1.dbg" "$1" || fail "réglages du mode debug impossibles à appliquer : $(last .hub/preview-docker.log)"
 }
 # Application d'un seul conteneur (Dockerfile, conteneur générique): un réseau à elle, avec les simulateurs

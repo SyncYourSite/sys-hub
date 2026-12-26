@@ -251,9 +251,10 @@ forced command carries the orders, and a single journal records everything.
 - **Never your real data**: the `.env` of the review is a test one. The database, Redis and mail servers it names are
   replaced and production keys (`live_…`) are emptied, even when a `.env` was committed by mistake. Other values are
   kept: do not commit real secrets.
-- **Debug mode**: e-mail, S3 files and Mollie go to the simulators under Laravel's own variable names. Calls to a simulated
-  service written with its real address are redirected too, when they go through Laravel's `Http` client, Guzzle or an SDK
-  built on it (not a call made directly with `curl_setopt` or `file_get_contents`).
+- **Debug mode**: e-mail, S3 files and Mollie go to the simulators under Laravel's own variable names. A simulated service
+  written with its real address in the code (`https://api.mollie.com`) is redirected too: on the session's network, that
+  name leads to the simulators, with a certificate made for the session. Your code and PHP are not changed. Other outside
+  services stay real, and calls to them from PHP are not listed (from Node they are).
 - **PHP for the agents**: when a PHP project is cloned on a machine, the hub installs PHP and Composer there with its own
   SSH key, without a password or administrator rights: the distribution's signed packages, unpacked in `~/hub/php`. A PHP
   already on the machine is used first. Debian and Ubuntu only. `touch ~/hub/no-php` forbids it.

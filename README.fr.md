@@ -261,9 +261,10 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 - **Jamais tes vraies données** : le `.env` de la relecture est un fichier de test. Les serveurs de base, Redis et d'e-mail
   qu'il désigne sont remplacés et les clés de production (`live_…`) vidées, même si un `.env` a été mis dans Git par erreur.
   Les autres valeurs sont gardées : ne mets pas de vrais secrets dans Git.
-- **Mode debug** : les e-mails, les fichiers S3 et Mollie vont aux simulateurs, sous les noms de variables de Laravel. Les
-  appels à un service simulé écrits avec sa vraie adresse sont détournés aussi, s'ils passent par le client `Http` de
-  Laravel, Guzzle ou un SDK qui s'en sert (pas un appel fait directement avec `curl_setopt` ou `file_get_contents`).
+- **Mode debug** : les e-mails, les fichiers S3 et Mollie vont aux simulateurs, sous les noms de variables de Laravel. Un
+  service simulé écrit avec sa vraie adresse dans le code (`https://api.mollie.com`) est détourné aussi : sur le réseau de la
+  session, ce nom mène aux simulateurs, avec un certificat fait pour la session. Ni ton code ni PHP ne changent. Les autres
+  services externes restent réels, et les appels de PHP vers eux ne sont pas listés (ceux de Node le sont).
 - **PHP pour les agents** : quand un projet PHP est cloné sur une machine, le hub y installe PHP et Composer avec sa propre
   clé SSH, sans mot de passe ni droits d'administrateur : les paquets signés de la distribution, dépaquetés dans
   `~/hub/php`. Un PHP déjà présent sur la machine passe avant. Debian et Ubuntu seulement. `touch ~/hub/no-php` l'interdit.

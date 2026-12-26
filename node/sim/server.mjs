@@ -7,10 +7,13 @@
 //  - Mollie             : /mollie/v2/… (mollie.mjs), page de paiement et connexion d'un compte
 //  - Cal.com            : /calcom/v2/… (calcom.mjs), connexion d'un agenda et réservations
 // Port 8026: ce que l'application et le navigateur de test utilisent (publié sur la VM quand l'application l'est).
+// Port 443: les mêmes, sous le nom du vrai service (https://api.mollie.com), pour les services PHP de l'application: ce nom
+// mène ici sur le réseau de la session, avec un certificat qu'eux seuls acceptent (SIM_TLS_*, SIM_HOSTS: voir preview.sh).
 // Port 8027: pour le hub seulement (jamais publié): la boîte d'envoi (/_box), un e-mail (/_mail), l'état des comptes et de
 // l'agenda (/_state), et ce que la personne décide dans le hub (/_act).
 // Aucune dépendance; tout est borné et perdu à l'arrêt.
 import { createServer } from 'node:http';
+import { createServer as createTls } from 'node:https';
 import { createServer as createTcp } from 'node:net';
 import { createHmac, createHash, randomBytes } from 'node:crypto';
 import { createApp } from './app.mjs';
@@ -143,8 +146,8 @@ async function s3(req, res, path, q) {
 const STATUS = { ok: 'Approved', no: 'Declined', wait: 'In Review' };
 async function diditApi(req, res, p) {
   if (req.method === 'POST' && /^\/v3\/session\/?$/.test(p)) {
-    const j = JSON.parse((await read(req, 100_000)).toString() || '{}'); const id = randomBytes(16).toString('hex'); const port = /^\d{1,5}$/.test(req.headers['x-sim-port'] || '') ? req.headers['x-sim-port'] : '4000';
-    didit.set(id, { status: 'Not Started', vendor: String(j.vendor_data ?? ''), callback: String(j.callback ?? ''), hook: `http://${String(req.socket.remoteAddress).replace(/^::ffff:/, '')}:${port}${HOOK}` });
+    const j = JSON.parse((await read(req, 100_000)).toString() || '{}'); const id = randomBytes(16).toString('hex'); const at = svc.of(req) ?? `http://${String(req.socket.remoteAddress).replace(/^::ffff:/, '')}:4000`;
+    didit.set(id, { status: 'Not Started', vendor: String(j.vendor_data ?? ''), callback: String(j.callback ?? ''), hook: `${at}${HOOK}` });
     if (didit.size > 200) didit.delete(didit.keys().next().value);
     add({ kind: 'identity', status: 'demandée', vendor: cut(j.vendor_data, 100), url: `${PUBLIC}/didit/verify/${id}` });
     return json(res, 201, { session_id: id, session_token: id, url: `${PUBLIC}/didit/verify/${id}`, status: 'Not Started', vendor_data: j.vendor_data, workflow_id: j.workflow_id });
@@ -196,10 +199,18 @@ async function forHub(req, res) {
   if (u.pathname === '/_act') { try { return json(res, 200, { ok: true, ...await ({ mollie: () => mollie.act(j), calcom: () => calcom.act(j), app: () => (j.what === 'examples' ? svc.examples(admin, acc(j.patient), (id) => mollie.act({ what: 'pay', id, to: 'paid' })) : svc.act(admin, j)) }[j.on] ?? (() => { throw new Error('action inconnue'); }))() }); } catch (e) { return json(res, 409, { error: cut(e.message, 400) }); } }
   return json(res, 404, { error: 'introuvable' });
 }
+/** Un vrai service, appelé par son nom: son simulateur répond. */
+const HOSTS = (() => { try { return JSON.parse(process.env.SIM_HOSTS || '{}'); } catch { return {}; } })();
+function asHost(req, res) {
+  const to = HOSTS[String(req.headers.host ?? '').toLowerCase().replace(/:\d+$/, '')]; if (!to) return json(res, 404, { error: 'service inconnu des simulateurs' });
+  req.url = new URL(to).pathname.replace(/\/$/, '') + (req.url || '/'); return handle(req, res);
+}
 const guard = (f) => (req, res) => { Promise.resolve().then(() => f(req, res)).catch((e) => { if (!res.headersSent) res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' }); res.end(String(e.message)); }); };
 if (!process.env.SIM_NO_LISTEN) {
   createServer(guard(handle)).listen(PORT, '0.0.0.0');
   createServer(guard(forHub)).listen(BOX, '0.0.0.0');
+  const { SIM_TLS_KEY: key, SIM_TLS_CERT: cert } = process.env;
+  if (key && cert) createTls({ key, cert }, guard(asHost)).on('error', (e) => console.log(`HTTPS impossible : ${e.message}`)).listen(Number(process.env.SIM_TLS_PORT || 443), '0.0.0.0');
   smtp.listen(SMTP, '0.0.0.0', () => console.log('simulateurs prêts'));
   for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => process.exit(0));
 }

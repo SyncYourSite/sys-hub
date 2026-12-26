@@ -10,7 +10,11 @@ R=$(cd "$(dirname "$0")/../.." && pwd); T=$(mktemp -d "${TMPDIR:-/tmp}/hub-larav
 export HUB_HOME="$T/hub" HUB_BRAINS="$T/brains" HUB_DOCKER_ADDR=127.0.0.1 COMPOSE_PROGRESS=quiet
 DOCKER_HOST="${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || echo unix:///var/run/docker.sock)}"; export DOCKER_HOST
 end() { [[ -n "$pid" ]] && { kill -TERM "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; }; rm -rf "$T"; }; trap end EXIT
-die() { echo "FAILED: $1" >&2; tail -n 40 "$T/out.log" "$T"/w-*/.hub/preview-docker.log "$T"/w-*/.hub/laravel.log 2>/dev/null >&2 || true; docker ps -a >&2 || true; docker logs --tail 60 "$(web 2>/dev/null)" >&2 2>/dev/null || true; exit 1; }
+die() {
+  trap - ERR; set +e; { echo "FAILED: $1"; tail -n 40 "$T/out.log" "$T"/w-*/.hub/preview-docker.log "$T"/w-*/.hub/laravel.log 2>/dev/null
+    docker ps -a; [[ -n "${W:-}" ]] && docker logs --tail 60 "$(web 2>/dev/null)" 2>&1; } >&2
+  exit 1
+}
 ok() { echo "ok - $1"; }
 mkdir -p "$HUB_HOME/bin" "$HUB_HOME/scripts"; cp "$R"/node/*.sh "$HUB_HOME/bin/"; cp "$R"/node/scripts/*.sh "$HUB_HOME/scripts/"; cp -R "$R/node/sim" "$HUB_HOME/sim"
 
@@ -37,7 +41,8 @@ Route::get('/hub-check', function () {
         $out['files'] = $d->files('photos'); $out['read'] = $d->get('photos/deux.txt'); $out['missing'] = $d->exists('photos/trois.txt'); $out['file_url'] = $d->url('photos/un.txt');
         $r = Http::withToken((string) env('MOLLIE_KEY'))->post('https://api.mollie.com/v2/payments', ['amount' => ['currency' => 'EUR', 'value' => '10.00'], 'description' => 'Essai', 'redirectUrl' => url('/')]);
         $out['mollie'] = $r->json('id'); $out['host'] = parse_url((string) $r->json('_links.checkout.href'), PHP_URL_PATH);
-        try { Http::timeout(1)->get('https://service-inconnu.invalid/x'); } catch (Throwable) { }
+        $c = curl_init('https://api.mollie.com/v2/payments?limit=1'); curl_setopt($c, CURLOPT_RETURNTRANSFER, true); curl_setopt($c, CURLOPT_HTTPHEADER, ['Authorization: Bearer ' . env('MOLLIE_KEY')]); $out['curl'] = json_decode((string) curl_exec($c), true)['count'] ?? curl_error($c);
+        $out['real'] = Http::get('https://getcomposer.org/versions')->ok();
     }
     return $out;
 });
@@ -71,11 +76,11 @@ check() {   # $1 = name, $2 = database, $3 = sims
   for _ in $(seq 1 30); do [[ "$(get /hub-check | jq -r '.job')" == done ]] && break; sleep 1; done; [[ "$(get /hub-check | jq -r '.job')" == done ]] || die "$1: the queue does not run"; ok "$1: queue"
   curl -fsS -o /dev/null "$URL$(get / | grep -oE '/build/assets/[^"]+\.css' | head -1)" || die "$1: front-end files"; ok "$1: front-end files (Vite)"
   [[ -z "${3:-}" ]] && return 0
-  jq -e '.files == ["photos/deux.txt", "photos/un.txt"] and .read == "contenu" and .missing == false and (.mollie | startswith("tr_"))' <<<"$j" >/dev/null || die "$1: simulators"
+  jq -e '.files == ["photos/deux.txt", "photos/un.txt"] and .read == "contenu" and .missing == false and ((.mollie // "") | startswith("tr_")) and .curl == 1 and .real == true' <<<"$j" >/dev/null || die "$1: simulators"
   [[ "$(curl -fsS "$(jq -r .file_url <<<"$j")")" == contenu ]] || die "$1: public address of a file"
   docker exec "$(docker ps -q --filter "label=syshub.owner=p_check$1" --filter label=com.docker.compose.service=hub-sim)" node -e 'fetch("http://127.0.0.1:8027/_box?after=0").then((r) => r.text()).then(console.log)' >"$T/box.json"
-  jq -e '([.items[] | select(.kind == "mail" and .subject == "Test du hub" and (.to | test("client@exemple.test")))] | length) == 1 and (.out | index("service-inconnu.invalid")) != null' "$T/box.json" >/dev/null || { cat "$T/box.json"; die "$1: mailbox"; }
-  ok "$1: e-mail, files, Mollie and an unknown host all went to the simulators"
+  jq -e '([.items[] | select(.kind == "mail" and .subject == "Test du hub" and (.to | test("client@exemple.test")))] | length) == 1' "$T/box.json" >/dev/null || { cat "$T/box.json"; die "$1: mailbox"; }
+  ok "$1: e-mail, files and Mollie went to the simulators, a real site is still reached"
   get /hub-error >/dev/null; sleep 1; docker logs "$(web)" 2>&1 | grep -q 'Panne voulue' || die "$1: errors are not in the container's log"; ok "$1: errors in the container's log"
 }
 
@@ -86,12 +91,17 @@ case "$mode" in
   compose)
     project "$T/w-comp"
     cat >Dockerfile <<'D'
+FROM node:22-bookworm-slim AS front
+WORKDIR /b
+COPY . .
+RUN npm install --no-audit --no-fund && npm run build
 FROM php:8.4-cli
-RUN apt-get update -qq && apt-get install -y -qq unzip git nodejs npm && docker-php-ext-install pdo_mysql
+RUN apt-get update -qq && apt-get install -y -qq unzip git && docker-php-ext-install pdo_mysql
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
 WORKDIR /srv/app
 COPY . .
-RUN composer install --no-interaction --no-progress && npm install --no-audit --no-fund && npm run build
+COPY --from=front /b/public/build public/build
+RUN composer install --no-interaction --no-progress
 EXPOSE 8000
 D
     cat >docker-compose.yml <<'Y'
