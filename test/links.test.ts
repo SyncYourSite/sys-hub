@@ -48,6 +48,23 @@ describe('dépôts liés: scripts de nœud (run.sh, merge.sh, repo.sh) avec de v
     assert.equal(readFileSync(join(lw(id), 'ui.txt'), 'utf8'), 'front\n');
   });
 
+  it('machine sans accès à la VM Docker: un projet à conteneurs le dit à l\'agent (le hub lance l\'application, jamais de clé à demander)', () => {
+    const role = (id: string) => readFileSync(join(hubHome, 'runs', id, 'role.md'), 'utf8');
+    const go = (n: string, o: Record<string, unknown>) => { const id = ID(n); const r = ssh(`start ${id}`, task({ branch: 'n/ctr', links: [], ...o })); assert.equal(r.code, 0, r.err + r.out); waitDone(id); return id; };
+    const a = go('dk1', { prompt: 'STUB write compose.yaml services: {}\nSTUB commit pile' });
+    assert.doesNotMatch(role(a), /## Docker/, 'aucun conteneur dans ce projet: rien à dire');
+    ssh(`cleanup ${a}`);
+    const b = go('dk2', { prompt: 'x' });
+    assert.match(role(b), /## Docker : pas sur cette machine[\s\S]*La prochaine relecture la relance[\s\S]*ne demande jamais un accès, une clé SSH/);
+    ssh(`cleanup ${b}`);
+    // l'accès donné par le hub: la consigne de la VM partagée, et plus celle-là
+    mkdirSync(join(hubHome, 'docker'), { recursive: true }); writeFileSync(join(hubHome, 'docker', 'env'), 'DOCKER_HOST=ssh://syshub-docker\nHUB_DOCKER_ADDR=vm.test\n');
+    try {
+      const c = go('dk3', { prompt: 'x' });
+      assert.match(role(c), /## Docker \(VM partagée\)[\s\S]*c'est le hub qui la construit et la lance/); assert.doesNotMatch(role(c), /Docker : pas sur cette machine/);
+    } finally { rmSync(join(hubHome, 'docker'), { recursive: true, force: true }); }
+  });
+
   it('push: la branche part dans le dépôt du projet ET dans le dépôt lié qui a des commits', () => {
     const id = ID('ln1');
     const r = ssh(`push ${id}`); assert.equal(r.code, 0, r.err);

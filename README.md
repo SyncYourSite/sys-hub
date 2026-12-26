@@ -318,6 +318,7 @@ forced command carries the orders, and a single journal records everything.
   and the admin password you give there is used once, for the installation and the access.
 - Each machine reports whether it can use a Docker VM: a review or a debug session starts on the first machine of the project
   that can, so one machine with access is enough. A PHP application is never served without a container.
+  An agent on a machine without access knows it: the hub starts the application for the review, so it has no key to ask you for.
 - Several Docker VMs: each agent machine uses one, chosen in *Infrastructure* (its test containers, test browser and review apps run there).
   To run the tests' containers on a test machine and keep another server for hosting only: add the test machine a second time,
   same address, another user (`agentdocker`), with the single capability `docker`; give the test machine access to it; then in the project

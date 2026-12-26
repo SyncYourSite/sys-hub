@@ -331,6 +331,7 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
   et le mot de passe admin que tu y donnes sert une seule fois, pour l'installation et pour l'accès.
 - Chaque machine dit si elle peut utiliser une VM Docker : une relecture ou une session de debug part sur la première machine
   du projet qui le peut, une seule machine avec l'accès suffit donc. Une application PHP n'est jamais servie sans conteneur.
+  Un agent sur une machine sans accès le sait : le hub lance l'application à la relecture, il n'a pas de clé à te demander.
 - Plusieurs VM Docker : chaque machine d'agents en utilise une, choisie dans *Infrastructure* (ses conteneurs de test, son navigateur
   de test et les applications des relectures y tournent). Pour lancer les conteneurs des tests sur une machine de test et garder un autre
   serveur pour l'hébergement : ajoute la machine de test une seconde fois, même adresse, autre utilisateur (`agentdocker`), avec la seule

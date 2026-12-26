@@ -102,6 +102,15 @@ reuse_prep() {
   return 0
 }
 
+# Le projet se lance-t-il dans des conteneurs? (son dossier, ou un dépôt lié: $2 = lignes « nom, dossier »)
+has_containers() {
+  local d f
+  while IFS= read -r d; do
+    for f in compose.yaml compose.yml docker-compose.yaml docker-compose.yml Dockerfile; do [[ -n "$d" && -f "$d/$f" ]] && return 0; done
+  done < <(printf '%s\n' "$1"; [[ -s "$2" ]] && cut -f2 "$2")
+  return 1
+}
+
 # Un seul start à la fois pour un run. Sur une machine chargée, un start peut dépasser le délai du hub, qui le renvoie alors
 # que le premier tourne encore ici: sans verrou, le second effaçait le dossier de run du premier, dont l'agent partait quand
 # même; le hub le croyait perdu (« dossier de run absent ») et sa relance butait sur sa branche. Lien symbolique vers le pid
@@ -414,7 +423,19 @@ start() {
 - Le disque est celui de la VM : pas de dossier monté depuis cette machine (\`-v ./x:/y\`). Construis une image (\`build:\` dans compose envoie le dossier) ou utilise \`docker cp\`.
 - Les ports publiés sont sur la VM : \`http://\$HUB_DOCKER_ADDR:<port>\`. Laisse Docker choisir le port côté VM (\`ports: ["80"]\`, puis \`docker compose port\`) pour ne pas gêner les autres agents.
 - Quand plus aucun agent de ton workflow ne travaille, le hub arrête et supprime tes conteneurs : n'y garde rien d'important.
+- L'application que l'humain teste à la relecture, c'est le hub qui la construit et la lance, avec ta branche, à chaque relecture. Si on te demande de la relancer, commite tes changements et termine : la prochaine relecture la relance.
 DOCK
+  # pas d'accès ici, et un projet à conteneurs: sans le savoir, l'agent cherche la VM par ssh, puis demande une clé à l'humain
+  elif [[ "$kind" == agent && -n "$rolefile" ]] && has_containers "$WT" "$RUN/links"; then
+    cat >>"$rolefile" <<'NODOCK'
+
+## Docker : pas sur cette machine
+Ce projet se lance dans des conteneurs, mais le hub n'a donné à cette machine l'accès à aucune VM Docker. C'est normal, ta mission n'en a pas besoin.
+- L'application que l'humain teste à la relecture, c'est le hub qui la construit et la lance, avec ta branche, sur une machine qui a Docker. Il le refait à chaque relecture.
+- Si on te demande de relancer Docker ou l'application : corrige ce qui l'empêche de démarrer s'il y a quelque chose dans le code, commite et termine. La prochaine relecture la relance. Ne pose pas de question pour ça.
+- N'essaie pas de joindre une VM Docker (ssh, ports 2375 ou 2376), et ne demande jamais un accès, une clé SSH ou une autorisation pour elle : seul le hub donne cet accès.
+- Vérifie sans conteneur (tests du projet, serveur lancé ici), et dis dans ton résumé ce que tu n'as pas pu vérifier.
+NODOCK
   fi
   # Navigateur de test (conteneur sur la VM Docker, démarré par le hub): Playwright MCP lancé DANS ce conteneur par
   # « docker exec », relié à son Chromium; l'humain voit le même navigateur en direct dans le hub.
