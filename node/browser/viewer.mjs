@@ -82,8 +82,9 @@ const DEVICES = {
   desktop: { width: W, height: H, deviceScaleFactor: 1, mobile: false, ua: '' },
 };
 async function emulate(s) {
-  const { ua, ...m } = DEVICES[device];
-  await send('Emulation.setDeviceMetricsOverride', m, s); await send('Emulation.setTouchEmulationEnabled', { enabled: m.mobile, maxTouchPoints: m.mobile ? 5 : 1 }, s);
+  const { ua, ...m } = DEVICES[device || 'desktop'];
+  await send('Emulation.setDeviceMetricsOverride', m, s); if (!device) return;      // seulement la taille de la fenêtre
+  await send('Emulation.setTouchEmulationEnabled', { enabled: m.mobile, maxTouchPoints: m.mobile ? 5 : 1 }, s);
   await send('Emulation.setUserAgentOverride', { userAgent: ua || agent }, s);
 }
 let agent = '';
@@ -91,6 +92,16 @@ async function setDevice(d) {
   if (!Object.hasOwn(DEVICES, d)) throw new Error('taille inconnue');
   agent ||= (await send('Browser.getVersion')).userAgent.replace('HeadlessChrome', 'Chrome');
   device = d; if (!cur) return; await emulate(cur.sessionId); await stopCast(); if (clients.size) await startCast(); await send('Page.reload', {}, cur.sessionId);
+}
+/** « Ordinateur » prend la taille de la zone où la page de visionnage s'affiche (mode debug). Rien n'est rechargé: comme une
+ *  fenêtre que l'on agrandit. La taille reste connue pendant un passage en iPhone ou iPad. */
+let sized = false;
+async function setSize(w, h) {
+  const d = DEVICES.desktop; const lim = (n, a, b) => Math.min(b, Math.max(a, Math.round(Number(n)) || 0));
+  if (!(Number(w) > 0 && Number(h) > 0)) return; w = lim(w, 320, 2560); h = lim(h, 240, 2000);
+  if (sized && d.width === w && d.height === h) return;
+  sized = true; d.width = w; d.height = h; if (!cur || (device && device !== 'desktop')) return;
+  await emulate(cur.sessionId); await stopCast(); if (clients.size) await startCast();
 }
 // l'élément sous la souris (ou celui où l'on tape): son genre et son nom affiché, jamais sa valeur
 const NAME = `((e)=>{if(!e)return null;const c=e.closest('button,a,input,select,textarea,summary,label,[role=button],[role=tab],[role=option],[role=menuitem]');const t=c||e;const own=[...t.childNodes].filter((x)=>x.nodeType===3).map((x)=>x.data).join(' ');const g=t.tagName.toLowerCase();const f=/^(input|select|textarea)$/.test(g);const l=f&&t.labels&&t.labels[0]?t.labels[0].innerText:'';const b=g==='input'&&/^(submit|button|reset)$/.test(t.type)?t.value:'';return{tag:g,type:f?String(t.type||''):'',name:(t.getAttribute('aria-label')||l||b||(f?t.placeholder||t.name:c?t.innerText:own.trim())||t.title||(c?t.id:'')||'').replace(/\\s+/g,' ').trim().slice(0,80)}})`;
@@ -128,13 +139,16 @@ async function show(targetId) {
     cur = { targetId, sessionId }; last = null; if (dialog) { dialog = null; broadcast('dialog', dialog); }
     await send('Page.enable', {}, sessionId);
     if (watching) await watch(sessionId);
-    if (device) await emulate(sessionId);
+    if (device || sized) await emulate(sessionId);
     if (clients.size) await startCast();
     broadcast('page', info());
     await retitle(null, sessionId);            // page déjà chargée avant l'attache: aucun événement de chargement ne viendra
   } catch (e) { log('attache impossible', e.message); }
 }
-const startCast = () => cur && send('Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: device ? 1200 : W, maxHeight: device ? 1200 : H, everyNthFrame: 1 }, cur.sessionId).catch(() => {});
+const startCast = () => {
+  const { width, height, mobile } = DEVICES[device || 'desktop'];
+  return cur && send('Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: mobile ? 1200 : width, maxHeight: mobile ? 1200 : height, everyNthFrame: 1 }, cur.sessionId).catch(() => {});
+};
 const stopCast = () => cur && send('Page.stopScreencast', {}, cur.sessionId).catch(() => {});
 function pickLatest() {
   const list = [...pages.entries()].sort((a, b) => b[1].at - a[1].at);
@@ -184,6 +198,7 @@ let dialog = null;                             // boîte de dialogue de la page 
 on('Page.javascriptDialogOpening', (p, s) => { if (!mine(s)) return; dialog = { type: p.type, text: String(p.message || '').slice(0, 1000), value: String(p.defaultPrompt || '').slice(0, 300) }; broadcast('dialog', dialog); });
 on('Page.javascriptDialogClosed', (p, s) => { if (!mine(s)) return; dialog = null; broadcast('dialog', dialog); });
 async function input(j) {
+  if (j.t === 'size') return setSize(j.w, j.h);             // même sans onglet: le prochain s'ouvre à cette taille
   if (!cur) return;
   const s = cur.sessionId; const x = Math.max(0, Number(j.x) || 0), y = Math.max(0, Number(j.y) || 0);
   if (j.t === 'device') return setDevice(String(j.d));
@@ -272,7 +287,7 @@ const PAGE = `<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>
 .st{color:var(--mut);white-space:nowrap}main{position:absolute;inset:44px 0 0 0;display:flex;align-items:center;justify-content:center;overflow:hidden}
 #scr{max-width:100%;max-height:100%;display:none;outline:none;user-select:none;-webkit-user-drag:none}#scr.ctl{cursor:crosshair;box-shadow:0 0 0 2px var(--acc)}
 #hold{position:absolute;left:0;right:0;bottom:14px;display:none;justify-content:center;align-items:center;gap:10px;z-index:2}#hold>div{display:flex;gap:12px;align-items:center;background:#1e1f23;border:1px solid var(--acc);border-radius:12px;padding:8px 8px 8px 14px;box-shadow:0 6px 24px #0008}#hold button{font:inherit;min-height:36px;padding:0 14px;border-radius:9px;border:0;background:var(--acc);color:#1c1505;font-weight:600;cursor:pointer}
-body.dbg #ctl{display:none}body.dbg #scr.ctl{box-shadow:0 0 0 1px var(--line);cursor:default}body.held #scr{box-shadow:0 0 0 3px var(--acc)}body.held #hold{display:flex}
+body.dbg #ctl{display:none}body.dbg #scr.ctl{box-shadow:0 0 0 1px var(--line);cursor:default}body.held main::after{content:'';position:absolute;inset:0;border:3px solid var(--acc);pointer-events:none;z-index:1}body.held #hold{display:flex}
 #dlg{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:#0006;z-index:3}#dlg.on{display:flex}#dlg>form{width:min(420px,calc(100% - 32px));background:#1e1f23;border:1px solid var(--line);border-radius:14px;padding:18px;box-shadow:0 12px 40px #000a}#dlg p{margin:0 0 14px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto}#dlg input{width:100%;box-sizing:border-box;font:inherit;margin:0 0 14px;padding:9px 10px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}#dlg .b{display:flex;justify-content:flex-end;gap:8px}#dlg button{font:inherit;min-height:36px;padding:0 14px;border-radius:9px;border:1px solid var(--line);background:none;color:var(--ink);cursor:pointer}#dlg button[type=submit]{background:var(--ink);color:var(--bg);border-color:var(--ink);font-weight:600}
 #wait{color:var(--mut);text-align:center;padding:20px}
 </style></head><body>
@@ -292,12 +307,18 @@ $('url').onkeydown=(e)=>{if(e.key==='Enter'&&ctl){let u=$('url').value.trim();if
 const dbg=new URLSearchParams(location.search).get('debug')==='1';if(dbg){document.body.classList.add('dbg');set(true);$('url').placeholder='Adresse de l\\'application';$('wait').textContent='Le navigateur démarre…';}
 $('take').onclick=()=>{q.length=0;send({t:'take'});};
 const answer=(ok)=>send({t:'dialog',ok,text:$('dv').value});$('dlg').firstChild.onsubmit=(e)=>{e.preventDefault();answer(true);};$('dn').onclick=()=>answer(false);
+// mode debug, « Ordinateur »: la page testée prend toute la zone. Sous 1280 px de large elle garde 1280 (sinon elle passerait en
+// version tablette) et l'image est réduite, aux mêmes proportions. iPhone et iPad gardent leur taille.
+const area=()=>{const r=$('scr').parentNode.getBoundingClientRect();return{w:r.width,h:r.height};};
+function fill(){if(!dbg)return;const a=area(),i=$('scr'),k=dev.w<1280?0:Math.min(a.w/dev.w,a.h/dev.h);i.style.width=k?dev.w*k+'px':'';i.style.height=k?dev.h*k+'px':'';}
+function fit(){const a=area();if(!dbg||a.w<50||a.h<50)return;const k=Math.min(Math.max(1,1280/a.w),2560/a.w);post({t:'size',w:Math.round(a.w*k),h:Math.round(a.h*k)});}
+let fitting=0;if(dbg)new ResizeObserver(()=>{fill();clearTimeout(fitting);fitting=setTimeout(fit,200);}).observe($('scr').parentNode);
 const es=new EventSource('/events?t='+T);
-es.addEventListener('frame',(e)=>{const f=JSON.parse(e.data);dev={w:f.w,h:f.h};const i=$('scr');i.src='data:image/jpeg;base64,'+f.d;i.style.display='block';$('wait').style.display='none';});
+es.addEventListener('frame',(e)=>{const f=JSON.parse(e.data);dev={w:f.w,h:f.h};const i=$('scr');i.src='data:image/jpeg;base64,'+f.d;i.style.display='block';fill();$('wait').style.display='none';});
 es.addEventListener('page',(e)=>{const p=JSON.parse(e.data);if(!ctl||document.activeElement!==$('url'))$('url').value=p.url==='about:blank'?'':p.url;document.title=(p.title||'Navigateur de test')+' · en direct';$('st').textContent=p.tabs>1?p.tabs+' onglets':'en direct';});
 es.addEventListener('dialog',(e)=>{const d=JSON.parse(e.data);$('dlg').classList.toggle('on',!!d&&ctl);if(!d||!ctl)return;$('dt').textContent=d.type==='beforeunload'?'Quitter cette page ? Les changements ne seront peut-être pas gardés.':d.text;$('dv').style.display=d.type==='prompt'?'':'none';$('dv').value=d.value;$('dn').style.display=d.type==='alert'?'none':'';(d.type==='prompt'?$('dv'):$('dy')).focus();});
 es.addEventListener('hold',(e)=>{document.body.classList.toggle('held',JSON.parse(e.data).on);});
-es.onopen=()=>{$('dot').classList.add('live');$('st').textContent='en direct';};es.onerror=()=>{$('dot').classList.remove('live');$('st').textContent='reconnexion…';};
+es.onopen=()=>{$('dot').classList.add('live');$('st').textContent='en direct';fit();};es.onerror=()=>{$('dot').classList.remove('live');$('st').textContent='reconnexion…';};
 const pos=(e)=>{const r=$('scr').getBoundingClientRect();return{x:Math.round((e.clientX-r.left)/r.width*dev.w),y:Math.round((e.clientY-r.top)/r.height*dev.h)};};
 const mods=(e)=>({alt:e.altKey,ctrl:e.ctrlKey,meta:e.metaKey,shift:e.shiftKey});
 const s=$('scr');s.addEventListener('mousedown',(e)=>{if(!ctl)return;e.preventDefault();s.focus();post({t:'down',b:e.button,...pos(e),...mods(e)});});

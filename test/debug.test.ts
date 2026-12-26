@@ -17,6 +17,7 @@ import { debugPayload, SIM_IDS } from '../src/sims.ts';
 
 const CHROME = [process.env.CHROME_PATH, '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser',
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].filter((p): p is string => !!p && existsSync(p))[0];
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
 const NODES = [{ id: 'dev', caps: ['build'], max_parallel: 2 }, { id: 'qa1', caps: ['qa'], max_parallel: 1 }, { id: 'vm', caps: ['docker'], max_parallel: 1 }];
 
 /** Un hub avec une VM Docker, un vrai navigateur et l'application d'essai sur la branche feat/boutique. */
@@ -102,6 +103,7 @@ describe('mode debug: une session complète', { skip: !CHROME && 'pas de Chrome 
       await waitFor(() => V().items.find(i => i.id === err.id)?.explained, 30_000, 'expliquée par l\'assistant'); await waitFor(() => V().items.find(i => i.id === err.id)?.shot, 10_000, 'capture');
       const calls = () => stubCalls(t.sb).filter(c => c.args.some(a => a.includes('RELEVÉ')));
       const deny = (c: { args: string[] }) => c.args[c.args.indexOf('--disallowedTools') + 1]!.split(','); assert.ok(deny(calls()[0]!).includes('mcp__hubbrowser__browser_click')); assert.ok(deny(calls()[0]!).includes('Edit'));
+      const all = () => calls().every(c => deny(c).includes('mcp__hubbrowser__browser_resize')); assert.ok(all(), 'la taille suit la fenêtre de la personne');
       assert.ok(!calls()[0]!.args.includes('auto'), 'jamais en mode auto');
       // la même erreur: comptée, pas répétée
       await app.click('#promo'); await waitFor(() => V().items.find(i => i.id === err.id)!.count === 2, 10_000, 'comptée');
@@ -119,7 +121,7 @@ describe('mode debug: une session complète', { skip: !CHROME && 'pas de Chrome 
 
       // discussion: l'assistant peut agir, la personne reprend la main
       await waitFor(() => !V().turn, 30_000, 'assistant libre'); dbg.message(id, 'Clique pour moi\nSTUB tool mcp__hubbrowser__browser_click\nSTUB sleep 20');
-      await waitFor(() => V().turn?.acting, 20_000, 'l\'assistant contrôle l\'écran'); const last = calls()[calls().length - 1]!; assert.ok(!deny(last).includes('mcp__hubbrowser__browser_click')); assert.ok(last.args.includes('--resume'), 'même conversation');
+      await waitFor(() => V().turn?.acting, 20_000, 'l\'assistant contrôle l\'écran'); const last = calls()[calls().length - 1]!; assert.ok(all(), 'même quand il contrôle l\'écran'); assert.ok(!deny(last).includes('mcp__hubbrowser__browser_click')); assert.ok(last.args.includes('--resume'), 'même conversation');
       await waitFor(async () => JSON.parse((await t.hub.browsers.call(run, '/log?after=999999')).data.toString()).held, 5000, 'écran tenu');
       await t.hub.browsers.call(run, '/input', { t: 'take' }); await waitFor(() => !V().turn, 20_000, 'assistant arrêté'); assert.match(V().chat.at(-1)!.text, /La main est à toi/);
       dbg.message(id, 'Que tester ensuite ?'); await waitFor(() => V().chat.some(c => c.by === 'agent' && /Que tester ensuite/.test(c.text)), 30_000, 'réponse');
@@ -128,6 +130,10 @@ describe('mode debug: une session complète', { skip: !CHROME && 'pas de Chrome 
       // bugs → tâches, ignorer, ajouter le sien
       const r = dbg.createTask(err.id); assert.equal(r.created, true); assert.equal(dbg.createTask(err.id).created, false); const task = t.hub.tasks.get(r.task.id) as any;
       assert.match(task.description, /Comment le reproduire\n1\. /); assert.match(task.description, /Branche feat\/boutique/); assert.equal(t.hub.db.get<{ n: number }>('SELECT COUNT(*) n FROM task_files WHERE task_id=?', task.id)!.n, 1, 'capture jointe');
+      // images collées: gardées avec le bug, puis jointes à sa tâche (en premier: c'est la couverture)
+      const pic = t.hub.uploads.save(PNG, 'panier.png'); const withPic = dbg.addByUser(id, { title: 'Le total est coupé', images: [pic.id] }); assert.deepEqual(V().items.find(i => i.id === withPic.id)!.images.map(x => x.id), [pic.id]);
+      assert.ok(t.hub.db.get('SELECT 1 FROM upload_refs WHERE upload_id=? AND kind=? AND ref=?', pic.id, 'debug', withPic.id), 'gardée même sans tâche'); assert.throws(() => dbg.addByUser(id, { title: 'x', images: ['u_000000000000'] }), /image inconnue/);
+      const kt = t.hub.tasks.get(dbg.createTask(withPic.id).task.id) as any; assert.equal(kt.attachments[0].id, pic.id); assert.equal(kt.cover, `/api/uploads/${pic.id}`);
       const own = dbg.addByUser(id, { title: 'Le bouton est trop petit', text: 'Sur iPhone' }); dbg.ignore(own.id, true); assert.equal(V().items.find(i => i.id === own.id)!.state, 'ignored'); assert.throws(() => dbg.ignore(err.id, true), /déjà sa tâche/);
       assert.equal(t.hub.runs.list().some(x => x.purpose === 'debug'), false, 'les tours de l\'assistant ne noient pas les sessions');
 
@@ -185,16 +191,32 @@ services:
       await p.click('#dbg-env-add'); await p.fill('[data-key=env-n0]', 'COULEUR'); await p.fill('[data-key=env-v0]', 'bleu'); assert.equal(await p.getAttribute('[data-key=env-v0]', 'type'), 'password');
       await p.click('#dbg-start'); await p.waitForSelector('#dbg-frame', { timeout: 60_000 }); const id = await p.evaluate('window.__hub.dbg.id') as string; const run = t.hub.debug.row(id).app_run; app = await appPage(t, run);
       const fr = p.frameLocator('#dbg-frame'); await fr.locator('#scr').waitFor({ state: 'visible', timeout: 20_000 }); await fr.locator('body.dbg').waitFor();
+      // « Ordinateur »: l'application prend toute la zone libre, sans bande autour, et suit la fenêtre (jamais sous 1280 de large)
+      const view = () => app!.p.evaluate('[innerWidth, innerHeight]') as Promise<[number, number]>; const zone = async () => (await fr.locator('main').boundingBox())!; const near = (x: number, y: number) => Math.abs(x - y) <= 2;
+      const full = async (what: string) => {
+        await waitFor(async () => { const [w, h] = await view(); const z = await zone(); const k = Math.max(1, 1280 / z.width); return near(w, z.width * k) && near(h, z.height * k); }, 15_000, `${what}: la page a la taille de la zone`);
+        await waitFor(async () => { const i = (await fr.locator('#scr').boundingBox())!; const z = await zone(); return near(i.width, z.width) && near(i.height, z.height); }, 15_000, `${what}: l'image remplit la zone`);
+      };
+      await full('à l\'ouverture'); await p.setViewportSize({ width: 2200, height: 1200 }); await full('grande fenêtre'); assert.ok((await view())[0] > 1400); await p.setViewportSize({ width: 1440, height: 900 }); await full('fenêtre réduite');
       // un clic dans l'image du navigateur partagé arrive dans l'application
       const press = async (sel: string) => { await app!.p.locator(sel).scrollIntoViewIfNeeded(); const at = (await app!.p.locator(sel).boundingBox())!; const im = (await fr.locator('#scr').boundingBox())!; const k = im.width / ((await app!.p.evaluate('innerWidth')) as number); await p.mouse.click(im.x + (at.x + at.width / 2) * k, im.y + (at.y + at.height / 2) * k); };
       const vider = app.p.locator('#vider'); app.p.on('dialog', () => {}); await press('#vider'); await fr.locator('#dlg.on').waitFor({ timeout: 10_000 }); assert.equal(await fr.locator('#dt').textContent(), 'Vider le panier ?'); await fr.locator('#dy').click(); await waitFor(async () => (await vider.textContent()) === 'Panier vidé', 10_000, 'réponse à la boîte de dialogue'); await fr.locator('#dlg.on').waitFor({ state: 'hidden' });
       await press('#promo');
       await p.waitForSelector('#dbg-t-bugs .cnt', { timeout: 20_000 }); await p.click('#dbg-t-bugs'); await p.waitForSelector('.dbg-bug.k-found', { timeout: 40_000 });      // surveillance continue: défaut sans erreur technique
       const bug = p.locator('.dbg-bug.k-error').first(); await bug.locator('[data-key^="bo:"]').click(); await bug.locator('.more').waitFor(); await bug.locator('[data-key^="bt:"]').click(); await p.waitForSelector('.dbg-bug.s-task'); assert.equal(t.hub.tasks.list('demo').length, 1);
+      // Cmd+V dans « Bugs »: dans un champ, ou sans champ choisi; l'image suit jusqu'à la tâche
+      const paste = (sel: string) => p.evaluate(([s, b64]) => { const dt = new DataTransfer(); dt.items.add(new File([Uint8Array.from(atob(b64!), c => c.charCodeAt(0))], 'capture.png', { type: 'image/png' })); const el = document.querySelector(s!)!; if (s === 'body') (document.activeElement as HTMLElement | null)?.blur(); else (el as HTMLElement).focus(); el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); }, [sel, PNG.toString('base64')] as [string, string]);
+      assert.match((await p.getAttribute('#dbg-bx', 'placeholder'))!, /V pour coller une capture/); assert.equal(await p.getAttribute('#dbg-bt', 'placeholder'), 'Ajouter un bug ou une idée…');
+      await paste('#dbg-bt'); await paste('#dbg-bx'); await paste('body'); await p.waitForFunction(() => document.querySelectorAll('.dbg-add .ip-th.ok').length === 3); await p.locator('.dbg-add .ip-x').first().click(); assert.equal(await p.locator('.dbg-add .ip-th').count(), 2);
+      await p.fill('#dbg-bt', 'Le total est coupé'); await p.click('#dbg-add-task'); const mine = p.locator('.dbg-bug.k-user.s-task'); await mine.waitFor(); assert.equal(await mine.locator('.thumb').count(), 2); assert.equal(await p.locator('.dbg-add .ip-th').count(), 0, 'le formulaire est vidé');
+      const made = t.hub.tasks.list('demo').find(x => x.title === 'Le total est coupé')!; assert.ok((t.hub.tasks.get(made.id) as any).attachments.length >= 2);
       await p.click('#dbg-t-chat'); await p.fill('#dbg-ask', 'Bonjour'); await p.press('#dbg-ask', 'Enter'); await p.waitForSelector('.dbg-msg.user'); await p.locator('.dbg-msg.agent', { hasText: 'Bonjour' }).first().waitFor({ timeout: 40_000 });
       await p.click('#dbg-t-journal'); await p.waitForSelector('.dbg-log .l.me'); await p.click('[data-key="dev:ipad"]'); await p.waitForSelector('[data-key="dev:ipad"].on');
+      await waitFor(async () => (await view()).join() === '820,1180', 10_000, 'taille iPad'); await p.setViewportSize({ width: 1500, height: 940 }); await sleep(600); assert.equal((await view()).join(), '820,1180', 'l\'iPad garde sa taille');
+      await waitFor(async () => { const i = (await fr.locator('#scr').boundingBox())!; const z = await zone(); return near(i.height, z.height) && i.width < z.width; }, 10_000, 'iPad entier dans la zone');
+      await p.click('[data-key="dev:desktop"]'); await p.waitForSelector('[data-key="dev:desktop"].on'); await full('retour à l\'ordinateur');
       // 2e fenêtre: le panneau seul; la page garde le navigateur, et le panneau revient quand elle se ferme
-      const [w] = await Promise.all([p.waitForEvent('popup'), p.click('#dbg-win')]); await w.waitForSelector('#dbg-t-bugs'); await w.click('#dbg-t-bugs'); await w.waitForSelector('.dbg-bug'); assert.equal(await w.locator('#side').isVisible(), false); assert.equal(await p.locator('#dbg-panel').isVisible(), false);
+      const [w] = await Promise.all([p.waitForEvent('popup'), p.click('#dbg-win')]); await w.waitForSelector('#dbg-t-bugs'); await w.click('#dbg-t-bugs'); await w.waitForSelector('.dbg-bug'); assert.equal(await w.locator('#side').isVisible(), false); assert.equal(await p.locator('#dbg-panel').isVisible(), false); await full('panneau détaché');
       await w.fill('#dbg-bt', 'Ajouté depuis la 2e fenêtre'); await w.click('#dbg-add'); await w.waitForSelector('.dbg-bug.k-user'); await w.close(); await p.waitForSelector('#dbg-panel', { state: 'visible' }); assert.ok(await p.locator('#dbg-frame').isVisible());
       await p.click('#dbg-stop'); await p.click('#modal .danger'); await p.waitForSelector('#dbg-back:visible', { timeout: 20_000 }); assert.deepEqual(errs, []);
     } finally { DEBUG_LIMITS.watchEveryMs = every; await app?.b.close().catch(() => {}); await b.close(); srv.closeAllConnections(); srv.close(); await sleep(200); await t.close(); }

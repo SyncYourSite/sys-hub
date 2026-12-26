@@ -286,7 +286,7 @@ export const pendingImages = (key) => ((S.pics || {})[key] || { list: [] }).list
  *  { max, onChange(items), key (garde les images si le panneau est redessiné), compact (bouton icône seule),
  *    refuse() → pourquoi ce champ ne prend pas d'images en ce moment (null: il en prend): collées, déposées ou choisies, elles
  *    sont alors refusées en le disant, sans rien envoyer ni garder }
- *  → { el, btn, strip, bind(textarea), add(files), ids(), items(), clear(ids?), busy(), failed(), refused(), settled() } */
+ *  → { el, btn, strip, bind(textarea), add(files), paste(event), ids(), items(), clear(ids?), busy(), failed(), refused(), settled() } */
 export function imagePicker({ max = IMG.max, onChange, key = null, compact = false, refuse = null } = {}) {
   const pics = (S.pics ||= {});
   const store = key ? (pics[key] ||= { list: [], subs: new Set() }) : { list: [], subs: new Set() };
@@ -373,23 +373,24 @@ export function imagePicker({ max = IMG.max, onChange, key = null, compact = fal
     if (on === 'over') { e.dataTransfer.dropEffect = 'copy'; if (lit) { el.classList.add('ip-over'); if (bound) bound.classList.add('ip-over'); } return; }
     el.classList.remove('ip-over'); if (bound) bound.classList.remove('ip-over'); if (on === 'drop') add([...e.dataTransfer.files]); };
   for (const [ev, on] of [['dragover', 'over'], ['dragleave', 'leave'], ['drop', 'drop']]) el.addEventListener(ev, drop(on));
-  const pk = { el, btn, strip, add, ids: () => ok().map((x) => x.id), items, clear, busy, settled,
+  function paste(e) {
+    const dt = e.clipboardData; if (!dt) return;
+    let files = [...(dt.files || [])];
+    if (!files.length && dt.items) files = [...dt.items].filter((x) => x.kind === 'file').map((x) => x.getAsFile()).filter(Boolean);
+    const imgs = files.filter((f) => imgType(f) || /^image\//.test(f.type));
+    if (!imgs.length) return;                                  // du texte: collé normalement
+    const text = (dt.getData('text/plain') || '').trim();
+    if (text && !justRef(text)) return;                          // texte avec son aperçu en image (Word, Excel…): le texte gagne
+    e.preventDefault(); add(imgs);
+  }
+  const pk = { el, btn, strip, add, paste, ids: () => ok().map((x) => x.id), items, clear, busy, settled,
     failed: () => list.filter((x) => x.state === 'err').length,
     /** Celles des images en échec que réessayer ne fera pas passer (type, taille): à retirer. */
     refused: () => list.filter((x) => x.state === 'err' && x.permanent).length,
     /** Coller (images seulement: un texte se colle normalement) et déposer des images sur ce champ. */
     bind(ta) {
       if (!ta) return pk; bound = ta;
-      ta.addEventListener('paste', (e) => {
-        const dt = e.clipboardData; if (!dt) return;
-        let files = [...(dt.files || [])];
-        if (!files.length && dt.items) files = [...dt.items].filter((x) => x.kind === 'file').map((x) => x.getAsFile()).filter(Boolean);
-        const imgs = files.filter((f) => imgType(f) || /^image\//.test(f.type));
-        if (!imgs.length) return;                                  // du texte: collé normalement
-        const text = (dt.getData('text/plain') || '').trim();
-        if (text && !justRef(text)) return;                          // texte avec son aperçu en image (Word, Excel…): le texte gagne
-        e.preventDefault(); add(imgs);
-      });
+      ta.addEventListener('paste', paste);
       for (const [ev, on] of [['dragover', 'over'], ['dragleave', 'leave'], ['drop', 'drop']]) ta.addEventListener(ev, drop(on));
       if (!/\+V pour coller/.test(ta.placeholder || '')) ta.placeholder = `${ta.placeholder ? `${ta.placeholder} ` : ''}${pasteHint()}`;
       return pk;

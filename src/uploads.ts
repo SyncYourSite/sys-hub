@@ -1,7 +1,7 @@
 // Images envoyées par l'humain (coller, glisser, joindre): commentaires des tâches, décision de relecture, réponse ou message
 // à un agent, pièces jointes d'une tâche. Un fichier <data>/uploads/<id>.<ext> et une ligne de la table uploads.
 // Images seulement: PNG, JPEG, GIF, WEBP, reconnues à leurs premiers octets (jamais au type annoncé ni au nom); pas de SVG
-// (c'est du code). 5 Mo au plus. Une image reste tant que quelque chose la cite (upload_refs: commentaire, porte, run;
+// (c'est du code). 5 Mo au plus. Une image reste tant que quelque chose la cite (upload_refs: commentaire, porte, run, bug;
 // task_attachments); une image que plus rien ne cite part après 24 h (sweep, appelé par le hub toutes les heures).
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -21,7 +21,7 @@ export const ATTACH_NAME = /^[0-9]{1,2}-[a-z0-9]{4,16}\.(png|jpg|gif|webp)$/;
 export type ImageType = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
 const EXT: Record<ImageType, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
 export const IMAGE_TYPES = Object.keys(EXT) as ImageType[];
-export type RefKind = 'comment' | 'gate' | 'run';
+export type RefKind = 'comment' | 'gate' | 'run' | 'debug';
 /** Message fait seulement d'images: l'agent reçoit cette consigne avec elles. */
 export const IMAGES_ONLY = 'Regarde les images jointes.';
 

@@ -210,15 +210,16 @@ forced command carries the orders, and a single journal records everything.
   application can simulate them with `DEV_SIMULATION`). Every message it "sends" can be read in the *Messages* tab, and its
   links open in the test browser. To try a real test account, switch a service to *Réel* and add your ENV variables: they
   stay on the hub, which never shows them again and refuses production keys (`live_…`).
-- **A browser shared with an assistant**: it is shown in the hub, in desktop, iPad or iPhone size. The assistant sees the
-  same page as you. Ask it what to test, or to do it for you: it takes control of the screen, and *Reprendre la main* stops
-  it at once.
+- **A browser shared with an assistant**: it is shown in the hub, in desktop, iPad or iPhone size. In desktop size it
+  fills the free space and follows your window. The assistant sees the same page as you. Ask it what to test, or to do it
+  for you: it takes control of the screen, and *Reprendre la main* stops it at once.
 - **Everything is watched**: the hub records JavaScript errors, failed or slow requests, container errors and your actions
   (never what you type). Claude explains each problem, and also looks at the screen to spot what raises no error, such as a
   wrong price. *En continu* uses the most Claude usage; pick *À chaque erreur* (on each error) or *Sur demande* (on request)
   to save it.
 - **A bug list on the side**: each problem arrives with its screenshot and the steps to reproduce it. Turn it into a task in
-  one click, ignore it, or add your own. *2e fenêtre* moves this panel to another screen.
+  one click, ignore it, or add your own, with screenshots pasted with Cmd+V: they follow the task. *2e fenêtre* moves this
+  panel to another screen.
 - The session stops when you click *Arrêter*, or by itself after 45 minutes with nobody there. The project needs a *Test &
   Host* Docker VM.
 

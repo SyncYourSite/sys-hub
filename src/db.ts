@@ -92,7 +92,7 @@ CREATE TABLE IF NOT EXISTS task_files(
   id TEXT PRIMARY KEY, task_id TEXT NOT NULL, name TEXT, mime TEXT, path TEXT, created_at INT);
 CREATE INDEX IF NOT EXISTS task_files_task ON task_files(task_id);
 -- images envoyées par l'humain (<data>/uploads/<id>.<ext>); gardées tant que quelque chose les cite: upload_refs
--- (comment, gate, run) ou task_attachments; les autres partent après 24 h
+-- (comment, gate, run, debug) ou task_attachments; les autres partent après 24 h
 CREATE TABLE IF NOT EXISTS uploads(
   id TEXT PRIMARY KEY, mime TEXT NOT NULL, size INT NOT NULL, sha256 TEXT NOT NULL, name TEXT, created_at INT NOT NULL);
 CREATE INDEX IF NOT EXISTS uploads_sha ON uploads(sha256);

@@ -1,7 +1,8 @@
 // Page « Mode debug »: l'application complète d'une branche dans un navigateur partagé avec l'assistant, et à côté (ou dans une
 // 2e fenêtre) le panneau: discussion, bugs à transformer en tâches, messages envoyés aux simulateurs, journaux.
 // Le cadre du navigateur n'est construit qu'une fois par session: les mises à jour ne touchent qu'au reste.
-import { S, $, h, fill, api, toast, ago, clock, confirmDialog, draft, emptyState, imagePicker, labelFor, typing } from './core.js';
+import { S, $, h, fill, api, toast, ago, clock, confirmDialog, draft, emptyState, imagePicker, labelFor, thumbs, typing } from './core.js';
+import { imagesReady } from './blocks.js';
 import { icon } from './flow.js';
 import { buildLog } from './buildlog.js';
 import { shotButton } from './observer.js';
@@ -218,11 +219,16 @@ function rich(text) {
 }
 
 // bugs: proposés par l'assistant ou le hub, ajoutés par toi; chacun devient une tâche si tu le décides
+// Cmd+V dans l'onglet « Bugs » sans champ choisi: la capture va au bug en cours d'écriture
+let bugPics = null;
+document.addEventListener('paste', (e) => { const f = $('#dbg-bx'); if (bugPics && f && f.offsetParent && !e.defaultPrevented && !(e.target.closest && e.target.closest('input, textarea, [contenteditable]'))) bugPics.paste(e); });
 function bugShell(v) {
-  const id = v.id; const t = draft(`dbgt:${id}`, h('input', { id: 'dbg-bt', maxlength: '200', placeholder: 'Ajouter un bug ou une idée…', 'aria-label': 'Titre du bug' })); const x = draft(`dbgx:${id}`, h('textarea', { id: 'dbg-bx', rows: '2', placeholder: 'Détails (facultatif)', 'aria-label': 'Détails' }));
-  const add = async (task) => { if (!t.value.trim()) { t.focus(); toast('Écris d\'abord un titre.'); return; }
-    if (await tryDo(async () => { const r = await post(`/api/debug/${id}/items`, { title: t.value, text: x.value }); if (task) { const k = await post(`/api/debug/items/${r.id}/task`); toast(`Tâche ${k.task.key} créée.`); } })) { t.value = x.value = ''; S.drafts[`dbgt:${id}`] = S.drafts[`dbgx:${id}`] = ''; t.focus(); void pull(); } };
-  return [h('form', { class: 'dbg-add', onsubmit: (e) => { e.preventDefault(); void add(true); } }, t, x, h('div', { class: 'dbg-in' }, h('button', { class: 'primary sm', type: 'submit', id: 'dbg-add-task' }, icon('plus', 'xs'), 'Créer la tâche'), h('button', { class: 'sm', type: 'button', id: 'dbg-add', onclick: () => add(false), text: 'Noter seulement' }))), h('div', { class: 'dbg-list', id: 'dbg-bugs' })];
+  const id = v.id; let sending = false; const t = draft(`dbgt:${id}`, h('input', { id: 'dbg-bt', maxlength: '200', placeholder: 'Ajouter un bug ou une idée…', 'aria-label': 'Titre du bug' })); const x = draft(`dbgx:${id}`, h('textarea', { id: 'dbg-bx', rows: '2', placeholder: 'Détails, si besoin', 'aria-label': 'Détails' }));
+  const hint = t.placeholder; const pk = bugPics = imagePicker({ key: `dbgb:${id}`, compact: true }).bind(t).bind(x); t.placeholder = hint;      // l'aide « Cmd+V » une seule fois, sous le titre
+  const add = async (task) => { if (sending) return; if (!t.value.trim()) { t.focus(); toast('Écris d\'abord un titre.'); return; } sending = true; try { if (await imagesReady(pk)) await save(task, pk.ids()); } finally { sending = false; } };
+  const save = async (task, images) => {
+    if (await tryDo(async () => { const r = await post(`/api/debug/${id}/items`, { title: t.value, text: x.value, images }); pk.clear(images); if (task) { const k = await post(`/api/debug/items/${r.id}/task`); toast(`Tâche ${k.task.key} créée.`); } })) { t.value = x.value = ''; S.drafts[`dbgt:${id}`] = S.drafts[`dbgx:${id}`] = ''; t.focus(); void pull(); } };
+  return [h('form', { class: 'dbg-add', onsubmit: (e) => { e.preventDefault(); void add(true); } }, t, x, pk.el, h('div', { class: 'dbg-in' }, h('button', { class: 'primary sm', type: 'submit', id: 'dbg-add-task' }, icon('plus', 'xs'), 'Créer la tâche'), h('button', { class: 'sm', type: 'button', id: 'dbg-add', onclick: () => add(false), text: 'Noter seulement' }), h('span', { class: 'grow' }), pk.btn)), h('div', { class: 'dbg-list', id: 'dbg-bugs' })];
 }
 const act = (path, ok) => tryDo(async () => { const r = await post(path); toast(ok(r)); await pull(); });
 function bug(i) {
@@ -230,10 +236,11 @@ function bug(i) {
   return h('li', { class: `dbg-bug k-${i.kind} s-${i.state}`, 'data-bug': i.id }, h('div', { class: 'top' }, h('span', { class: 'ic', title: i.label }, icon(KIND[i.kind] || 'flag', 'xs')),
     h('div', { class: 'm' }, h('div', { class: 'k' }, i.label, i.severity === 'high' ? h('span', { class: 'bdg bad', text: 'important' }) : null, i.explained && i.by === 'hub' ? h('span', { class: 'bdg', text: 'expliqué' }) : null), h('div', { class: 't', text: i.title }),
       h('div', { class: 'meta', text: [i.url ? `page ${i.url}` : '', i.count > 1 ? `vu ${i.count} fois` : '', `il y a ${ago(i.at)}`, i.why].filter(Boolean).join(' · ') })), i.shot ? shotButton(i.shot, `Voir la capture : ${i.title}`) : null),
+  i.images?.length ? thumbs(i.images, { size: 52 }) : null,
   open ? h('div', { class: 'more' }, rows.map(([k, t]) => [h('h4', { text: k }), h('p', { class: k === 'Constaté' || k === 'Où' ? 'mono' : '', text: t })]), i.steps.length ? [h('h4', { text: i.explained || i.by !== 'hub' ? 'Pour le reproduire' : 'Avant que ça arrive' }), h('ol', {}, i.steps.map((s) => h('li', { text: s })))] : null) : null,
   h('div', { class: 'acts' }, i.task ? h('button', { class: 'sm', 'data-key': `bt:${i.id}`, onclick: () => { if (PANEL) toast(`${i.task.key} : ouvre-la depuis la page Tâches.`); else S.hooks.openDrawer({ type: 'task', id: i.task.id }); } }, icon('task', 'xs'), `Voir ${i.task.key}`)
     : i.state === 'ignored' ? h('button', { class: 'sm ghost', 'data-key': `bi:${i.id}`, onclick: () => act(`/api/debug/items/${i.id}/restore`, () => 'Bug remis dans la liste.'), text: 'Remettre' })
-    : [h('button', { class: 'sm primary', 'data-key': `bt:${i.id}`, onclick: () => act(`/api/debug/items/${i.id}/task`, (r) => `Tâche ${r.task.key} créée${i.shot ? ' avec sa capture' : ''}.`) }, icon('plus', 'xs'), 'Créer la tâche'), h('button', { class: 'sm ghost', 'data-key': `bi:${i.id}`, onclick: () => act(`/api/debug/items/${i.id}/ignore`, () => 'Bug ignoré.'), text: 'Ignorer' })],
+    : [h('button', { class: 'sm primary', 'data-key': `bt:${i.id}`, onclick: () => act(`/api/debug/items/${i.id}/task`, (r) => `Tâche ${r.task.key} créée${i.images?.length ? ' avec ses images' : i.shot ? ' avec sa capture' : ''}.`) }, icon('plus', 'xs'), 'Créer la tâche'), h('button', { class: 'sm ghost', 'data-key': `bi:${i.id}`, onclick: () => act(`/api/debug/items/${i.id}/ignore`, () => 'Bug ignoré.'), text: 'Ignorer' })],
   h('span', { class: 'grow' }), rows.length || i.steps.length ? h('button', { class: 'sm ghost', 'data-key': `bo:${i.id}`, 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) d.open.delete(i.id); else d.open.add(i.id); draw(); }, text: open ? 'Moins' : 'Détails' }) : null));
 }
 function drawBugs(v) {
