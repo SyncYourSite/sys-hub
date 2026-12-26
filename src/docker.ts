@@ -17,6 +17,7 @@ interface Opts { db: Db; transport: Transport; nodes: () => NodeConf[]; data: st
   /** installe le client docker + compose sur une machine de dev (clé d'admin, par l'assistant d'installation) */
   installClient?: (id: string) => Promise<unknown>;
   /** direct: un conteneur a changé (event) ou nouvelle série de mesures (stats), pour l'interface */
+  refresh?: (id: string) => Promise<unknown>;
   onLive?: (host: string, data: { event?: LiveEvent; stats?: LiveStat[] }) => void;
   /** le flux en direct s'arrête quand plus personne ne regarde depuis ce délai (défaut 60 s) */
   watchIdleMs?: number }
@@ -48,13 +49,24 @@ export class DockerHosts {
   }
   private json(out: string) { try { return JSON.parse(lastLine(out)); } catch { throw new Error('réponse illisible de la machine'); } }
 
-  /** La VM Docker où les agents d'une machine lancent leurs conteneurs. Accès donné avant que le hub le note: la 1re VM.
-   *  undefined: aucune, ou celle qui était notée n'est plus dans le hub. */
+  /** La VM Docker où les agents d'une machine lancent leurs conteneurs. Rien de noté (scripts trop anciens pour le dire): la
+   *  1re VM. undefined: la machine n'a pas d'accès (noté « »), ou sa VM n'est plus dans le hub. */
   vmOf(devId: string): NodeConf | undefined {
     const id = this.noted(devId); const hs = this.hosts();
-    return id ? hs.find(h => h.id === id) : hs[0];
+    return id === null ? hs[0] : hs.find(h => h.id === id);
+  }
+  /** La machine a dit qu'elle n'a accès à aucune VM Docker. */
+  without(devId: string): boolean { return this.noted(devId) === ''; }
+  /** Après chaque contrôle de santé: ce que la machine dit de son accès fait foi (health.sh: docker_addr). */
+  onHealth(devId: string, h: Record<string, unknown> | null): void {
+    const addr = h?.docker_addr; if (typeof addr !== 'string' || !this.hosts().length) return;
+    if (!addr) return this.note(devId, '');
+    const same = this.hosts().filter(x => x.host === addr); const cur = this.noted(devId); const vm = same.find(x => x.id === cur) ?? same[0];
+    if (vm) this.note(devId, vm.id);
   }
   private noted(devId: string) { return this.o.db.get<{ docker_vm: string | null }>('SELECT docker_vm FROM nodes WHERE id=?', devId)?.docker_vm ?? null; }
+  /** Accès changé: un contrôle de santé parti avant dirait l'ancien, celui-ci le remplace. */
+  private recheck(id: string) { void this.o.refresh?.(id).catch(() => { /* le prochain contrôle le dira */ }); }
   private note(devId: string, vm: string | null) {
     if (this.noted(devId) !== vm) this.o.db.run('INSERT INTO nodes(id,docker_vm) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET docker_vm=excluded.docker_vm', devId, vm);
   }
@@ -253,7 +265,7 @@ export class DockerHosts {
   /** Ce que la machine dit de son accès, avec la VM que c'est (vm: son nom dans le hub, retrouvé par son adresse). */
   async clientStatus(devId: string) {
     const st = this.json(await this.exec(this.node(devId), 'docker-client-status'));
-    if (!st.configured) return { ...st, vm: null };
+    if (!st.configured) { this.note(devId, ''); return { ...st, vm: null }; }
     const same = this.hosts().filter(h => h.host && h.host === st.host); const cur = this.noted(devId);
     const vm = same.find(h => h.id === cur) ?? same[0];
     if (vm) this.note(devId, vm.id);                                   // la machine fait foi (accès donné avant cette note)
@@ -283,7 +295,7 @@ export class DockerHosts {
     if (!/^ssh-ed25519 [A-Za-z0-9+/=]{40,100}( \S{1,64})?$/.test(pub)) throw new Error('clé publique de la machine illisible');
     await this.exec(h, 'docker-allow', pub + '\n');
     await this.exec(dev, 'docker-client-config', JSON.stringify({ host: h.host, port: h.ssh_port ?? 22, user: h.user ?? 'agent', known_hosts: known }));
-    this.note(dev.id, h.id);
+    this.note(dev.id, h.id); this.recheck(dev.id);
     this.o.log(`accès à la VM Docker ${h.id} donné à ${dev.id} (clé réduite à docker)`);
     if (moves) {
       try { await this.exec(old!, 'docker-revoke', pub + '\n'); this.o.log(`accès à la VM Docker ${old!.id} retiré à ${dev.id} (passé sur ${h.id})`); }
@@ -297,7 +309,7 @@ export class DockerHosts {
     const pub = lastLine(await this.exec(dev, 'docker-client-key'));
     if (h) await this.exec(h, 'docker-revoke', pub + '\n');
     await this.exec(dev, 'docker-client-remove');
-    this.note(dev.id, null);
+    this.note(dev.id, ''); this.recheck(dev.id);
     this.o.log(`accès à la VM Docker retiré à ${dev.id}`); this.o.onChange?.();
     return { ok: true };
   }

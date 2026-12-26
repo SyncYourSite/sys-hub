@@ -78,6 +78,9 @@ fi
 sv=$(head -c 12 "$HUB/VERSION" 2>/dev/null || true); [[ "$sv" =~ ^[0-9a-f]{12}$ ]] || sv=''
 upd=true; [[ -e "$HUB/no-update" ]] && upd=false
 
+# accès à une VM Docker (docker-client.sh): l'adresse de cette VM, vide si cette machine ne peut pas y lancer de conteneurs
+dkr=''; command -v docker >/dev/null 2>&1 && grep -qsx 'DOCKER_HOST=ssh://syshub-docker' "$HUB/docker/env" && dkr=$(sed -n 's/^HUB_DOCKER_ADDR=\([A-Za-z0-9.-]\{1,253\}\)$/\1/p' "$HUB/docker/env" | head -1)
+
 login=unknown
 if [[ "$mode" == deep ]]; then
   if to 90 claude -p "réponds ok" --output-format json >/dev/null 2>&1; then login=ok; else login=ko; fi
@@ -87,8 +90,8 @@ jq -nc --arg claude "$ver" --arg jq "${jqv:-absent}" --arg git "${gitv:-absent}"
   --arg disk "${disk:-0}" --arg load "${load:-0}" --arg brains "$brains" --arg login "$login" \
   --arg mcp "$mcp_hash" --arg nodev "$node_v" --argjson repos "$repos" --argjson bases "$bases" \
   --arg npmv "$npm_v" --arg os "$os" --arg arch "$arch" --arg virt "$virt" --arg hostv "$hostv" --argjson wtl "$wt_list" --argjson auth "$auth" --arg gid "${gid:0:200}" --arg cpus "${cpus:-0}" --arg mem "$mem" --arg wts "${wts:-0}" --argjson automode "$auto" --arg sv "$sv" --argjson upd "$upd" \
-  --arg phpv "$php_v" --arg compv "$comp_v" --argjson stacks "$stacks" --argjson phpw "$php_want" \
+  --arg phpv "$php_v" --arg compv "$comp_v" --argjson stacks "$stacks" --argjson phpw "$php_want" --arg dkr "$dkr" \
   '{claude_version:$claude, jq:$jq, git:$git, disk_free_gb:($disk|tonumber), load:($load|tonumber? // 0),
     brains_commit:$brains, claude_login:$login, mcp_hash:$mcp, node:$nodev, repos:$repos, bases:$bases,
     npm:$npmv, os:$os, arch:$arch, virt:$virt, host:$hostv, cpus:($cpus|tonumber? // 0), mem_gb:($mem|tonumber? // 0), workspaces:($wts|tonumber? // 0), wt_ids:$wtl, claude_auth:$auth, git_ident:$gid, auto_mode:$automode, scripts:$sv, self_update:$upd,
-    php:$phpv, composer:$compv, stacks:$stacks, php_want:$phpw}'
+    php:$phpv, composer:$compv, stacks:$stacks, php_want:$phpw, docker_addr:$dkr}'

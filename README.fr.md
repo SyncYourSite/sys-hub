@@ -329,6 +329,8 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 - La page *Infrastructure* montre en direct les conteneurs de la VM, par workflow : ils apparaissent et disparaissent quand les agents les lancent ou les arrêtent, avec le processeur et la mémoire chaque seconde, et les derniers changements. Elle montre aussi le journal du nettoyage, et permet de donner ou de retirer l'accès de chaque machine (le hub installe le client docker s'il manque).
   Le client docker s'installe avec sudo : coche plutôt « Donner l'accès à la VM Docker » dans l'installation de la machine,
   et le mot de passe admin que tu y donnes sert une seule fois, pour l'installation et pour l'accès.
+- Chaque machine dit si elle peut utiliser une VM Docker : une relecture ou une session de debug part sur la première machine
+  du projet qui le peut, une seule machine avec l'accès suffit donc. Une application PHP n'est jamais servie sans conteneur.
 - Plusieurs VM Docker : chaque machine d'agents en utilise une, choisie dans *Infrastructure* (ses conteneurs de test, son navigateur
   de test et les applications des relectures y tournent). Pour lancer les conteneurs des tests sur une machine de test et garder un autre
   serveur pour l'hébergement : ajoute la machine de test une seconde fois, même adresse, autre utilisateur (`agentdocker`), avec la seule

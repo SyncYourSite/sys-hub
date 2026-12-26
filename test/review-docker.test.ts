@@ -68,6 +68,11 @@ describe('relecture: où lancer l\'application (réglages du projet)', () => {
     assert.deepEqual(reviewTarget(only('vm1'), nodes, on({ qa1: 'vm2', dev1: 'vm1' })), { host: 'vm1', node: 'dev1', app: 'site' }, 'la machine de dev, qui la joint');
     assert.equal(reviewTarget(only('vm1'), nodes, on({ qa1: 'vm2', dev1: 'vm2' })), 'no-access');
     assert.equal(reviewTarget(only('vm1'), nodes, on({})), 'no-access', 'leur VM n\'est plus dans le hub');
+    // qa1 dit qu'elle n'a pas Docker: la machine suivante; aucune ne l'a: sans conteneur, comme avant
+    const none = (...ids: string[]) => (id: string) => ids.includes(id);
+    assert.deepEqual(reviewTarget(only('vm1', 'vm2'), nodes, on({ dev1: 'vm2' }), none('qa1')), { host: 'vm2', node: 'dev1', app: 'app' });
+    assert.deepEqual(reviewTarget(only('vm1'), nodes, on({}), none('qa1', 'dev1')), { host: 'vm1', node: 'qa1', app: 'app' });
+    assert.equal(reviewTarget(only('vm1'), nodes, on({ qa1: 'vm2', dev1: 'vm2' }), none()), 'no-access');
   });
   it('validation: preview: false (aucune application) et true (par défaut) acceptés; autre chose refusé', () => {
     const y = (pv: unknown) => validatePipeline({ name: 'p', repo: 'demo', steps: [{ id: 'task', type: 'input' }, { id: 'r', type: 'gate', preview: pv }], edges: [{ from: 'task', to: 'r' }] }, { scripts: new Set(['preview']) }).errors;
@@ -77,6 +82,19 @@ describe('relecture: où lancer l\'application (réglages du projet)', () => {
 });
 
 describe('relecture: l\'application de la branche tourne sur la VM Docker du projet, avec son lien', () => {
+  it('la 1re machine de test n\'a pas Docker (elle le dit elle-même): la relecture part sur la suivante, qui l\'a', async () => {
+    const t = makeHub({ github: true, nodes: [...NODES, { id: 'qa2', caps: ['qa'], max_parallel: 2 }] });
+    try {
+      teamYml(t, 'test: { servers: [qa1, qa2] }\nhosts: [{ node: vm, mode: test-host }]\n');
+      const bin = join(t.sb.root, 'nodes', 'qa2', 'hub'); assert.ok(existsSync(join(bin, 'bin')), 'qa2 est installée'); grantDocker(t, 'qa2');
+      await Promise.all(['qa1', 'qa2'].map(id => t.hub.runs.health(id)));
+      assert.ok(t.hub.docker.without('qa1')); assert.equal(t.hub.docker.vmOf('qa1'), undefined); assert.equal(t.hub.docker.vmOf('qa2')?.id, 'vm');
+      const pr = await t.hub.engine.start(flow(), 'Deux machines de test'); const g = await gateOf(t, pr);
+      assert.equal(t.hub.runs.get(g.preview_run!)!.node_id, 'qa2');
+      const info = await waitFor(() => { const i = t.hub.previews.info(g.id); return i?.state === 'ready' && i; }, 60_000, 'application prête'); assert.equal(info.where, 'docker');
+      await t.hub.engine.decideGate(g.id, 'ok', '');
+    } finally { await t.close(); }
+  });
   it('porte sans preview: conteneur lancé par la machine de test sur la VM, lien prêt quand l\'application répond, relais par docker-http, supprimé après la décision', async () => {
     const t = makeHub({ github: true, nodes: NODES });
     try {

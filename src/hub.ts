@@ -178,7 +178,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
       const r = await memory.setKnowledge(repo, text, why); bus.emit('push', { type: 'project', data: repo }); return r;
     },
     // relecture: l'application de la branche sur le serveur « Test et hébergement » du projet (réglages du projet)
-    previewTarget: repo => { const c = confIf(repo); return c ? reviewTarget(c, nodes, id => docker.vmOf(id)?.id) : 'no-host'; },
+    previewTarget: repo => { const c = confIf(repo); return c ? reviewTarget(c, nodes, id => docker.vmOf(id)?.id, id => docker.without(id)) : 'no-host'; },
     dockerVmOf: id => docker.vmOf(id)?.id,
     baseOf: (project, repo) => PROJECT_RE.test(project) ? baseFor(project, repo) : null,
     // l'application laissée en marche par le test (previews créé plus bas, appelé seulement après)
@@ -354,7 +354,8 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   const taskDel = new TaskRemoval({ db, tasks, engine, runs, git, confOf, projects: () => { try { return readdirSync(join(cfg.brains, 'projects')).filter(d => PROJECT_RE.test(d)); } catch { return []; } }, log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'tasks', text }); } });
   const docker = new DockerHosts({ db, transport, nodes: () => nodes, data: cfg.data,
     log: (text, level) => { logs.add({ source: 'hub', node: null, level: level ?? 'info', kind: 'docker', text }); }, onChange: () => bus.emit('push', { type: 'docker', data: null }),
-    installClient: id => setup.dockerClient(id), onLive: (host, data) => bus.emit('push', { type: 'docker-live', data: { host, ...data } }) });
+    installClient: id => setup.dockerClient(id), refresh: id => runs.health(id), onLive: (host, data) => bus.emit('push', { type: 'docker-live', data: { host, ...data } }) });
+  runs.on('node:health', (id: string) => docker.onHealth(id, lastHealth(id)));
   setup.grantDocker = id => docker.grant(id);     // option « accès à la VM Docker » de l'installation d'une machine
   const browsers = new Browsers({ db, transport, relays, nodes: () => nodes, vmOf: id => docker.vmOf(id), log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'docker', text }); } });
   runs.on('run:finished', (r: RunRow) => browsers.release(r.id));    // navigateur de test arrêté quand plus rien ne s'en sert

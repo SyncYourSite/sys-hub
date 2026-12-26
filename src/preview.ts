@@ -51,8 +51,10 @@ export interface PreviewInfo {
 /** Où lancer l'application d'une relecture, d'après les réglages du projet: la VM Docker « Test et hébergement » (de préférence
  *  celle de la 1re application hébergée), la machine qui a le code et qui lance le conteneur (1er serveur de TEST, sinon de DEV),
  *  le nom de l'application (1re application de cette VM, sinon « app »). Sinon ce qui manque.
- *  vmOf: la VM Docker d'une machine (elle n'en joint qu'une). Donné: la 1re machine dont la VM est une de celles du projet. */
-export function reviewTarget(conf: ProjectConf, nodes: NodeConf[], vmOf?: (node: string) => string | undefined): { host: string; node: string; app: string } | 'no-host' | 'no-node' | 'no-access' {
+ *  vmOf: la VM Docker d'une machine (elle n'en joint qu'une). Donné: la 1re machine dont la VM est une de celles du projet.
+ *  without: machine sans accès à Docker. Donné, et aucune machine du projet n'y a accès: la 1re d'entre elles, qui lance
+ *  l'application sans conteneur (ou dit pourquoi elle ne peut pas). */
+export function reviewTarget(conf: ProjectConf, nodes: NodeConf[], vmOf?: (node: string) => string | undefined, without?: (node: string) => boolean): { host: string; node: string; app: string } | 'no-host' | 'no-node' | 'no-access' {
   const byId = (id: string) => nodes.find(n => n.id === id);
   const vms = conf.hosts.filter(h => h.mode === 'test-host' && byId(h.node)?.caps.includes('docker')).map(h => h.node);
   const best = conf.apps.map(a => a.server).find(s => vms.includes(s)) ?? vms[0];
@@ -62,7 +64,7 @@ export function reviewTarget(conf: ProjectConf, nodes: NodeConf[], vmOf?: (node:
   if (!machines.length) return 'no-node';
   const reach = (id: string) => vmOf ? vmOf(id) : best;
   const node = machines.find(id => vms.includes(reach(id) ?? ''));
-  if (!node) return 'no-access';
+  if (!node) { const bare = without && machines.find(without); return bare ? { host: best, node: bare, app: 'app' } : 'no-access'; }
   const host = reach(node)!;
   const app = conf.apps.find(a => a.server === host && /^[a-z0-9][a-z0-9_-]{0,39}$/.test(a.name))?.name ?? 'app';
   return { host, node, app };

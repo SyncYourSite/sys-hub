@@ -554,6 +554,11 @@ if [[ $mode == docker ]]; then
 fi
 
 # ───────────── sur cette machine (127.0.0.1) ─────────────
+# PHP a besoin de sa version, de ses extensions et de sa base: sans conteneur, « site statique » montrerait ses fichiers
+if [[ "$pkg" != demo ]] && (( PHPLIB == 2 )) && lv_here && [[ $LV_KIND == laravel || -z "$pkg" ]]; then
+  [[ -n "$why" ]] || why="ce workflow ne passe pas par la VM Docker"
+  x=PHP; [[ $LV_KIND == laravel ]] && x=Laravel; fail "une application $x se lance dans des conteneurs, et $why"
+fi
 if [[ -n "$why" ]]; then                                   # relecture sans conteneur: la raison s'affiche dès le démarrage
   say "Pas de conteneur pour cette relecture : $why. L'application tourne sur cette machine."
   state --arg s "Démarrage de l'application sur cette machine (sans Docker)…" --arg why "$why" '{ready:false, step:$s, where:"node", why:$why}'

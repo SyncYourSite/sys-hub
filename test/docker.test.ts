@@ -315,7 +315,10 @@ describe('plusieurs VM Docker: chaque machine d\'agents a la sienne', () => {
       x.env.test = { host: '10.0.0.3', user: 'agentdocker' };
       assert.equal(x.d.vmOf('test')!.id, 'host', 'pas encore noté: la 1re');
       assert.equal((await x.d.clientStatus('test')).vm, 'test-docker'); assert.equal(x.d.vmOf('test')!.id, 'test-docker');
-      assert.equal((await x.d.clientStatus('dev')).vm, null, 'pas d\'accès');
+      assert.equal((await x.d.clientStatus('dev')).vm, null, 'pas d\'accès'); assert.equal(x.d.vmOf('dev'), undefined, 'et le hub ne lui en suppose plus un'); assert.ok(x.d.without('dev'));
+      x.d.onHealth('dev', { docker_addr: '10.0.0.4' }); assert.equal(x.d.vmOf('dev')!.id, 'host', 'ce que dit la machine fait foi'); assert.ok(!x.d.without('dev'));
+      x.d.onHealth('dev', {}); x.d.onHealth('dev', { docker_addr: '10.9.9.9' }); assert.equal(x.d.vmOf('dev')!.id, 'host', 'scripts trop anciens, ou adresse inconnue du hub: rien ne change');
+      x.d.onHealth('dev', { docker_addr: '' }); assert.equal(x.d.vmOf('dev'), undefined);
       x.down.add('test-docker'); await x.d.grant('test', 'host');
       assert.equal(x.d.vmOf('test')!.id, 'host'); assert.ok(x.logs.some(l => /test est passé sur host, mais test-docker garde encore sa clé : connexion refusée/.test(l)), x.logs.join(' | '));
       x.down.clear(); await x.d.grant('test', 'test-docker'); x.setNodes(ns => ns.filter(n => n.id !== 'test-docker'));

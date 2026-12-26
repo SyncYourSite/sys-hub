@@ -4,7 +4,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { debugPayload, LARAVEL_DATA, SIM_IDS } from '../src/sims.ts';
@@ -139,6 +139,18 @@ describe('PHP et Laravel: la pile lancée sur la VM Docker', () => {
     stackOf(LARAVEL('^8.2', { Dockerfile: 'FROM php:8.3-fpm\nCOPY . .\n', 'docker-compose.yml': 'services:\n  app: { build: ., volumes: ["./:/var/www"] }\n  web: { image: "nginx:alpine", ports: ["8080:80"] }\n  database: { image: "mariadb:10.11", environment: { MARIADB_ROOT_PASSWORD: x } }\n' }), s => {
       assert.equal(s.how, 'Laravel, PHP 8.4 et MariaDB'); assert.equal(s.stack.services.db.image, 'mariadb:10.11'); assert.ok(s.stack.services.app.build.args, 'image du hub, pas php-fpm seul');
     });
+  });
+  it('sans accès à la VM Docker: refusé avec la raison, jamais servi comme un site de fichiers', () => {
+    const root = mkdtempSync(join(tmpdir(), 'lv-')); const run = (files: Files) => {
+      const d = mkdtempSync(join(root, 'p-')); put(d, files); mkdirSync(join(root, 'hub'), { recursive: true }); cpSync(NODE, join(root, 'hub', 'bin'), { recursive: true });
+      const env: Record<string, string | undefined> = { ...process.env, HUB_HOME: join(root, 'hub'), HUB_PREVIEW_APP: 'app', HUB_PROJECT: 'demo' }; delete env.DOCKER_HOST;
+      return spawnSync('bash', [join(NODE, 'scripts', 'preview.sh')], { cwd: d, encoding: 'utf8', timeout: 20_000, env }).stdout;
+    };
+    try {
+      for (const [name, f] of [['Laravel', LARAVEL('^8.2', { 'package.json': '{"scripts":{"dev":"vite","build":"vite build"}}' })], ['PHP', { 'index.php': '<?php' }]] as [string, Files][]) {
+        const out = run(f); assert.match(out, new RegExp(`une application ${name} se lance dans des conteneurs, et cette machine n'a pas accès à la VM Docker`), out); assert.doesNotMatch(out, /site statique/); assert.match(out, /"is_error":true/);
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
   it('PHP simple: un seul service; un projet limité à PHP 7, ou une base inconnue: dit clairement', () => {
     stackOf({ 'index.php': '<?php' }, s => { assert.equal(s.how, 'PHP 8.4'); assert.deepEqual(Object.keys(s.stack.services), ['app']); assert.ok(!s.stack.services.app.env_file); });
