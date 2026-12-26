@@ -118,6 +118,20 @@ describe('PHP et Laravel: la pile lancée sur la VM Docker', () => {
     assert.equal(api.environment.FRONTEND_URL, 'http://${HUB_DOCKER_ADDR}:${HUB_PORT_FRONT}'); assert.ok(!db.ports && db.expose.includes('3306'), 'la base reste dans la pile');
     assert.match(s.read('api/.env'), /^DB_HOST=db$/m);
   }));
+  it('fichier compose avec une base, exemple de Laravel resté sur « sqlite » et mots de passe vides: la vraie base, avec un mot de passe de test', () => {
+    const of = (db: string, env = '.env.example', app = '', at = 'DB_CONNECTION=sqlite\n') => LARAVEL('^8.2', { Dockerfile: 'FROM php:8.3-cli\nCOPY . .\n', [env]: at, 'docker-compose.yml': `services:\n  app: { build: ., ports: ["8000:8000"]${app} }\n  base: ${db}\n` });
+    const same = (s: Stack, conn: string, user: string) => { const { app, base } = s.stack.services; assert.equal(app.environment.DB_CONNECTION, conn, s.out); assert.equal(app.environment.DB_HOST, 'base'); assert.equal(app.environment.DB_USERNAME, user); assert.match(app.environment.DB_PASSWORD, /^[0-9a-f]{32}$/); return base.environment; };
+    const blank = '{ image: "mysql:8.4", environment: { MYSQL_DATABASE: "", MYSQL_USER: "", MYSQL_PASSWORD: "", MYSQL_ROOT_PASSWORD: "" } }';
+    stackOf(of(blank), s => { const e = same(s, 'mysql', 'root'); assert.deepEqual(e, { MYSQL_DATABASE: 'laravel', MYSQL_ROOT_PASSWORD: s.stack.services.app.environment.DB_PASSWORD }); assert.match(s.read('.env'), /^DB_CONNECTION=mysql$/m); });
+    // l'image de MySQL refuse un compte nommé « root »
+    stackOf(of('{ image: "mariadb:11", environment: { MARIADB_USER: root, MARIADB_PASSWORD: "", MARIADB_DATABASE: boutique } }'), s => { const e = same(s, 'mariadb', 'root'); assert.ok(!('MARIADB_USER' in e) && !('MYSQL_USER' in e)); assert.equal(e.MYSQL_DATABASE, 'boutique'); });
+    stackOf(of('{ image: "mysql:8.4", environment: { MYSQL_USER: moi, MYSQL_ALLOW_EMPTY_PASSWORD: "yes" } }'), s => { const e = same(s, 'mysql', 'moi'); assert.equal(e.MYSQL_PASSWORD, s.stack.services.app.environment.DB_PASSWORD); assert.ok(!e.MYSQL_ROOT_PASSWORD); });
+    stackOf(of('{ image: "postgres:17", environment: { POSTGRES_USER: moi, POSTGRES_PASSWORD: "" } }'), s => { assert.equal(same(s, 'pgsql', 'moi').POSTGRES_PASSWORD, s.stack.services.app.environment.DB_PASSWORD); assert.equal(s.stack.services.app.environment.DB_DATABASE, 'moi'); });
+    // un vrai .env qui dit « sqlite » est cru, sauf si le fichier compose dit autre chose à l'application
+    stackOf(of(blank, '.env'), s => assert.equal(s.stack.services.app.environment.DB_CONNECTION, 'sqlite'));
+    stackOf(of(blank, '.env', ', environment: { DB_CONNECTION: mysql }'), s => { same(s, 'mysql', 'root'); });
+    stackOf(of(blank, '.env.example', '', 'DB_CONNECTION=mysql\n'), s => { same(s, 'mysql', 'root'); });
+  });
   it('Sail, ou php-fpm derrière nginx avec le code monté: ce fichier ne peut pas servir, l\'image du hub le remplace avec la même base', () => {
     stackOf(LARAVEL('^8.2', { 'compose.yaml': 'services:\n  laravel.test: { build: { context: ./vendor/laravel/sail/runtimes/8.4 }, ports: ["80:80"], volumes: [".:/var/www/html"] }\n  pgsql: { image: "postgres:16-alpine" }\n  redis: { image: "redis:alpine" }\n' }), s => {
       assert.equal(s.how, 'Laravel, PHP 8.4 et PostgreSQL'); assert.equal(s.stack.services.db.image, 'postgres:16-alpine'); assert.ok(s.stack.services.redis);

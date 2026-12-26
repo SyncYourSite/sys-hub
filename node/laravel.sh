@@ -8,7 +8,7 @@
 # Jamais les vraies valeurs du projet: un .env de test est écrit s'il manque, la base est toujours celle de la pile (même si un
 # .env du dépôt en désigne une vraie), les e-mails vont au journal, une clé de production est vidée.
 # Puis sim/laravel.php prépare la base dans le conteneur: migrations, données de départ, comptes de démonstration.
-LV_KIND=""; LV_DIR=""; LV_APP=""; LV_SVC=app; LV_HOW=""; LV_PORT=0; LV_WAIT=0; LV_BASE=""; LV_E='{}'
+LV_KIND=""; LV_DIR=""; LV_APP=""; LV_SVC=app; LV_HOW=""; LV_PORT=0; LV_WAIT=0; LV_BASE=""; LV_EX=0; LV_E='{}'
 LV_JQ='def envmap: if type == "array" then map(split("=") | {key: .[0], value: (.[1:] | join("="))}) | from_entries else (. // {}) end;
   def eng: ((.image // "") | tostring | sub("@.*$"; "") | sub("^.*/"; "") | sub(":.*$"; "")) as $i
     | if ($i | test("^(mysql|percona)")) then "mysql" elif ($i | test("^mariadb")) then "mariadb" elif ($i | test("^(postgres|postgis|timescaledb|pgvector)")) then "pgsql" elif ($i | test("^(redis|valkey|keydb)")) then "redis" else "" end;'
@@ -32,12 +32,14 @@ lv_secrets() {
   [[ ${#LV_KEY} -ge 40 && ${#LV_PASS} -ge 16 ]] || fail "secret de test impossible à écrire dans $d"
 }
 
-# Base de l'application: ce que dit son .env, sinon la base de son fichier compose, sinon config/database.php
-lv_engine() {   # $1 = bases du fichier compose, une par ligne
-  local x; x=$(lv_get DB_CONNECTION)
-  [[ -n "$x" ]] || x=$(grep -m1 -E '^(mysql|mariadb|pgsql)$' <<<"${1:-}")
+# Base de l'application: ce que son fichier compose lui dit, sinon son .env, sinon la base de ce fichier compose, sinon
+# config/database.php. Un simple exemple qui dit « sqlite » (celui de Laravel, jamais retouché) cède à une base du compose.
+lv_engine() {   # $1 = bases du fichier compose, une par ligne; $2 = DB_CONNECTION du service, dans ce fichier
+  local x c; x=$(lv_get DB_CONNECTION); c=$(grep -m1 -E '^(mysql|mariadb|pgsql)$' <<<"${1:-}")
+  if [[ "${2:-}" =~ ^(\$\{DB_CONNECTION:?-)?(mysql|mariadb|pgsql|sqlite)\}?$ && "${BASH_REMATCH[2]}" != "$x" ]] && [[ -z "${BASH_REMATCH[1]}" || -z "$x" || ( "$x" == sqlite && $LV_EX == 1 ) ]]; then echo "${BASH_REMATCH[2]}"; return; fi
+  [[ -n "$c" ]] && [[ -z "$x" || ( "$x" == sqlite && $LV_EX == 1 ) ]] && x="$c"
   [[ -n "$x" ]] || x=$(sed -n "s/.*'default' *=> *env( *'DB_CONNECTION' *, *'\([a-z]*\)' *).*/\1/p" "$LV_APP/config/database.php" 2>/dev/null | head -1)
-  case "$x" in mysql|mariadb|pgsql|sqlite) echo "$x" ;; '') echo sqlite ;; *) echo "$x" ;; esac
+  echo "${x:-sqlite}"
 }
 lv_redis() { grep -qsE '^[[:space:]]*(CACHE_STORE|CACHE_DRIVER|SESSION_DRIVER|QUEUE_CONNECTION)[[:space:]]*=[[:space:]]*"?redis' "$LV_BASE" 2>/dev/null; }
 
@@ -119,7 +121,7 @@ lv_compose() {
   fi
   if [[ -z "$web" ]]; then for i in ${made[@]+"${made[@]}"}; do rm -f "$i"; done; return 1; fi
   # maintenant que les services sont connus: les bonnes adresses dans le .env, puis le fichier lu pour de bon
-  eng=$(lv_engine "$(jq -r "$LV_JQ"' .services[] | eng' "$raw")"); lv_vars "$webdf"
+  eng=$(lv_engine "$(jq -r "$LV_JQ"' .services[] | eng' "$raw")" "$(jq -r --arg w "$web" "$LV_JQ"' .services[$w].environment | envmap | .DB_CONNECTION // empty' "$raw")"); lv_vars "$webdf"
   db=$(jq -r --arg e "$eng" "$LV_JQ"' [.services | to_entries[] | (.value | eng) as $x | select($x != "" and $x != "redis") | {k: .key, x: $x}] | ((map(select(.x == $e)) + map(select(.x != $e and ($e == "mysql" or $e == "mariadb") and (.x == "mysql" or .x == "mariadb"))))[0].k) // empty' "$raw")
   redis=$(jq -r "$LV_JQ"' [.services | to_entries[] | select((.value | eng) == "redis") | .key][0] // empty' "$raw")
   vars=$(lv_db_vars "$eng"); [[ -n "$db" ]] && vars=$(jq -c --arg h "$db" '.DB_HOST = $h' <<<"$vars")
@@ -127,21 +129,31 @@ lv_compose() {
   for i in ${made[@]+"${made[@]}"}; do lv_dotenv "$vars" >"$i"; done
   for i in "$PWD/.env" "$LV_APP/.env"; do printf '%s\n' ${made[@]+"${made[@]}"} | grep -qxF -- "$i" || lv_put "$vars" "$i"; made+=("$i"); done
   to 120 docker compose -f "$cf" --project-directory "$PWD" config --format json >"$src" 2>.hub/preview-docker.log || fail "fichier $cf illisible : $(last .hub/preview-docker.log)"
-  jq --argjson apps "$apps" --arg web "$web" --arg front "$front" --arg db "$db" --arg eng "$eng" --argjson E "$LV_E" --argjson pub "$(lv_public "$web" "$front")" --argjson dbv "$vars" --argjson svc "$([[ -z "$db" && "$eng" != sqlite ]] && lv_db_service "$eng" || echo null)" "$LV_JQ"'
+  jq --argjson apps "$apps" --arg web "$web" --arg front "$front" --arg db "$db" --arg eng "$eng" --argjson E "$LV_E" --argjson pub "$(lv_public "$web" "$front")" --argjson dbv "$vars" --arg pw "$LV_PASS" --argjson svc "$([[ -z "$db" && "$eng" != sqlite ]] && lv_db_service "$eng" || echo null)" "$LV_JQ"'
     def esc: map_values(tostring | gsub("\\$"; "$$"));
     def test_only: if type == "string" and test("(^|[^A-Za-z0-9])(live_|(sk|rk|pk)_live)") then "" else . end;
     # « http://localhost:8000 » écrit pour le navigateur: la vraie adresse de ce service dans cette relecture
     ([.services | to_entries[] | select(.value.build) | {k: (.key | ascii_upcase | gsub("[^A-Z0-9]"; "_")), p: (.value.ports // [])[0]} | select((.p | type) == "object" and .p.published != null) | {k, p: (.p.published | tostring)}]) as $pubs
     | def here: if type == "string" then reduce $pubs[] as $x (.; gsub("(?<a>^|//|[ ,;=])(localhost|127\\.0\\.0\\.1):\($x.p)(?<b>[^0-9]|$)"; "\(.a)${HUB_DOCKER_ADDR}:${HUB_PORT_\($x.k)}\(.b)")) else . end;
-    (.services | to_entries | map(select(.value.build) | .value.image // empty)) as $built
+    def set($k): (.[$k] // "" | tostring) != "";
+    def first($a; $b): if set($a) then .[$a] elif set($b) then .[$b] else "" end;
+    # une base sans mot de passe refuse de démarrer: une variable que personne ici ne connaît est restée vide
+    def ready($t): envmap | if any(keys[]; endswith("_FILE")) then .
+      elif $t == "pgsql" then (if set("POSTGRES_PASSWORD") or .POSTGRES_HOST_AUTH_METHOD == "trust" then . else .POSTGRES_PASSWORD = $pw end)
+      else first("MYSQL_USER"; "MARIADB_USER") as $u | first("MYSQL_PASSWORD"; "MARIADB_PASSWORD") as $p | first("MYSQL_DATABASE"; "MARIADB_DATABASE") as $n
+        | (["MYSQL_ROOT_PASSWORD", "MARIADB_ROOT_PASSWORD", "MARIADB_ROOT_PASSWORD_HASH", "MYSQL_ALLOW_EMPTY_PASSWORD", "MARIADB_ALLOW_EMPTY_ROOT_PASSWORD", "MYSQL_RANDOM_ROOT_PASSWORD", "MARIADB_RANDOM_ROOT_PASSWORD"] as $w | . as $e | any($w[]; . as $k | $e | set($k))) as $root
+        | del(.MYSQL_USER, .MARIADB_USER, .MYSQL_PASSWORD, .MARIADB_PASSWORD, .MARIADB_DATABASE) | .MYSQL_DATABASE = (if $n != "" then $n else "laravel" end)
+        | (if $u != "" and $u != "root" then . + {MYSQL_USER: $u, MYSQL_PASSWORD: (if $p != "" then $p else $pw end)} else . end)
+        | (if $root then . else .MYSQL_ROOT_PASSWORD = (if $u == "root" and $p != "" then $p else $pw end) end) end;
+    .services |= map_values(eng as $t | if $t != "" and $t != "redis" and .build == null then .environment |= ready($t) else . end)
+    | (.services | to_entries | map(select(.value.build) | .value.image // empty)) as $built
     | ([.services[$apps[]].image // empty]) as $img
     # la base telle que son service la crée: nom, compte et mot de passe viennent de lui
     | (if $db == "" then ($dbv | esc) else (.services[$db].environment | envmap) as $e
-        | (if $eng == "pgsql" then {DB_DATABASE: ($e.POSTGRES_DB // $e.POSTGRES_USER // "postgres"), DB_USERNAME: ($e.POSTGRES_USER // "postgres"), DB_PASSWORD: ($e.POSTGRES_PASSWORD // "")}
-           else ($e.MYSQL_USER // $e.MARIADB_USER // "") as $u | {DB_DATABASE: ($e.MYSQL_DATABASE // $e.MARIADB_DATABASE // "laravel"), DB_USERNAME: (if $u != "" then $u else "root" end),
-             DB_PASSWORD: (if $u != "" then ($e.MYSQL_PASSWORD // $e.MARIADB_PASSWORD // "") else ($e.MYSQL_ROOT_PASSWORD // $e.MARIADB_ROOT_PASSWORD // "") end)} end) as $x
+        | (if $eng == "pgsql" then ($e | if set("POSTGRES_USER") then .POSTGRES_USER else "postgres" end) as $u | {DB_DATABASE: ($e | if set("POSTGRES_DB") then .POSTGRES_DB else $u end), DB_USERNAME: $u, DB_PASSWORD: ($e.POSTGRES_PASSWORD // "")}
+           else ($e | first("MYSQL_USER"; "MARIADB_USER")) as $u | {DB_DATABASE: ($e | first("MYSQL_DATABASE"; "MARIADB_DATABASE") | if . != "" then . else "laravel" end), DB_USERNAME: (if $u != "" then $u else "root" end),
+             DB_PASSWORD: ($e | if $u != "" then first("MYSQL_PASSWORD"; "MARIADB_PASSWORD") else first("MYSQL_ROOT_PASSWORD"; "MARIADB_ROOT_PASSWORD") end)} end) as $x
         | (($dbv | esc) + $x) end) as $D
-    | (if $db != "" and $eng != "pgsql" then .services[$db].environment |= (envmap | if (.MYSQL_DATABASE // .MARIADB_DATABASE) then . else . + {MYSQL_DATABASE: "laravel"} end) else . end)
     | (if $svc != null then .services.db = $svc else . end)
     | (if $front != "" then $front else $web end) as $open
     | .services |= with_entries(.key as $k | .value |= (
@@ -213,7 +225,7 @@ lv_stack() {
   local cf="${1:-}" x
   command -v base64 >/dev/null 2>&1 || fail "base64 manque sur cette machine"
   lv_secrets
-  for x in .env .env.example .env.dist .env.sample .env.local.example; do [[ -f "$LV_APP/$x" ]] && { cp "$LV_APP/$x" .hub/laravel.base && LV_BASE="$PWD/.hub/laravel.base"; break; }; done
+  for x in .env .env.example .env.dist .env.sample .env.local.example; do [[ -f "$LV_APP/$x" ]] && { cp "$LV_APP/$x" .hub/laravel.base && LV_BASE="$PWD/.hub/laravel.base"; [[ "$x" == .env ]] || LV_EX=1; break; }; done
   [[ $LV_KIND == laravel ]] && lv_scrub
   step "Application $([[ $LV_KIND == laravel ]] && echo Laravel || echo PHP) reconnue : préparation…"
   if ! { [[ $LV_KIND == laravel && -n "$cf" ]] && lv_compose "$cf"; }; then lv_image "$cf"; fi
