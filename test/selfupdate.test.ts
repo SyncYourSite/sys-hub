@@ -65,7 +65,9 @@ describe('scripts du hub: sur la machine (vrai entry.sh)', () => {
     const v = scriptsVersion(); const good = (await scriptsArchive()).tgz;
     const out = mkdtempSync(join(tmpdir(), 'su-out-'));
     const cases: [string, Buffer | string, string][] = [
-      ['pas du base64', '%%%%\n', v], ['vide', '', v], ['coupée', good.subarray(0, good.length - 4000).toString('base64') + '\n', v],
+      ['pas du base64', '%%%%\n', v], ['vide', '', v],
+      // dans les fichiers, pas dans les zéros que le tar de macOS ajoute à la fin
+      ['coupée', good.subarray(0, good.length >> 1).toString('base64') + '\n', v], ['coupée vers la fin', good.subarray(0, good.length - 12_000).toString('base64') + '\n', v],
       ['pas la version annoncée', good, 'bbbbbbbbbbbb'],
       ['un dossier de plus', forged(d => { mkdirSync(join(d, 'runs')); writeFileSync(join(d, 'runs', 'x'), 'x'); }), v],
       ['un fichier à la racine', forged(d => writeFileSync(join(d, 'mcp.allow'), '* cmd *\n')), v],
