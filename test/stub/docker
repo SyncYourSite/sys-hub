@@ -48,11 +48,11 @@ const isPreview = (c) => (c.Config.Labels || {})['syshub.preview'] !== undefined
 const keep = (c) => { const p = spawn(process.execPath, [fileURLToPath(import.meta.url), '__keep', c.Id], { detached: true, stdio: 'ignore', env: process.env }); c._pid = p.pid; p.unref(); };
 const kill = (c) => { if (!c._pid) return; try { process.kill(-c._pid, 'SIGTERM'); } catch { try { process.kill(c._pid, 'SIGTERM'); } catch { /* déjà fini */ } } };
 /** Conteneur d'aperçu: un port libre de la machine joue le port exposé, 127.0.0.1 l'adresse sur le réseau Docker. */
-async function previewCtr({ name, image, labels, env, cmd, dir: cwd, net, exposed, fixed }) {
+async function previewCtr({ name, image, labels, env, cmd, dir: cwd, net, exposed, fixed, simPort = 8026 }) {
   const id = newId(); const sim = labels['com.docker.compose.service'] === 'hub-sim';
   // simulateurs du mode debug: le vrai programme (node/sim), sur ses vrais ports; « hub-sim » n'a pas de nom sur cette machine
   if (sim) { cmd = ['node', join(dirname(fileURLToPath(import.meta.url)), '../../node/sim/server.mjs')]; exposed = [8026, 8027, 1025]; env = [...env, `SIM_PORT=${fixed ?? 8026}`]; }
-  env = env.map((x) => x.replaceAll('hub-sim', '127.0.0.1'));
+  env = env.map((x) => x.replaceAll('hub-sim:8026', `127.0.0.1:${simPort}`).replaceAll('hub-sim', '127.0.0.1'));      // publié: il n'écoute que là
   const port = cmd !== undefined ? (fixed ?? (sim ? 8026 : await freePort())) : null;
   const ports = port && !sim ? [port] : exposed;
   return { Id: id, Name: `/${name}`, Created: new Date().toISOString(), State: { Status: 'created' },
@@ -106,6 +106,7 @@ switch (a[0]) {
       }
       project ||= y.name || basename(base).toLowerCase(); const net = `${project}_default`; const P = 'com.docker.compose.project';
       if (!st.networks.some((n) => n.name === net)) st.networks.push({ name: net, labels: { [P]: project } });
+      const simPort = Number((y.services?.['hub-sim']?.ports ?? []).find((p) => typeof p === 'object' && p.published)?.published) || 8026;
       for (const [svc, sv] of Object.entries(y.services ?? {})) {
         const name = `${project}-${svc}-1`; const old = st.containers.find((c) => c.Name === `/${name}`); if (old) { kill(old); st.containers = st.containers.filter((c) => c !== old); }
         const own = Array.isArray(sv.labels) ? Object.fromEntries(sv.labels.map((x) => [x.split('=')[0], x.split('=').slice(1).join('=')])) : (sv.labels ?? {});
@@ -114,14 +115,14 @@ switch (a[0]) {
         if (sv.build) {
           const ctx = resolve(base, typeof sv.build === 'string' ? sv.build : sv.build.context ?? '.'); image = sv.image ?? `${project}-${svc}`;
           if (!st.images.includes(image)) st.images.push(image);
-          (st.imageLabels ||= {})[image] = { ...(sv.build.labels ?? {}), [P]: project }; cmd = null; cwd = ctx;
+          (st.imageLabels ||= {})[image] = { ...(sv.build.labels ?? {}), [P]: project }; cmd = Array.isArray(sv.command) ? sv.command : null; cwd = ctx;
         } else if (!st.images.includes(image)) st.images.push(image);
         // port publié sur la VM (recette de relecture): le petit serveur du conteneur écoute sur ce port-là
         const pub = (sv.ports ?? []).find((p) => typeof p === 'object' && p.published);
         if (pub && (st.portTaken ?? []).includes(Number(pub.published))) {
           save(); process.stderr.write(`Error response from daemon: failed to set up container networking: Bind for 0.0.0.0:${pub.published} failed: port is already allocated\n`); process.exit(1);
         }
-        const c = await previewCtr({ name, image, labels, env: Object.entries(sv.environment ?? {}).map(([k, v]) => `${k}=${v}`), cmd, dir: cwd, net, exposed: (sv.expose ?? []).map(Number), ...(pub ? { fixed: Number(pub.published) } : {}) });
+        const c = await previewCtr({ name, image, labels, env: Object.entries(sv.environment ?? {}).map(([k, v]) => `${k}=${v}`), cmd, dir: cwd, net, exposed: (sv.expose ?? []).map(Number), simPort, ...(pub ? { fixed: Number(pub.published) } : {}) });
         if (pub && c._port) c.NetworkSettings.Ports[`${pub.target}/tcp`] = [{ HostIp: '0.0.0.0', HostPort: String(c._port) }];
         c.State = { Status: 'running' }; st.containers.push(c); save();
         if (isPreview(c) && c._port) { keep(c); save(); }

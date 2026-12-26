@@ -39,7 +39,7 @@ const send = (method, params = {}, sessionId) => new Promise((ok, ko) => {
 });
 const on = (m, fn) => handlers.set(m, fn);
 async function connect() {
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 300; i++) {                              // une minute: machine chargée, premier démarrage
     try { const v = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`)).json(); if (v.webSocketDebuggerUrl) return openWs(v.webSocketDebuggerUrl); } catch { /* pas encore prêt */ }
     await new Promise((r) => setTimeout(r, 200));
   }
@@ -71,9 +71,22 @@ const info = () => { const p = cur && pages.get(cur.targetId); return { url: p?.
 let watching = false; let device = null; let held = false; let lastField = ''; let lastTs = 0;
 const events = []; let evn = 0; const reqs = new Map();
 const short = (s, n = 500) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
-const note = (k, x) => { events.push({ n: ++evn, at: Date.now(), k, url: info().url.slice(0, 500), ...x }); if (events.length > 1000) events.shift(); };
+let quiet = false;                             // le hub cherche la page de connexion: ses essais ne sont pas des erreurs de l'application
+const note = (k, x) => { if (quiet) return; events.push({ n: ++evn, at: Date.now(), k, url: info().url.slice(0, 500), ...x }); if (events.length > 1000) events.shift(); };
 const watch = async (s) => { for (const d of ['Runtime', 'Network', 'Log']) await send(`${d}.enable`, {}, s).catch(() => {}); };
 const mine = (s) => cur && s === cur.sessionId;
+// mode debug: les sites d'un service simulé (connexion d'un compte Mollie, d'un agenda Cal.com) mènent à la page du simulateur
+let sites = {};
+const siteOf = (u) => { try { const x = new URL(u); return Object.hasOwn(sites, x.hostname) ? `${sites[x.hostname]}${x.pathname}${x.search}` : null; } catch { return null; } };
+const divert = (s) => send('Fetch.enable', { patterns: Object.keys(sites).map((h) => ({ urlPattern: `*://${h}/*`, resourceType: 'Document' })) }, s).catch(() => {});
+async function setSites(to) {
+  sites = Object.fromEntries(Object.entries(to && typeof to === 'object' ? to : {}).slice(0, 20).filter(([h, u]) => /^[a-z0-9.-]{3,100}$/.test(h) && /^http:\/\/[\w.:/-]{3,200}$/.test(u)));
+  if (cur && Object.keys(sites).length) await divert(cur.sessionId);
+}
+on('Fetch.requestPaused', (p, s) => {
+  const to = siteOf(p.request.url); if (!to) return send('Fetch.continueRequest', { requestId: p.requestId }, s);
+  return send('Fetch.fulfillRequest', { requestId: p.requestId, responseCode: 302, responseHeaders: [{ name: 'location', value: to }, { name: 'cache-control', value: 'no-store' }] }, s);
+});
 // à l'attache, Chromium rejoue les anciens messages de la page: chacun n'est noté qu'une fois
 const fresh = (ts) => { if (!(ts > lastTs)) return false; lastTs = ts; return true; };
 const DEVICES = {
@@ -139,6 +152,7 @@ async function show(targetId) {
     cur = { targetId, sessionId }; last = null; if (dialog) { dialog = null; broadcast('dialog', dialog); }
     await send('Page.enable', {}, sessionId);
     if (watching) await watch(sessionId);
+    if (Object.keys(sites).length) { await divert(sessionId); const to = siteOf(pages.get(targetId)?.url); if (to) await send('Page.navigate', { url: to }, sessionId); }      // onglet ouvert directement sur ce site
     if (device || sized) await emulate(sessionId);
     if (clients.size) await startCast();
     broadcast('page', info());
@@ -187,11 +201,11 @@ const VK = { Enter: 13, Backspace: 8, Tab: 9, Escape: 27, Delete: 46, ArrowLeft:
 // un geste après l'autre, dans l'ordre: « relâcher » ne double jamais « appuyer ». Un geste qui ouvre une boîte de dialogue ne rend
 // la main qu'à sa fermeture: on ne l'attend pas plus de 2 s. Reprendre la main et répondre à une boîte passent devant.
 let line = Promise.resolve();
-const DIRECT = ['take', 'hold', 'dialog'];
+const DIRECT = ['take', 'hold', 'dialog', 'sites'];
 function inputs(body) {
   const l = (Array.isArray(body) ? body.slice(0, 200) : [body]).filter((j) => j && typeof j === 'object');
   if (l.every((j) => DIRECT.includes(j.t))) return Promise.all(l.map(input));
-  const mine = line.then(async () => { for (const j of l) await (j.t === 'device' ? input(j) : Promise.race([input(j), new Promise((r) => setTimeout(r, 2000))])); });
+  const mine = line.then(async () => { for (const j of l) await (['device', 'login'].includes(j.t) ? input(j) : Promise.race([input(j), new Promise((r) => setTimeout(r, 2000))])); });
   line = mine.catch(() => {}); return mine;
 }
 let dialog = null;                             // boîte de dialogue de la page (alert, confirm, prompt) qui attend une réponse
@@ -199,9 +213,11 @@ on('Page.javascriptDialogOpening', (p, s) => { if (!mine(s)) return; dialog = { 
 on('Page.javascriptDialogClosed', (p, s) => { if (!mine(s)) return; dialog = null; broadcast('dialog', dialog); });
 async function input(j) {
   if (j.t === 'size') return setSize(j.w, j.h);             // même sans onglet: le prochain s'ouvre à cette taille
+  if (j.t === 'sites') return setSites(j.to);
   if (!cur) return;
   const s = cur.sessionId; const x = Math.max(0, Number(j.x) || 0), y = Math.max(0, Number(j.y) || 0);
   if (j.t === 'device') return setDevice(String(j.d));
+  if (j.t === 'login') return login(j);
   if (j.t === 'hold') return hold(j.on === true);           // l'assistant contrôle l'écran: tes clics n'arrivent plus…
   if (j.t === 'take') { hold(false); note('take', {}); return; }   // …jusqu'à ce que tu reprennes la main (le hub l'arrête)
   if (j.t === 'dialog') { if (held || !dialog) return; return send('Page.handleJavaScriptDialog', { accept: j.ok === true, ...(j.ok === true && dialog.type === 'prompt' ? { promptText: String(j.text ?? '').slice(0, 3000) } : {}) }, cur.sessionId); }
@@ -229,6 +245,32 @@ async function input(j) {
     case 'back': { const h = await send('Page.getNavigationHistory', {}, s); const e = h.entries[h.currentIndex - 1]; if (e) return send('Page.navigateToHistoryEntry', { entryId: e.id }, s); return; }
     case 'reload': return send('Page.reload', {}, s);
   }
+}
+
+// ---------- connexion à l'application avec un compte de démonstration (mode debug) ----------
+const LOGIN_PATHS = ['/auth/login', '/login', '/signin', '/sign-in', '/auth/signin', '/connexion', '/'];
+const SEEN = `const seen=(e)=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&!e.disabled&&!e.readOnly&&getComputedStyle(e).visibility!=='hidden';};const pass=[...document.querySelectorAll('input[type=password]')].find(seen);`;
+const FIELD = `(()=>{${SEEN}if(!pass)return null;const all=[...(pass.form||document).querySelectorAll('input')].filter(seen);const before=all.slice(0,all.indexOf(pass)).filter((e)=>/^(email|text|tel|)$/.test(e.getAttribute('type')||''));return {pass,user:before.find((e)=>e.type==='email'||/mail|user|login|identifiant/i.test(e.name+e.id+e.autocomplete))||before[before.length-1]||null};})()`;
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+async function login({ url, user, pass }) {
+  if (held) throw new Error('l\'assistant contrôle l\'écran'); const s = cur.sessionId; const base = new URL(String(url)); const end = Date.now() + 40_000;
+  const ev = async (expression) => (await send('Runtime.evaluate', { expression, returnByValue: true, timeout: 2000 }, s).catch(() => null))?.result?.value;
+  const type = async (which, text) => { if (!await ev(`(()=>{const f=${FIELD};const e=f&&f.${which};if(!e)return false;e.focus();e.select&&e.select();return document.activeElement===e;})()`)) throw new Error('la page de connexion a changé pendant la saisie, réessaie'); await send('Input.insertText', { text: String(text).slice(0, 300) }, s); };
+  // la session d'avant est oubliée: cookies et stockage de l'application seulement
+  if (await ev('location.origin') === base.origin) await ev('sessionStorage.clear()');
+  await send('Storage.clearDataForOrigin', { origin: base.origin, storageTypes: 'cookies,local_storage' }, s);
+  let found = false; quiet = true;
+  try { for (const p of LOGIN_PATHS) {
+    if (Date.now() > end - 9000) break; await send('Page.navigate', { url: base.origin + p }, s); await pause(150); const until = Date.now() + 7000;
+    while (Date.now() < until && !(found = await ev(`!!(${FIELD}||{}).user&&document.readyState==='complete'`) === true)) { if (await ev('document.readyState===\'complete\'&&(performance.getEntriesByType(\'navigation\')[0]||{}).responseStatus>=400')) break; await pause(200); }
+    if (found) break;
+  } await pause(400); } finally { quiet = false; }
+  if (!found) throw new Error('page de connexion introuvable : ouvre-la, puis connecte-toi avec l\'adresse et le mot de passe affichés');
+  await type('user', user); await type('pass', pass); const from = await ev('location.href');      // le script de la page a pris la main sur ses champs
+  for (const t of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type: t, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, ...(t === 'keyDown' ? { text: '\r' } : {}) }, s);
+  const until = Date.now() + 9000;
+  while (Date.now() < until) { await pause(250); const gone = await ev(`(()=>{${SEEN}return !pass||location.href!==${JSON.stringify(from)};})()`); if (gone) return; }
+  throw new Error('l\'application n\'a pas accepté cette connexion : regarde son message à l\'écran');
 }
 
 // ---------- page de visionnage ----------
@@ -265,7 +307,7 @@ const server = createServer(async (req, res) => {
   if (u.pathname === '/log' && req.method === 'GET') {      // mode debug: événements après ?after=, et la page affichée
     if (!watching) { watching = true; lastTs = Date.now(); if (cur) await watch(cur.sessionId); }
     const after = Number(u.searchParams.get('after')) || 0;
-    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify({ last: evn, ...info(), device: device || 'desktop', held, viewers: clients.size, events: events.filter((e) => e.n > after).slice(0, 200) })); return;
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify({ last: evn, ...info(), device: device || 'desktop', held, sites: Object.keys(sites).length, viewers: clients.size, events: events.filter((e) => e.n > after).slice(0, 200) })); return;
   }
   if (u.pathname === '/shot' && req.method === 'GET') {
     const r = cur && await send('Page.captureScreenshot', { format: 'jpeg', quality: 75 }, cur.sessionId).catch(() => null);

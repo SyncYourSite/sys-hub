@@ -214,10 +214,21 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
 ### Mode debug : tester l'application de A à Z
 
 - **L'application complète, sans rien envoyer pour de vrai** : choisis une branche, le hub lance ses conteneurs sur la VM
-  Docker avec des services simulés à côté (e-mails, WhatsApp, fichiers S3, vérification d'identité Didit ; Mollie et Cal.com
-  quand l'application sait les simuler avec `DEV_SIMULATION`). Chaque message « envoyé » se lit dans l'onglet *Messages*, et
-  ses liens s'ouvrent dans le navigateur de test. Pour essayer un vrai compte de test, passe un service sur *Réel* et ajoute
-  tes variables ENV : elles restent sur le hub, qui ne les réaffiche jamais et refuse les clés de production (`live_…`).
+  Docker avec des services simulés à côté : paiements Mollie, rendez-vous Cal.com, e-mails, WhatsApp, fichiers S3 et
+  vérification d'identité Didit. Pour essayer un vrai compte de test, passe un service sur *Réel* et ajoute tes variables
+  ENV : elles restent sur le hub, qui ne les réaffiche jamais et refuse les clés de production (`live_…`).
+- **Des données et des comptes de test, prêts à l'emploi** : quand la recette de relecture du projet crée des données de
+  départ (variables `SEED_…`), choisis un jeu complet ou léger. L'onglet *Comptes* liste les comptes de démonstration trouvés
+  dans les journaux de l'application, et y connecte le navigateur de test en un clic. Avec le jeu complet, le hub crée aussi
+  quelques paiements, un IBAN et un retrait.
+- **Une boîte e-mail de test** : chaque e-mail envoyé par l'application arrive dans *Simulateurs › E-mails*, rangé par
+  destinataire et affiché comme il le verrait. Ses liens s'ouvrent dans le navigateur de test.
+- **Les paiements, clinique par clinique** : tu décides si chaque paiement Mollie passe, est refusé, expire ou est
+  remboursé, et l'application est prévenue comme par Mollie. Si l'application a une API d'administration des portefeuilles
+  que le hub connaît, tu vois ce que chaque clinique a reçu et peut retirer, et tu vérifies ou refuses son IBAN et ses
+  retraits. Des IBAN de test, justes et faux, sont prêts à copier.
+- **Les rendez-vous** : le Cal.com simulé accepte les réservations, ou les refuse comme le vrai (adresse e-mail refusée,
+  créneau pris, panne), pour voir ce que fait alors l'application. Tu peux aussi annuler un rendez-vous depuis Cal.com.
 - **Un navigateur partagé avec un assistant** : il s'affiche dans le hub, en taille ordinateur, iPad ou iPhone. En taille
   ordinateur, il remplit la place libre et suit ta fenêtre. L'assistant voit la même page que toi. Demande-lui quoi
   tester, ou de le faire à ta place : il prend le contrôle de l'écran, et *Reprendre la main* l'arrête tout de suite.
@@ -232,6 +243,8 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
   *Test & hébergement* dans le projet.
 
 <p align="center"><img src="docs/screenshots/debug-mode.png" alt="Le mode debug : l'application dans le navigateur partagé, et à côté les bugs relevés, chacun prêt à devenir une tâche" width="100%"></p>
+
+<p align="center"><img src="docs/screenshots/debug-payments.png" alt="Le mode debug, onglet Paiements : ce que chaque clinique a reçu et peut retirer, son IBAN à vérifier et son retrait à accepter" width="100%"></p>
 
 ### Tout en direct
 

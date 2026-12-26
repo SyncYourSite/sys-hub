@@ -12,8 +12,8 @@ import { makeHub, waitFor, sleep, stubCalls, openTab, type TestHub } from './hel
 import { pushExample, useChrome } from '../src/sandbox.ts';
 import { createServerFor } from '../src/server.ts';
 import { createHub } from '../src/hub.ts';
-import { actText, DEBUG_LIMITS, parseReport } from '../src/debug.ts';
-import { debugPayload, SIM_IDS } from '../src/sims.ts';
+import { AccountReader, actText, DEBUG_LIMITS, parseReport } from '../src/debug.ts';
+import { debugPayload, SIM_IDS, simPages } from '../src/sims.ts';
 
 const CHROME = [process.env.CHROME_PATH, '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser',
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].filter((p): p is string => !!p && existsSync(p))[0];
@@ -52,7 +52,17 @@ describe('mode debug: réglages et textes', () => {
   it('variables: celles des simulateurs choisis, puis celles de la personne par service', () => {
     const p = debugPayload(['mail', 'didit'], [{ service: '*', name: 'A', value: '1' }, { service: 'back', name: 'B', value: '$x' }], 'syshub-browser-r_abcdef');
     assert.equal(p.sims, true); assert.equal(p.simEnv.SMTP_HOST, 'hub-sim'); assert.equal(p.simEnv.DEV_SIMULATION, undefined); assert.deepEqual(p.hosts, { 'verification.didit.me': '%SIM%/didit' });
-    assert.deepEqual(p.env, { '*': { A: '1' }, back: { B: '$x' } }); assert.equal(debugPayload([], [], 'x').sims, false);
+    assert.deepEqual(p.env, { '*': { DEV_SIMULATION: 'false', A: '1' }, back: { B: '$x' } }); assert.equal(debugPayload([], [], 'x').sims, false);
+    // Mollie et Cal.com simulés ensemble: l'application prend aussi ses propres simulations; l'un en « Réel »: jamais
+    const all = debugPayload([...SIM_IDS], [{ service: '*', name: 'SEED_CLINICS', value: '2' }], 'x', 'full'); assert.equal(all.env['*']!.DEV_SIMULATION, 'true'); assert.deepEqual([all.env['*']!.SEED_MODE, all.env['*']!.SEED_CLINICS], ['lots', '2'], 'la personne a le dernier mot');
+    assert.equal(all.hosts['api.mollie.com'], '%SIM%/mollie'); assert.equal(all.hosts['api.cal.com'], '%SIM%/calcom'); const real = debugPayload(['calcom'], [], 'x', 'light'); assert.equal(real.env['*']!.DEV_SIMULATION, 'false'); assert.equal(real.env['*']!.SEED_MODE, 'minimal'); assert.equal(real.hosts['api.mollie.com'], undefined);
+    assert.deepEqual(simPages(['calcom', 'mail'], 'http://10.0.0.1:9'), { 'app.cal.com': 'http://10.0.0.1:9/calcom' });
+  });
+  it('comptes de démonstration: lus dans les journaux de l\'application, avec leur rôle; une ligne ordinaire n\'en crée pas', () => {
+    const r = new AccountReader(); assert.equal(r.read('Login: system@mail.com | clinic@mail.com | doctor@mail.com | patient@mail.com'), false, 'sans mot de passe, rien à proposer'); assert.equal(r.read('  Password:   123456'), true);
+    assert.deepEqual(r.list().map(a => [a.email, a.role, a.pass]), [['system@mail.com', 'Administration', '123456'], ['clinic@mail.com', 'Clinique', '123456'], ['doctor@mail.com', 'Médecin', '123456'], ['patient@mail.com', 'Patient', '123456']]);
+    assert.equal(r.read('  - lea@mail.com (PATIENT)'), true); assert.equal(r.list().at(-1)!.role, 'Patient'); for (const l of ['Password reset sent to a@b.ch', 'mail sent to paul@mail.com', 'password: trop court x', 'x'.repeat(600)]) assert.equal(r.read(l), false, l);
+    assert.deepEqual(new AccountReader(r.list()).list(), r.list(), 'gardés après un redémarrage du hub');
   });
   it('variables enregistrées: jamais rendues, clé de production refusée, gardées si la valeur n\'est pas renvoyée', async () => {
     const t = makeHub({ nodes: NODES, start: false });
@@ -145,7 +155,10 @@ describe('mode debug: une session complète', { skip: !CHROME && 'pas de Chrome 
   it('un service qui plante: noté, redémarré, la session continue; hub redémarré: elle reprend; application introuvable: échec clair', async () => {
     const t = await debugHub(); let h2: ReturnType<typeof createHub> | null = null;
     try {
+      // navigateur de test plus lent que l'application (machine chargée): attendu, la session n'échoue pas
+      const br = t.hub.browsers as any; const call = br.call.bind(br); let miss = 2; br.call = async (k: string, path: string, body: any, ms?: number) => { if (body?.t === 'nav' && miss-- > 0) throw new Error('socket hang up'); return call(k, path, body, ms); };
       const id = t.hub.debug.start('demo', { branch: 'feat/boutique', watch: 'asked', sims: ['mail'] }).id; const s = await ready(t, id);
+      assert.ok(miss < 1, 'réessayé'); br.call = call;
       const ctr = () => dockerState(t).containers.find((c: any) => c.Name === `/hub-${s.app_run}-app`); process.kill(-ctr()._pid, 'SIGKILL');
       await waitFor(() => t.hub.debug.view(id).items.some(i => i.kind === 'down'), 20_000, 'arrêt noté').catch(() => {});
       await waitFor(() => ctr()?.State.Status === 'running', 40_000, 'redémarré'); assert.equal(t.hub.debug.row(id).state, 'ready');
@@ -180,6 +193,50 @@ services:
       assert.equal(by.front!.COULEUR, 'ble$u "x"'); assert.equal(by.front!.SEUL_FRONT, 'oui'); assert.equal(by.api!.SEUL_FRONT, undefined); assert.match(by.front!.NODE_OPTIONS!, /^--max-old-space-size=256 --import=data:/);
       assert.deepEqual(Object.keys(by.db!), ['MYSQL_ROOT_PASSWORD'], 'une image toute faite ne reçoit rien'); await t.hub.debug.stopSession(id); await waitFor(() => !dockerState(t).containers.length, 30_000, 'tout supprimé');
     } finally { await t.close(); }
+  });
+
+  it('données de test (Playwright): comptes en un clic, boîte e-mail, argent et IBAN de chaque clinique, retrait, agenda', async () => {
+    const t = await debugHub(); const srv = createServerFor(t.hub); await new Promise<void>(r => srv.listen(0, '127.0.0.1', r)); const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    const b = await chromium.launch({ executablePath: CHROME!, headless: true }); let app: Awaited<ReturnType<typeof appPage>> | null = null;
+    try {
+      const p = await b.newPage({ viewport: { width: 1500, height: 950 } }); const errs: string[] = []; p.on('pageerror', e => errs.push(e.message)); await p.goto(base); await openTab(p as any, 'debug'); await p.waitForSelector('#dbg-start');
+      assert.deepEqual(t.hub.debug.setup('demo').data, [], 'recette sans données de départ: rien à choisir'); const full = p.getByRole('button', { name: 'Complètes' }); assert.equal(await full.count(), 0);
+      writeFileSync(join(t.sb.brains, 'projects', 'demo', 'review.compose.yaml'), `x-hub-open: app
+services:
+  app:
+    build: { context: "\${HUB_REPO_DEMO}" }
+    ports: ["3000"]
+    command: ["node", "server.mjs"]
+    environment: { SEED_ON_BOOT: "true" }
+`);
+      t.hub.forgetConf('demo'); await p.reload(); await full.waitFor({ timeout: 10_000 }); assert.equal(await full.getAttribute('aria-pressed'), 'true'); await p.fill('#dbg-branch', 'feat/boutique'); await p.click('#dbg-start'); await p.waitForSelector('#dbg-frame', { timeout: 60_000 });
+      const id = await p.evaluate('window.__hub.dbg.id') as string; const run = t.hub.debug.row(id).app_run; app = await appPage(t, run); app.p.setDefaultTimeout(15_000); const V = () => t.hub.debug.view(id, true, true); const env = dockerState(t).containers.find((c: any) => c.Name === `/hub-${run}-app-1`).Config.Env as string[]; assert.ok(env.includes('SEED_MODE=lots') && env.includes('DEV_SIMULATION=true'));
+
+      // comptes: lus dans le journal de l'application; « Utiliser » connecte le navigateur partagé, sans compter ses essais comme des bugs
+      await p.click('#dbg-t-acc'); await p.locator('.dbg-accs li').nth(2).waitFor({ timeout: 20_000 }); assert.match((await p.locator('#dbg-accs').textContent())!, /demo-1234[\s\S]*Administration[\s\S]*Clinique[\s\S]*Patient/);
+      await p.click('[data-key="use:clinic@boutique.test"]'); await waitFor(async () => (await app!.p.locator('#cnx').textContent({ timeout: 1000 }).catch(() => '')) === 'clinic@boutique.test', 45_000, 'connecté dans l\'application'); await assert.rejects(t.hub.debug.login(id, 'inconnu@boutique.test'), /n'a pas accepté cette connexion/);
+      assert.deepEqual(V().items.map(i => i.title), [], 'chercher la page de connexion n\'est pas un bug');
+
+      // boîte e-mail: un e-mail par rendez-vous des exemples; sa mise en page à une adresse à part, sans script
+      await p.click('#dbg-t-sims'); await p.locator('.dbg-row').nth(3).waitFor({ timeout: 45_000 }); assert.equal(await p.locator('.dbg-row.new').count(), 4); await p.locator('.dbg-row').first().click(); await p.waitForSelector('.dbg-letter iframe');
+      assert.match((await p.frameLocator('.dbg-letter iframe').locator('h1').textContent())!, /Rendez-vous confirmé/); assert.equal(await p.locator('.dbg-row.new').count(), 3); const src = (await p.getAttribute('.dbg-letter iframe', 'src'))!; assert.match(src, /^\/mail\/[a-f0-9]{48}$/);
+      const page = await fetch(base + src); assert.match(page.headers.get('content-security-policy')!, /default-src 'none'/); assert.match(page.headers.get('content-security-policy')!, /sandbox/); assert.equal(page.headers.get('cache-control'), 'no-store'); assert.equal((await fetch(`${base}/mail/${'0'.repeat(48)}`)).status, 404);
+      await p.click('[data-key="plain:true"]'); assert.match((await p.locator('.dbg-letter .body').textContent())!, /CHF reçus/); await p.click('#dbg-allread'); await waitFor(async () => (await p.locator('.dbg-row.new').count()) === 0, 5000, 'tout lu');
+
+      // argent de chaque clinique: IBAN à vérifier, retrait à accepter; le hub agit avec le compte d'administration de l'application
+      await p.click('[data-key="sub:pay"]'); const alpes = p.locator('.dbg-clinic[data-clinic="1"]'), lac = p.locator('.dbg-clinic[data-clinic="2"]'); await alpes.waitFor({ timeout: 20_000 }); const can = (c: typeof alpes) => c.locator('.can strong').textContent().then(x => x!.replace(/[^0-9.,]/g, ''));
+      assert.deepEqual([await can(alpes), await can(lac)], ['119.50', '169.50']); assert.match((await lac.textContent())!, /IBAN à vérifier[\s\S]*dès que son IBAN est vérifié[\s\S]*DE89370400440532013000/);
+      await p.click('[data-key="ibok:2"]'); await lac.locator('.bdg', { hasText: 'IBAN vérifié' }).waitFor({ timeout: 15_000 }); await alpes.getByRole('button', { name: 'Accepter le retrait' }).click(); await alpes.locator('.bdg', { hasText: 'versé' }).waitFor({ timeout: 15_000 });
+      assert.equal(await can(alpes), '119.50'); assert.match((await alpes.textContent())!, /Solde dans l'application\s*119\.50/);
+
+      const home = async () => { await t.hub.debug.open(id, `${t.hub.debug.row(id).url}/`); await waitFor(async () => (await app!.p.title().catch(() => '')) === 'Boutique de démo', 15_000, 'accueil'); };
+      // Cal.com refuse l'e-mail du patient: la réservation payée échoue, on le voit dans l'agenda et dans l'e-mail reçu
+      await p.click('[data-key="sub:cal"]'); await p.click('[data-key="mode:email"]'); await p.waitForSelector('[data-key="mode:email"].on'); await home(); await app.click('#payer'); await waitFor(() => /\/mollie\/checkout\//.test(app!.p.url()), 15_000, 'page de paiement simulée'); await app.p.click('button[value=paid]');
+      await p.locator('.dbg-pays .bdg', { hasText: 'refusé' }).waitFor({ timeout: 25_000 }); assert.match((await p.locator('.dbg-pays li').first().textContent())!, /Attendee email is invalid/); await p.click('[data-key="sub:mail"]'); await p.locator('.dbg-row', { hasText: 'n\'a pas pu être créé' }).waitFor({ timeout: 20_000 });
+      // un lien vers le vrai site du service ouvre sa page simulée
+      await home(); await app.click('#agenda'); await waitFor(async () => /Connecter un agenda/.test((await app!.p.locator('h1').first().textContent({ timeout: 1000 }).catch(() => '')) ?? ''), 15_000, 'Cal.com simulé');
+      assert.deepEqual(errs, []); await t.hub.debug.stopSession(id); await p.click('[data-key="sub:pay"]').catch(() => {}); await waitFor(() => !dockerState(t).containers.length, 30_000, 'tout supprimé');
+    } finally { await app?.b.close().catch(() => {}); await b.close(); srv.closeAllConnections(); srv.close(); await t.close(); }
   });
 
   it('page « Mode debug » (Playwright): formulaire, navigateur partagé, panneau, 2e fenêtre, tâche en un clic', async () => {

@@ -4,12 +4,18 @@
 //  - WhatsApp (open-wa) : POST /whatsapp/api/sessions/<id>/messages/send-text
 //  - S3                 : PUT, GET, HEAD, DELETE /s3/<bucket>/<clé>  (fichiers en mémoire)
 //  - Didit              : /didit/v3/session/ …, et une page où la personne qui teste choisit Approuvé, Refusé ou En cours
+//  - Mollie             : /mollie/v2/… (mollie.mjs), page de paiement et connexion d'un compte
+//  - Cal.com            : /calcom/v2/… (calcom.mjs), connexion d'un agenda et réservations
 // Port 8026: ce que l'application et le navigateur de test utilisent (publié sur la VM quand l'application l'est).
-// Port 8027: la boîte d'envoi (/_box), lue par le hub seulement (jamais publié).
+// Port 8027: pour le hub seulement (jamais publié): la boîte d'envoi (/_box), un e-mail (/_mail), l'état des comptes et de
+// l'agenda (/_state), et ce que la personne décide dans le hub (/_act).
 // Aucune dépendance; tout est borné et perdu à l'arrêt.
 import { createServer } from 'node:http';
 import { createServer as createTcp } from 'node:net';
 import { createHmac, createHash, randomBytes } from 'node:crypto';
+import { createApp } from './app.mjs';
+import { createMollie } from './mollie.mjs';
+import { createCalcom } from './calcom.mjs';
 
 const PORT = Number(process.env.SIM_PORT || 8026), BOX = Number(process.env.SIM_BOX_PORT || 8027), SMTP = Number(process.env.SIM_SMTP_PORT || 1025);
 const PUBLIC = (process.env.SIM_PUBLIC || `http://hub-sim:${PORT}`).replace(/\/$/, '');
@@ -87,7 +93,7 @@ const smtp = createTcp((s) => {
 const read = (req, max) => new Promise((ok, ko) => { const b = []; let n = 0; req.on('data', (d) => { n += d.length; if (n > max) { ko(new Error('trop gros')); req.destroy(); } else b.push(d); }); req.on('end', () => ok(Buffer.concat(b))); req.on('error', ko); });
 const json = (res, code, x) => { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(x)); };
 const page = (res, title, body, code = 200) => { res.writeHead(code, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action *" });
-  res.end(`<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${esc(title)}</title><style>body{font:16px/1.55 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem;color:#1c1d21}button{font:inherit;padding:.7rem 1.1rem;border-radius:.6rem;border:1px solid #bbb;background:#fff;margin:.3rem .4rem .3rem 0;cursor:pointer;min-height:44px}.ok{background:#1b7f4b;color:#fff;border-color:#1b7f4b}.sim{color:#7a5a00;background:#fff4d6;padding:.4rem .7rem;border-radius:.5rem;display:inline-block}</style>${body}</html>`); };
+  res.end(`<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${esc(title)}</title><style>body{font:16px/1.55 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem;color:#1c1d21}button{font:inherit;padding:.7rem 1.1rem;border-radius:.6rem;border:1px solid #bbb;background:#fff;margin:.3rem .4rem .3rem 0;cursor:pointer;min-height:44px}.ok{background:#1b7f4b;color:#fff;border-color:#1b7f4b}.sim{color:#7a5a00;background:#fff4d6;padding:.4rem .7rem;border-radius:.5rem;display:inline-block}.err{color:#a3241b;font-weight:600}label{display:block;margin:0 0 .8rem;font-weight:600}input{display:block;width:100%;box-sizing:border-box;font:inherit;font-weight:400;padding:.6rem .7rem;margin-top:.25rem;border:1px solid #bbb;border-radius:.5rem}</style>${body}</html>`); };
 /** Corps « aws-chunked » des SDK récents (taille;signature, données…): seulement les données. */
 export function unchunk(b) {
   const o = []; let i = 0;
@@ -131,10 +137,14 @@ async function diditApi(req, res, p) {
   }
   return page(res, 'Vérification d\'identité simulée', '<p class="sim">Simulateur Didit, aucune vraie vérification</p><h1>Vérification d\'identité</h1><p>Choisis le résultat à renvoyer à l\'application.</p><form method="post"><button class="ok" name="d" value="ok">Approuvée</button><button name="d" value="no">Refusée</button><button name="d" value="wait">En cours d\'examen</button></form>');
 }
+const svc = createApp(); const kit = { add, svc, json, page, read, esc, cut, PUBLIC }; const mollie = createMollie(kit), calcom = createCalcom(kit);
 async function handle(req, res) {
-  const u = new URL(req.url || '/', 'http://x'); const p = u.pathname;
+  const u = new URL(req.url || '/', 'http://x'); const p = u.pathname; svc.seen(req);
+  if (p.startsWith('/mollie/')) return mollie.http(req, res, p.slice(7), u.searchParams);
+  if (p.startsWith('/calcom/')) return calcom.http(req, res, p.slice(7), u.searchParams);
   if (p.startsWith('/s3/')) return s3(req, res, p.slice(4));
   if (p.startsWith('/didit/')) return diditApi(req, res, p.slice(6));
+  if (p === '/_hello') { res.writeHead(204); return res.end(); }      // un service de l'application dit où il écoute (svc.seen)
   if (p === '/_out' && req.method === 'POST') { const h = cut((await read(req, 300)).toString(), 200); if (/^[A-Za-z0-9.-]+$/.test(h) && out.size < 200) out.add(h); res.writeHead(204); return res.end(); }
   if (req.method === 'POST' && /^\/whatsapp\/.*(send-text|sendText|messages)$/.test(p)) {
     const j = JSON.parse((await read(req, 200_000)).toString() || '{}'); const it = add({ kind: 'whatsapp', to: cut(j.chatId ?? j.to ?? j.recipient, 100).replace(/@.*/, ''), text: cut(typeof j.text === 'object' ? j.text?.body : j.text ?? j.message ?? j.content, 20_000) });
@@ -146,12 +156,24 @@ async function handle(req, res) {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline' https:; img-src * data:; font-src https: data:" });
     return res.end(it.html || `<!doctype html><meta charset="utf-8"><title>${esc(it.subject)}</title><pre style="white-space:pre-wrap;font:16px/1.5 system-ui;margin:2rem">${esc(it.text)}</pre>`);
   }
-  return page(res, 'Simulateurs du mode debug', '<h1>Simulateurs du mode debug</h1><p>E-mails, WhatsApp, fichiers et vérifications d\'identité de cette session restent ici. Les messages se lisent dans le hub.</p>', p === '/' ? 200 : 404);
+  return page(res, 'Simulateurs du mode debug', '<h1>Simulateurs du mode debug</h1><p>E-mails, WhatsApp, fichiers, paiements, rendez-vous et vérifications d\'identité de cette session restent ici. Tout se lit dans le hub.</p>', p === '/' ? 200 : 404);
+}
+/** Le port du hub. admin, patient: des comptes de démonstration, trouvés par le hub dans les journaux de l'application. */
+async function forHub(req, res) {
+  const u = new URL(req.url, 'http://x');
+  if (req.method === 'GET') {
+    const m = /^\/_mail\/([a-f0-9]{24})$/.exec(u.pathname); if (m) { const it = box.find((x) => x.id === m[1] && x.kind === 'mail'); return it ? json(res, 200, { html: it.html, text: it.text }) : json(res, 404, { error: 'e-mail introuvable' }); }
+    const after = Number(u.searchParams.get('after')) || 0; return json(res, 200, { seq, public: PUBLIC, items: box.filter((x) => x.n > after).slice(0, 50).map(({ html, ...x }) => x.kind === 'mail' ? { ...x, html: !!html, url: `${PUBLIC}/mail/${x.id}` } : x), out: [...out] });
+  }
+  const j = JSON.parse((await read(req, 20_000)).toString() || '{}'); const acc = (x) => (typeof x?.email === 'string' && typeof x?.password === 'string' ? x : null); const admin = acc(j.admin);
+  if (u.pathname === '/_state') return json(res, 200, { mollie: mollie.state(), calcom: calcom.state(), app: j.wallets === true ? await svc.wallets(admin) : null });
+  if (u.pathname === '/_act') { try { return json(res, 200, { ok: true, ...await ({ mollie: () => mollie.act(j), calcom: () => calcom.act(j), app: () => (j.what === 'examples' ? svc.examples(admin, acc(j.patient), (id) => mollie.act({ what: 'pay', id, to: 'paid' })) : svc.act(admin, j)) }[j.on] ?? (() => { throw new Error('action inconnue'); }))() }); } catch (e) { return json(res, 409, { error: cut(e.message, 400) }); } }
+  return json(res, 404, { error: 'introuvable' });
 }
 const guard = (f) => (req, res) => { Promise.resolve().then(() => f(req, res)).catch((e) => { if (!res.headersSent) res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' }); res.end(String(e.message)); }); };
 if (!process.env.SIM_NO_LISTEN) {
   createServer(guard(handle)).listen(PORT, '0.0.0.0');
-  createServer(guard((req, res) => { const after = Number(new URL(req.url, 'http://x').searchParams.get('after')) || 0; json(res, 200, { seq, items: box.filter((x) => x.n > after).slice(0, 50).map(({ html, ...x }) => x.kind === 'mail' ? { ...x, url: `${PUBLIC}/mail/${x.id}` } : x), out: [...out] }); })).listen(BOX, '0.0.0.0');
+  createServer(guard(forHub)).listen(BOX, '0.0.0.0');
   smtp.listen(SMTP, '0.0.0.0', () => console.log('simulateurs prêts'));
   for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => process.exit(0));
 }

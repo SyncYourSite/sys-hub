@@ -88,11 +88,11 @@ export class Browsers {
     const t = await this.start({ id: key, pipeline_run_id: null } as RunRow, node, { repo: '', branch: '', browser: true, owner: key }); return t.browser_container!;
   }
   /** Mode debug: une requête du hub à la visionneuse (erreurs relevées, capture, taille d'écran…), par le même relais. */
-  async call(key: string, path: string, body?: unknown): Promise<{ status: number; data: Buffer }> {
+  async call(key: string, path: string, body?: unknown, ms = 15_000): Promise<{ status: number; data: Buffer }> {
     const b = this.row(key); const host = b && this.o.nodes().find(n => n.id === b.host); if (!b || !host) throw new Error('navigateur de test absent');
     const t = await this.tunnel(b.key, host); t.agent ??= new Agent({ keepAlive: true, maxSockets: 8, timeout: 60_000 });
     return new Promise((ok, ko) => {
-      const req = httpRequest({ host: '127.0.0.1', port: t.port, agent: t.agent, method: body === undefined ? 'GET' : 'POST', path: `${path}${path.includes('?') ? '&' : '?'}t=${b.token}`, timeout: 15_000,
+      const req = httpRequest({ host: '127.0.0.1', port: t.port, agent: t.agent, method: body === undefined ? 'GET' : 'POST', path: `${path}${path.includes('?') ? '&' : '?'}t=${b.token}`, timeout: ms,
         headers: body === undefined ? {} : { 'content-type': 'application/json' } }, (r) => {
         const d: Buffer[] = []; let n = 0; r.on('data', (x: Buffer) => { n += x.length; if (n > 12 * 1024 * 1024) req.destroy(new Error('réponse trop grosse')); else d.push(x); });
         r.on('end', () => ok({ status: r.statusCode ?? 0, data: Buffer.concat(d) })); r.on('error', ko);

@@ -206,10 +206,20 @@ forced command carries the orders, and a single journal records everything.
 ### Debug mode: test the application from A to Z
 
 - **The whole application, with nothing really sent**: pick a branch, and the hub starts its containers on the Docker VM
-  with simulated services next to them (e-mail, WhatsApp, S3 files, Didit identity checks; Mollie and Cal.com when the
-  application can simulate them with `DEV_SIMULATION`). Every message it "sends" can be read in the *Messages* tab, and its
-  links open in the test browser. To try a real test account, switch a service to *Réel* and add your ENV variables: they
-  stay on the hub, which never shows them again and refuses production keys (`live_…`).
+  with simulated services next to them: Mollie payments, Cal.com bookings, e-mail, WhatsApp, S3 files and Didit identity
+  checks. To try a real test account, switch a service to *Réel* and add your ENV variables: they stay on the hub, which
+  never shows them again and refuses production keys (`live_…`).
+- **Test data and accounts, ready to use**: when the project's review recipe creates starting data (`SEED_…` variables),
+  choose a full or a light set. The *Comptes* tab lists the demo accounts found in the application's logs, and signs the
+  test browser in with one click. With the full set, the hub also makes a few payments, an IBAN and a withdrawal.
+- **A test mailbox**: every e-mail the application sends arrives in *Simulateurs › E-mails*, sorted by recipient and shown
+  as its recipient would see it. Its links open in the test browser.
+- **Payments, clinic by clinic**: you decide whether each Mollie payment goes through, is refused, expires or is refunded,
+  and the application is told as Mollie would do it. If the application has a wallet administration API the hub
+  knows, you see what each clinic received and can withdraw, and you verify or refuse its IBAN and its withdrawals. Valid
+  and wrong test IBANs are ready to copy.
+- **Bookings**: the simulated Cal.com accepts bookings, or refuses them the way the real one does (e-mail address refused,
+  slot taken, service down), to check what the application does then. You can also cancel a booking from Cal.com.
 - **A browser shared with an assistant**: it is shown in the hub, in desktop, iPad or iPhone size. In desktop size it
   fills the free space and follows your window. The assistant sees the same page as you. Ask it what to test, or to do it
   for you: it takes control of the screen, and *Reprendre la main* stops it at once.
@@ -224,6 +234,8 @@ forced command carries the orders, and a single journal records everything.
   Host* Docker VM.
 
 <p align="center"><img src="docs/screenshots/debug-mode.png" alt="Debug mode: the application in the shared browser, with the problems found on the side, each one ready to become a task" width="100%"></p>
+
+<p align="center"><img src="docs/screenshots/debug-payments.png" alt="Debug mode, payments: what each clinic received and can withdraw, its IBAN to verify and its withdrawal to approve" width="100%"></p>
 
 ### Live, everywhere
 

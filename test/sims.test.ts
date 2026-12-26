@@ -34,7 +34,7 @@ describe('simulateurs du mode debug', () => {
     const r = await talk(['EHLO app', 'AUTH LOGIN', Buffer.from('u').toString('base64'), Buffer.from('p').toString('base64'), 'MAIL FROM:<a@exemple.test>', 'RCPT TO:<client@exemple.test>', 'DATA', mail, 'AUTH PLAIN AHUAcA==', 'QUIT']);
     assert.deepEqual(r.map(x => x.slice(0, 3)), ['220', '250', '334', '334', '235', '250', '250', '354', '250', '235', '221']);
     const m = (await box()).items.find(x => x.kind === 'mail'); assert.equal(m.subject, 'Confirmé'); assert.equal(m.from, 'Boutique démo <boutique@exemple.test>'); assert.match(m.text, /^Réservé : https:\/\/exemple\.test\/a\?x=1\r?\n\.fin/);
-    assert.deepEqual(m.links, ['https://exemple.test/ok?a=1&b=2', 'https://exemple.test/a?x=1']); assert.deepEqual(m.files, ['facture.pdf']); assert.equal(m.html, undefined, 'le HTML reste au simulateur');
+    assert.deepEqual(m.links, ['https://exemple.test/ok?a=1&b=2', 'https://exemple.test/a?x=1']); assert.deepEqual(m.files, ['facture.pdf']); assert.equal(m.html, true, 'le HTML reste au simulateur'); assert.match((await (await fetch(`${boxUrl}/_mail/${m.id}`)).json()).html, /Clique/); assert.equal((await fetch(`${boxUrl}/_mail/${'0'.repeat(24)}`)).status, 404);
     const v = await fetch(m.url); assert.match(v.headers.get('content-security-policy')!, /default-src 'none'/); assert.match(await v.text(), /Clique/);
   });
 
@@ -63,5 +63,59 @@ describe('simulateurs du mode debug', () => {
       assert.equal(hooks.length, 1); assert.equal(hooks[0]!.sig, createHmac('sha256', 'secret-sim').update(hooks[0]!.body).digest('hex')); assert.deepEqual([JSON.parse(hooks[0]!.body).status, JSON.parse(hooks[0]!.body).vendor_data], ['Declined', 'u1']);
       assert.equal((await fetch(`${base}/didit/verify/${'0'.repeat(32)}`)).status, 404);
     } finally { app.closeAllConnections(); app.close(); }
+  });
+
+  /** Une fausse application: garde les notifications reçues; api appelle un simulateur comme elle le ferait. */
+  async function client() {
+    const hooks: { path: string; body: string; sig: string }[] = []; const app = createServer((q, r) => { let b = ''; q.on('data', d => { b += d; }); q.on('end', () => { hooks.push({ path: q.url!, body: b, sig: String(q.headers['x-cal-signature-256'] ?? '') }); r.end('{}'); }); });
+    await new Promise<void>(r => app.listen(0, '127.0.0.1', r)); const port = (app.address() as AddressInfo).port; const me = `http://127.0.0.1:${port}`;
+    const api = async (path: string, body?: unknown, o: { method?: string; auth?: string } = {}) => { const r = await fetch(base + path, { method: o.method ?? (body === undefined ? 'GET' : 'POST'), headers: { 'content-type': 'application/json', 'x-sim-port': String(port), ...(o.auth ? { authorization: `Bearer ${o.auth}` } : {}) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }); return { status: r.status, j: await r.json().catch(() => null) as any }; };
+    const form = (url: string, f: Record<string, string>) => fetch(url, { method: 'POST', body: new URLSearchParams(f), redirect: 'manual' });
+    const act = async (b: unknown) => { const r = await fetch(`${boxUrl}/_act`, { method: 'POST', body: JSON.stringify(b) }); return { status: r.status, j: await r.json() as any }; };
+    const state = async () => (await (await fetch(`${boxUrl}/_state`, { method: 'POST', body: '{}' })).json()) as any;
+    return { hooks, me, api, form, act, state, close: () => { app.closeAllConnections(); app.close(); } };
+  }
+
+  it('Mollie: chaque paiement attend une décision, l\'application est prévenue, remboursement au centime, total par clinique', async () => {
+    const c = await client();
+    try {
+      const make = (value: string, clinicId: number) => c.api('/mollie/v2/payments', { amount: { currency: 'CHF', value }, description: 'Soin', redirectUrl: `${c.me}/retour`, webhookUrl: 'https://api.exemple.test/api/hook?a=1', metadata: { clinicId } });
+      const a = (await make('120.50', 7)).j; assert.equal(a.status, 'open'); assert.match(a._links.checkout.href, /\/mollie\/checkout\/tr_sim/); assert.equal((await make('0', 7)).status, 422);
+      assert.match(await (await fetch(a._links.checkout.href)).text(), /120\.50 CHF[\s\S]*Carte refusée/); const back = await c.form(a._links.checkout.href, { d: 'paid' }); assert.deepEqual([back.status, back.headers.get('location')], [303, `${c.me}/retour`]);
+      assert.deepEqual(c.hooks.map(x => [x.path, x.body]), [['/api/hook?a=1', `id=${a.id}`]], 'à l\'adresse de l\'application, jamais au vrai domaine'); assert.equal((await c.api(`/mollie/v2/payments/${a.id}`)).j.status, 'paid');
+      const b = (await make('80.00', 9)).j; assert.equal((await c.act({ on: 'mollie', what: 'pay', id: b.id, to: 'failed' })).j.hook, '200'); assert.equal((await c.api(`/mollie/v2/payments/${b.id}`)).j.details.failureReason, 'card_declined'); assert.equal((await c.act({ on: 'mollie', what: 'pay', id: b.id, to: 'paid' })).status, 409, 'une seule décision');
+      assert.equal((await c.act({ on: 'mollie', what: 'refund', id: a.id, amount: 2050 })).status, 200); assert.equal((await c.api(`/mollie/v2/payments/${a.id}`)).j.amountRemaining.value, '100.00', 'montant en centimes'); assert.equal((await c.act({ on: 'mollie', what: 'refund', id: a.id, amount: 10001 })).status, 409);
+      const by = Object.fromEntries((await c.state()).mollie.accounts.map((x: any) => [x.key, x])); assert.deepEqual([by[7].received, by[7].refunded, by[7].paid, by[9].received], [12050, 2050, 1, 0]);
+    } finally { c.close(); }
+  });
+
+  it('Mollie Connect: IBAN faux refusé, compte en attente puis vérifié, argent routé puis versé', async () => {
+    const c = await client();
+    try {
+      const l = (await c.api('/mollie/v2/client-links', { name: 'Clinique du Lac', owner: { email: 'lac@exemple.test', givenName: 'Léa', familyName: 'Dupont' } })).j._links.clientLink.href; const url = `${l}&redirect_uri=${encodeURIComponent(`${c.me}/mollie?x=1`)}&state=abc&scope=payments.read`;
+      const f = { name: 'Clinique du Lac', holder: 'Léa Dupont', d: 'wait' }; assert.match(await (await c.form(url, { ...f, iban: 'CH93 0076 2011 6238 5295 8' })).text(), /Cet IBAN est faux/);
+      const to = new URL((await c.form(url, { ...f, iban: 'CH93 0076 2011 6238 5295 7' })).headers.get('location')!); assert.deepEqual([to.pathname, to.searchParams.get('x'), to.searchParams.get('state')], ['/mollie', '1', 'abc']);
+      const grant = () => fetch(`${base}/mollie/oauth2/tokens`, { method: 'POST', body: new URLSearchParams({ grant_type: 'authorization_code', code: to.searchParams.get('code')! }) }); const tok = (await (await grant()).json()) as any; assert.match(tok.access_token, /^access_sim_org_/); assert.equal((await grant()).status, 400, 'un code sert une fois');
+      const mine = (p: string) => c.api(`/mollie/v2/${p}`, undefined, { auth: tok.access_token }); assert.equal((await mine('onboarding/me')).j.canReceivePayments, false); const id = (await mine('organizations/me')).j.id;
+      assert.equal((await c.act({ on: 'mollie', what: 'org', id, to: 'ok' })).status, 200); assert.equal((await mine('onboarding/me')).j.canReceivePayments, true);
+      const p = (await c.api('/mollie/v2/payments', { amount: { currency: 'CHF', value: '100.00' } })).j; await c.act({ on: 'mollie', what: 'pay', id: p.id, to: 'paid' }); const r = (value: string) => c.api(`/mollie/v2/payments/${p.id}/routes`, { amount: { currency: 'CHF', value }, destination: { type: 'organization', organizationId: id } });
+      assert.equal((await r('90.00')).status, 201); assert.equal((await r('10.01')).status, 422, 'pas plus que le paiement'); assert.equal((await mine('balances/primary')).j.availableAmount.value, '90.00');
+      assert.equal((await c.act({ on: 'mollie', what: 'payout', id })).status, 200); assert.equal((await c.act({ on: 'mollie', what: 'payout', id })).status, 409, 'plus rien à verser'); const o = (await c.state()).mollie.orgs.find((x: any) => x.id === id); assert.deepEqual([o.balance, o.paidOut, o.iban], [0, 9000, 'CH9300762011623852957']);
+    } finally { c.close(); }
+  });
+
+  it('Cal.com: créneaux, réservation, créneau pris, e-mail refusé comme le vrai, annulation annoncée et signée', async () => {
+    const c = await client();
+    try {
+      const to = new URL((await c.form(`${base}/calcom/auth/oauth2/authorize?redirect_uri=${encodeURIComponent(`${c.me}/cal`)}&state=s1`, { d: 'ok', name: 'Dr Test', email: 'dr@exemple.test' })).headers.get('location')!); assert.equal(to.searchParams.get('state'), 's1');
+      const auth = (await c.api('/calcom/v2/auth/oauth2/token', { code: to.searchParams.get('code') })).j.access_token as string; const cal = (p: string, b?: unknown) => c.api(`/calcom/v2/${p}`, b, { auth });
+      const type = (await cal('event-types')).j.data[0].id; await cal('webhooks', { subscriberUrl: 'https://api.exemple.test/api/cal/hook', triggers: ['BOOKING_CANCELLED'], active: true, secret: 'sss' });
+      const slots = async () => Object.values((await cal(`slots?eventTypeId=${type}`)).j.data).flat().map((x: any) => x.start) as string[]; const start = (await slots())[0]!; assert.match(start, /T09:00:00\.000\+0[12]:00$|T\d\d:[03]0:00/);
+      const book = (email: string) => cal('bookings', { start, eventTypeId: type, attendee: { name: 'Léa', email, timeZone: 'Europe/Zurich' } }); const ok = await book('lea@exemple.test'); assert.equal(ok.status, 201); assert.ok(!(await slots()).includes(start), 'le créneau n\'est plus proposé');
+      const taken = await book('max@exemple.test'); assert.equal(taken.status, 400); assert.match(taken.j.error.message, /already has booking/);
+      await c.act({ on: 'calcom', what: 'mode', to: 'email' }); assert.match((await book('lea@exemple.test')).j.error.message, /Attendee email is invalid/); await c.act({ on: 'calcom', what: 'mode', to: 'down' }); assert.ok((await cal('slots')).status >= 500); await c.act({ on: 'calcom', what: 'mode', to: 'ok' }); assert.equal((await c.act({ on: 'calcom', what: 'mode', to: 'x' })).status, 409);
+      assert.equal((await c.act({ on: 'calcom', what: 'cancel', id: ok.j.data.uid })).j.hook, '200'); const h = c.hooks.at(-1)!; assert.equal(h.path, '/api/cal/hook'); assert.equal(h.sig, createHmac('sha256', 'sss').update(h.body).digest('hex')); assert.equal(JSON.parse(h.body).payload.uid, ok.j.data.uid);
+      const st = (await c.state()).calcom; assert.deepEqual(st.bookings.map((x: any) => x.status), ['refused', 'refused', 'cancelled']); assert.deepEqual(st.agendas.map((x: any) => x.name), ['Dr Test']);
+    } finally { c.close(); }
   });
 });

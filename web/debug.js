@@ -1,13 +1,14 @@
 // Page « Mode debug »: l'application complète d'une branche dans un navigateur partagé avec l'assistant, et à côté (ou dans une
-// 2e fenêtre) le panneau: discussion, bugs à transformer en tâches, messages envoyés aux simulateurs, journaux.
+// 2e fenêtre) le panneau: discussion, bugs à transformer en tâches, simulateurs et comptes de test (web/debugsims.js), journaux.
 // Le cadre du navigateur n'est construit qu'une fois par session: les mises à jour ne touchent qu'au reste.
 import { S, $, h, fill, api, toast, ago, clock, confirmDialog, draft, emptyState, imagePicker, labelFor, thumbs, typing } from './core.js';
 import { imagesReady } from './blocks.js';
 import { icon } from './flow.js';
 import { buildLog } from './buildlog.js';
 import { shotButton } from './observer.js';
+import { accShell, drawAccounts, drawSims, simShell, unread } from './debugsims.js';
 
-const D = () => (S.dbg ||= { project: '', info: null, id: null, view: null, tab: 'chat', open: new Set(), journal: 'all', url: null, win: null, form: null, at: 0, err: '' });
+const D = () => (S.dbg ||= { project: '', info: null, id: null, view: null, tab: 'chat', sub: 'mail', open: new Set(), journal: 'all', url: null, win: null, form: null, at: 0, err: '' });
 /** 2e fenêtre: /?panel=<session>#debug n'affiche que le panneau. */
 export const PANEL = (() => { const p = new URLSearchParams(location.search).get('panel') || ''; return /^d_[0-9a-f]{12}$/.test(p) ? p : null; })();
 if (PANEL) document.documentElement.classList.add('dbg-solo');
@@ -17,7 +18,6 @@ const DEVICES = [['desktop', 'Ordinateur', 'laptop'], ['ipad', 'iPad', 'layout']
 const WATCH = [['always', 'En continu', 'Claude regarde l\'écran pendant que tu testes, et à chaque erreur. C\'est ce qui consomme le plus ton usage Claude.'], ['errors', 'À chaque erreur', 'Claude se réveille quand une nouvelle erreur apparaît. Usage modéré.'], ['asked', 'Sur demande', 'Claude n\'agit que quand tu lui écris. Le hub continue de relever les erreurs.']];
 const MODELS = [['sonnet', 'Sonnet (rapide)'], ['opus', 'Opus (plus précis, plus lent)'], ['haiku', 'Haiku (le plus léger)'], ['', 'Celui de la machine']];
 const KIND = { error: 'bolt', console: 'term', request: 'globe', slow: 'clock', container: 'box', down: 'box', found: 'agent', user: 'person' };
-const BOX = { mail: ['doc', 'E-mail'], whatsapp: ['comment', 'WhatsApp'], file: ['file', 'Fichier'], identity: ['shield', 'Identité'] };
 const ASKS = ['Que dois-je tester ensuite ?', 'Teste toi-même le parcours principal', 'Explique la dernière erreur', 'Vérifie cette page sur iPhone'];
 const plural = (n, one, many) => `${n} ${n > 1 ? many : one}`;
 const post = (path, body = {}) => api(path, 'POST', body);
@@ -33,7 +33,7 @@ async function loadInfo(force = false) {
   catch (e) { d.err = e.message; }
 }
 async function loadView(id) {
-  const d = D(); d.id = id; const v = await api(`/api/debug/${id}${d.tab === 'journal' ? '?events=1' : ''}`); if (d.id !== id) return;
+  const d = D(); d.id = id; const v = await api(`/api/debug/${id}${d.tab === 'journal' ? '?events=1' : ['sims', 'acc'].includes(d.tab) ? '?sims=1' : ''}`); if (d.id !== id) return;
   const was = d.view && d.view.id === id ? d.view.state : null; d.view = v; if (was && was !== v.state) d.at = 0;
 }
 let pulling = false; let again = false;
@@ -66,7 +66,7 @@ function draw() {
 
 // ───────────── formulaire de départ ─────────────
 function formState(i) {
-  const d = D(); if (!d.form) d.form = { branch: d.want || i.base, sims: new Set(i.sims.map((s) => s.id)), env: i.env.map((e) => ({ ...e, saved: true, value: null })), watch: 'always', model: 'sonnet', control: true };
+  const d = D(); if (!d.form) d.form = { branch: d.want || i.base, sims: new Set(i.sims.map((s) => s.id)), env: i.env.map((e) => ({ ...e, saved: true, value: null })), watch: 'always', model: 'sonnet', control: true, data: i.data.length ? i.data[0].id : '' };
   if (d.want) { d.form.branch = d.want; d.want = null; } return d.form;
 }
 function buildForm(el) {
@@ -84,6 +84,8 @@ function buildForm(el) {
     i.missing ? h('div', { class: 'dbg-miss', role: 'status' }, h('span', { text: i.missing }), h('button', { onclick: () => S.hooks.goTab(/Infrastructure/.test(i.missing) ? 'infra' : 'settings'), text: /Infrastructure/.test(i.missing) ? 'Ouvrir Infrastructure' : 'Ouvrir les réglages' })) : null,
     h('section', { class: 'dbg-card' }, h('h3', { text: 'Ce que tu testes' }), h('div', { class: 'dbg-f' }, labelFor('Branche', branch), branch, h('datalist', { id: 'dbg-branches' }, branches.map((b) => h('option', { value: b })))),
       i.target ? h('p', { class: 'hint', text: `L'application tourne dans des conteneurs sur ${i.target.host}, construits par ${i.target.node}. Le premier démarrage peut prendre plusieurs minutes.` }) : null),
+    i.data.length ? (() => { const say = h('p', { class: 'hint', id: 'dbg-data-why' }); const show = () => { say.textContent = `${i.data.find((x) => x.id === f.data)?.what ?? ''} Créées dans une base neuve, effacée à la fin.`; }; show();
+      return h('section', { class: 'dbg-card' }, h('h3', { text: 'Données de test' }), h('div', { class: 'dbg-f' }, h('span', { class: 'lbl', text: 'Quantité' }), seg('Quantité', i.data.map((x) => [x.id, x.label]), () => f.data, (x) => { f.data = x; show(); })), say); })() : null,
     h('section', { class: 'dbg-card' }, h('h3', { text: 'Services externes' }), h('p', { class: 'hint', text: 'Simulé : le hub joue le rôle du service, et tu vois ce qui est envoyé. Réel : l\'application utilise les variables ci-dessous, avec tes clés de test.' }),
       h('ul', { class: 'dbg-sims' }, i.sims.map((s) => h('li', {}, h('div', {}, h('b', { text: s.label }), h('span', { class: 'hint', text: s.what })), seg(s.label, [['sim', 'Simulé'], ['real', 'Réel']], () => (f.sims.has(s.id) ? 'sim' : 'real'), (v) => { if (v === 'sim') f.sims.add(s.id); else f.sims.delete(s.id); }))))),
     h('section', { class: 'dbg-card' }, h('h3', { text: 'Variables ENV' }), h('p', { class: 'hint', text: 'Données à l\'application à la place des valeurs habituelles, seulement en mode debug. Mets seulement des clés de test. Le hub les garde pour tes prochaines sessions et ne les réaffiche jamais.' }), h('div', { id: 'dbg-env' })),
@@ -107,7 +109,7 @@ async function start(btn) {
   const ok = await tryDo(async () => {
     const r0 = await api(`/api/debug/project/${p}/env`, 'PUT', { env: f.env.filter((e) => e.name).map((e) => ({ service: e.service, name: e.name, ...(e.value === null ? {} : { value: e.value }) })) });
     f.env = r0.env.map((e) => ({ ...e, saved: true, value: null }));
-    const r = await post(`/api/debug/project/${p}`, { branch: f.branch, sims: [...f.sims], watch: f.watch, model: f.model, control: f.control }); d.tab = 'chat'; await loadView(r.id);
+    const r = await post(`/api/debug/project/${p}`, { branch: f.branch, sims: [...f.sims], watch: f.watch, model: f.model, control: f.control, data: f.data }); d.tab = 'chat'; await loadView(r.id);
   });
   btn.disabled = false; if (ok) draw();
 }
@@ -169,19 +171,20 @@ function drawScreen(v) {
 function put(sel, what, build) { const el = $(sel); if (!el) return false; const sig = JSON.stringify(what); if (el.dataset.sig === sig) return false; el.dataset.sig = sig; fill(el, build()); return true; }
 
 // ───────────── panneau ─────────────
-const TABS = [['chat', 'Assistant'], ['bugs', 'Bugs'], ['box', 'Messages'], ['journal', 'Journal']];
+const TABS = [['chat', 'Assistant'], ['bugs', 'Bugs'], ['sims', 'Simulateurs'], ['acc', 'Comptes'], ['journal', 'Journal']];
+const KIT = { D, put, post, tryDo, toast, pull: () => pull(), draw: () => draw() };
 function panel() {
   return h('aside', { class: 'dbg-panel', id: 'dbg-panel', 'aria-label': 'Panneau du mode debug' }, h('div', { class: 'dbg-tabs', role: 'tablist', id: 'dbg-tabs', onkeydown: tabKeys }), h('div', { class: 'dbg-body', id: 'dbg-body', role: 'tabpanel' }));
 }
 function tabKeys(e) { const n = { ArrowRight: 1, ArrowLeft: -1 }[e.key]; if (!n) return; e.preventDefault(); const i = TABS.findIndex((t) => t[0] === D().tab); setTab(TABS[(i + n + TABS.length) % TABS.length][0]); $(`#dbg-t-${D().tab}`)?.focus(); }
-function setTab(t) { const d = D(); d.tab = t; draw(); if (t === 'journal') void pull(); }
+function setTab(t) { const d = D(); d.tab = t; draw(); if (['journal', 'sims', 'acc'].includes(t)) void pull(); }
 function drawPanel(v) {
   const d = D(); if (!$('#dbg-panel')) return;
-  const todo = v.items.filter((i) => i.state === 'new').length;
-  put('#dbg-tabs', [d.tab, todo, v.box.length], () => TABS.map(([k, t]) => h('button', { id: `dbg-t-${k}`, role: 'tab', 'aria-selected': d.tab === k ? 'true' : 'false', 'aria-controls': 'dbg-body', tabindex: d.tab === k ? '0' : '-1', onclick: () => setTab(k) }, t,
-    k === 'bugs' && todo ? h('span', { class: 'cnt attn', text: String(todo) }) : k === 'box' && v.box.length ? h('span', { class: 'cnt', text: String(v.box.length) }) : null)));
-  const b = $('#dbg-body'); const key = `${v.id}:${d.tab}`; if (b.dataset.tab !== key) { b.dataset.tab = key; b.dataset.sig = ''; b.setAttribute('aria-labelledby', `dbg-t-${d.tab}`); fill(b, { chat: chatShell, bugs: bugShell, box: () => h('div', { class: 'dbg-list', id: 'dbg-boxes' }), journal: logShell }[d.tab](v)); }
-  ({ chat: drawChat, bugs: drawBugs, box: drawBox, journal: drawLog }[d.tab])(v);
+  const todo = v.items.filter((i) => i.state === 'new').length; const news = unread(v);
+  put('#dbg-tabs', [d.tab, todo, news], () => TABS.map(([k, t]) => h('button', { id: `dbg-t-${k}`, role: 'tab', 'aria-selected': d.tab === k ? 'true' : 'false', 'aria-controls': 'dbg-body', tabindex: d.tab === k ? '0' : '-1', onclick: () => setTab(k) }, t,
+    k === 'bugs' && todo ? h('span', { class: 'cnt attn', text: String(todo) }) : k === 'sims' && news ? h('span', { class: 'cnt', title: `${plural(news, 'e-mail non lu', 'e-mails non lus')}`, text: String(news) }) : null)));
+  const b = $('#dbg-body'); const key = `${v.id}:${d.tab}`; if (b.dataset.tab !== key) { b.dataset.tab = key; b.dataset.sig = ''; b.setAttribute('aria-labelledby', `dbg-t-${d.tab}`); fill(b, { chat: chatShell, bugs: bugShell, sims: simShell, acc: accShell, journal: logShell }[d.tab](v)); }
+  ({ chat: drawChat, bugs: drawBugs, sims: (x) => drawSims(x, KIT), acc: (x) => drawAccounts(x, KIT), journal: drawLog }[d.tab])(v);
 }
 
 // discussion avec l'assistant
@@ -249,15 +252,6 @@ function drawBugs(v) {
     return [n.length ? h('ul', {}, n.map(bug)) : emptyState('Aucun bug à trier', v.state === 'ready' ? 'Les erreurs de la page et des conteneurs arrivent ici toutes seules.' : ''),
       t.length ? [h('h3', { text: `Devenus des tâches · ${t.length}` }), h('ul', {}, t.map(bug))] : null, x.length ? h('details', { 'data-key': 'dbg-ign', open: D().ign ? true : null, ontoggle: (e) => { D().ign = e.target.open; } }, h('summary', { text: `Ignorés · ${x.length}` }), h('ul', {}, x.map(bug))) : null];
   });
-}
-
-// messages arrêtés par les simulateurs: jamais partis, et leurs liens s'ouvrent dans le navigateur de test
-function drawBox(v) {
-  const go = (u, t) => h('button', { class: 'sm', title: u, disabled: v.state !== 'ready', onclick: () => tryDo(() => post(`/api/debug/${v.id}/open`, { url: u }), 'Ouvert dans le navigateur de test.') }, icon('globe', 'xs'), t);
-  const host = (u) => { try { const x = new URL(u); return `${x.pathname}${x.search}`.slice(0, 40) || '/'; } catch { return u.slice(0, 40); } };
-  put('#dbg-boxes', [v.box, v.state, v.sims], () => [h('p', { class: 'hint', text: v.sims.length ? 'Ce que l\'application a envoyé aux services simulés. Rien n\'est parti.' : 'Aucun service simulé dans cette session : les messages partent par tes propres variables.' }),
-    v.box.length ? h('ul', {}, v.box.map((m) => { const [ic, t] = BOX[m.kind] || ['doc', 'Message']; return h('li', { class: 'dbg-mail' }, h('div', { class: 'k' }, icon(ic, 'xs'), t, m.status ? h('span', { class: 'bdg', text: m.status }) : null, h('time', { text: clock(m.ts) })), h('div', { class: 't', text: m.subject || m.name || (m.text || '').split('\n')[0] || '(sans titre)' }), m.to ? h('div', { class: 'meta', text: `à ${m.to}` }) : null,
-      m.text && m.kind !== 'file' ? h('details', {}, h('summary', { text: 'Lire' }), h('p', { class: 'body', text: m.text })) : null, m.files?.length ? h('div', { class: 'meta', text: `Pièces jointes : ${m.files.join(', ')}` }) : null, h('div', { class: 'acts' }, m.url ? go(m.url, m.kind === 'identity' ? 'Décider' : 'Afficher') : null, (m.links || []).slice(0, 4).map((u) => go(u, host(u))))); })) : emptyState('Aucun message pour l\'instant', 'Un e-mail, un WhatsApp, un fichier ou une vérification d\'identité apparaît ici dès que l\'application l\'envoie.')]);
 }
 
 // journal: ce que le hub relève (page, requêtes, conteneurs, gestes)

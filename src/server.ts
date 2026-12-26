@@ -26,7 +26,7 @@ import { OBS_PREFIX } from './obsidian.ts';
 
 const WEB = join(fileURLToPath(new URL('..', import.meta.url)), 'web');
 const STATIC: Record<string, string> = { '/': 'index.html', '/index.html': 'index.html', '/style.css': 'style.css', '/ui.css': 'ui.css', '/cockpit.css': 'cockpit.css', '/debug.css': 'debug.css' };
-for (const m of ['app', 'core', 'blocks', 'canvas', 'drawer', 'pages', 'console', 'buildlog', 'notify', 'flow', 'story', 'infra', 'agents', 'projects', 'workflows', 'claude', 'vsweb', 'github', 'bot', 'brains', 'plane', 'docker', 'shell', 'team', 'cockpit', 'tasks', 'gitview', 'settings', 'preview', 'observer', 'apps', 'containers', 'nodeedit', 'debug']) STATIC[`/${m}.js`] = `${m}.js`;
+for (const m of ['app', 'core', 'blocks', 'canvas', 'drawer', 'pages', 'console', 'buildlog', 'notify', 'flow', 'story', 'infra', 'agents', 'projects', 'workflows', 'claude', 'vsweb', 'github', 'bot', 'brains', 'plane', 'docker', 'shell', 'team', 'cockpit', 'tasks', 'gitview', 'settings', 'preview', 'observer', 'apps', 'containers', 'nodeedit', 'debug', 'debugsims']) STATIC[`/${m}.js`] = `${m}.js`;
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
 const SEC = {
   'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
@@ -799,7 +799,7 @@ export function createServerFor(hub: Hub): Server {
           throw new HttpError(404, 'introuvable');
         }
         if (b) {
-          if (m === 'GET' && !c) return send(res, 200, dbg.view(b, url.searchParams.get('events') === '1'));
+          if (m === 'GET' && !c) return send(res, 200, dbg.view(b, url.searchParams.get('events') === '1', url.searchParams.get('sims') === '1'));
           if (m === 'POST') {
             if (c === 'browser') { const x = await hub.browsers.open(dbg.row(b).app_run, req.headers.host); return send(res, 200, { url: `${x.url}&debug=1` }); }
             if (c === 'stop') { await dbg.stopSession(b); return send(res, 200, ok); }
@@ -810,6 +810,9 @@ export function createServerFor(hub: Hub): Server {
             if (c === 'device') { await dbg.setDevice(b, body.device); return send(res, 200, ok); }
             if (c === 'open') { await dbg.open(b, body.url); return send(res, 200, ok); }
             if (c === 'items') return send(res, 200, dbg.addByUser(b, body));
+            if (c === 'mail' && d) return send(res, 200, await dbg.mail(b, d));
+            if (c === 'sim') return send(res, 200, await dbg.simAct(b, body));
+            if (c === 'login') { await dbg.login(b, body.email); return send(res, 200, ok); }
           }
         }
       } catch (e) { if (e instanceof HttpError) throw e; const err = e as Error & { code?: number }; throw new HttpError(err.code === 404 ? 404 : 400, err.message); }
@@ -883,6 +886,15 @@ export function createServerFor(hub: Hub): Server {
       let ok = false; try { db.get('SELECT 1'); ok = true; } catch { /* base fermée ou illisible */ }
       res.writeHead(ok ? 200 : 503, { ...SEC, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ ok })); return;
+    }
+    // mode debug: un e-mail reçu par le simulateur, dans le cadre de la boîte de test. Son adresse, tirée au hasard, vaut jeton pour
+    // dix minutes. Aucun script; « allow-same-origin » laisse la page du hub suivre un clic sur un lien (web/debugsims.js).
+    const letter = /^\/mail\/([a-f0-9]{48})$/.exec(url.pathname);
+    if (letter) {
+      const html = req.method === 'GET' ? hub.debug.mailPage(letter[1]!) : null; if (html === null) { res.writeHead(404, SEC); res.end('e-mail introuvable'); return; }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'SAMEORIGIN',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data: http: https:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'; sandbox allow-same-origin" });
+      res.end(html); return;
     }
     const f = STATIC[url.pathname];
     if (!f || req.method !== 'GET') { res.writeHead(404, SEC); res.end('introuvable'); return; }
