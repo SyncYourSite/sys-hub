@@ -104,6 +104,7 @@ switch (a[0]) {
         if ((st.nextCrash ?? []).includes(id)) { process.stderr.write('#36 4.1 FATAL: An unexpected Turbopack error occurred. A panic log has been written to /tmp/next-panic-1.log.\n#36 4.1 TurbopackInternalError: Failed to open database\nfailed to solve: process "/bin/sh -c pnpm build" did not complete successfully: exit code: 1\n'); process.exit(17); }
         if (st.nextError) { process.stderr.write("#36 90.2 Failed to type check.\n#36 90.2 ./src/app/page.tsx:3:7 Type error: Type 'string' is not assignable to type 'number'.\nfailed to solve: process \"/bin/sh -c pnpm build\" did not complete successfully: exit code: 1\n"); process.exit(17); }
       }
+      st.lastUp = { configs: y.configs ?? {}, services: Object.fromEntries(Object.entries(y.services ?? {}).map(([k, sv]) => [k, { configs: sv.configs ?? [] }])) };      // fichiers posés dans les conteneurs
       project ||= y.name || basename(base).toLowerCase(); const net = `${project}_default`; const P = 'com.docker.compose.project';
       if (!st.networks.some((n) => n.name === net)) st.networks.push({ name: net, labels: { [P]: project } });
       const simPort = Number((y.services?.['hub-sim']?.ports ?? []).find((p) => typeof p === 'object' && p.published)?.published) || 8026;
@@ -115,7 +116,8 @@ switch (a[0]) {
         if (sv.build) {
           const ctx = resolve(base, typeof sv.build === 'string' ? sv.build : sv.build.context ?? '.'); image = sv.image ?? `${project}-${svc}`;
           if (!st.images.includes(image)) st.images.push(image);
-          (st.imageLabels ||= {})[image] = { ...(sv.build.labels ?? {}), [P]: project }; cmd = Array.isArray(sv.command) ? sv.command : null; cwd = ctx;
+          (st.imageLabels ||= {})[image] = { ...(sv.build.labels ?? {}), [P]: project }; cmd = Array.isArray(sv.command) && !/\bphp /.test(sv.command.join(' ')) ? sv.command : null; cwd = ctx;   // PHP n'est pas sur cette machine: ses fichiers sont servis tels quels
+         
         } else if (!st.images.includes(image)) st.images.push(image);
         // port publié sur la VM (recette de relecture): le petit serveur du conteneur écoute sur ce port-là
         const pub = (sv.ports ?? []).find((p) => typeof p === 'object' && p.published);
@@ -323,7 +325,7 @@ switch (a[0]) {
     break;
   }
   case 'exec': {
-    let i = 1; while (i < a.length && a[i].startsWith('-')) i++;
+    let i = 1; while (i < a.length && a[i].startsWith('-')) i += a[i] === '-e' ? 2 : 1;
     const c = find(a[i] || ''); if (!c || c.State.Status !== 'running') { process.stderr.write(`Error: No such container: ${a[i]}\n`); process.exit(1); }
     const cmd = a.slice(i + 1);
     if (cmd[0] === 'node' && cmd[1] === '/opt/hub/pipe.mjs') {
@@ -331,6 +333,8 @@ switch (a[0]) {
       const p = spawn(process.execPath, [fileURLToPath(new URL('../../node/browser/pipe.mjs', import.meta.url))], { env: { ...process.env, VIEW_PORT: String(c._view_port) }, stdio: 'inherit' });
       p.on('exit', (code) => process.exit(code ?? 0)); break;
     }
+    // préparation d'une base Laravel (node/sim/laravel.php sur l'entrée): st.laravel = sa réponse
+    if (cmd[0] === 'php' && cmd.length === 1) { readFileSync(0); out(`Running migrations.\n${JSON.stringify(st.laravel ?? { ok: true, seeded: true, accounts: [{ email: 'admin@exemple.test', pass: 'secret-demo', role: 'admin' }], error: '' })}`); break; }
     process.stderr.write(`exec non simulé: ${cmd.join(' ')}\n`); process.exit(1);
   }
   default: process.stderr.write(`docker ${a[0]}: non simulé\n`); process.exit(1);

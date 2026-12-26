@@ -4,7 +4,8 @@ HUB="${HUB_HOME:-$HOME/hub}"
 # sshd lance la commande forcée avec un PATH minimal: y ajouter où se trouvent claude (installeur natif) et Homebrew.
 # À la FIN: un PATH fourni explicitement garde la priorité. En tête, ~/.local/bin/claude (le vrai) passait devant le faux
 # claude des tests et de la démo sur toute machine où Claude Code est installé: vraies sessions, vrai usage.
-export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+# En tout dernier, le PHP et le Composer que le hub installe pour les projets PHP (php.sh): ceux de la machine passent avant.
+export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$HUB/php/bin"
 read -r cmd a1 a2 a3 _ <<<"${SSH_ORIGINAL_COMMAND:-}"
 bad() { echo "arguments invalides" >&2; exit 64; }
 # Journal d'audit local: tout ce que le moteur a demandé à ce nœud (sauf le suivi de routine). Visible via la commande `logs`.
@@ -139,6 +140,10 @@ case "${cmd:-}" in
     # interdit par ~/hub/no-update (update.sh)
     [[ "${a1:-}" =~ ^[0-9a-f]{12}$ && -z "${a2:-}" ]] || bad
     exec "$HUB/bin/update.sh" apply "$a1" ;;
+  php-install)
+    # PHP et Composer pour les agents, dans ~/hub/php, sans droits d'administrateur; interdit par ~/hub/no-php (php.sh)
+    [[ -z "${a1:-}" ]] || bad
+    exec "$HUB/bin/php.sh" install ;;
   health) [[ -z "${a1:-}" || "$a1" == deep ]] || bad
           exec "$HUB/bin/health.sh" "${a1:-}" ;;
   *) echo "commande refusée" >&2; exit 64 ;;

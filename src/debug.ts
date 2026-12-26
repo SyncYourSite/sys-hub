@@ -27,12 +27,12 @@ import type { FeedItem } from './types.ts';
 import { okBase, reviewRecipeFile, type ProjectConf } from './projectconf.ts';
 import { appOrigin, parseRelay, reviewTarget } from './preview.ts';
 import { cleanLine, cleanText } from './observer.ts';
-import { DATA, debugPayload, simPages, SIMS, SIM_IDS, type EnvEntry } from './sims.ts';
+import { DATA, debugPayload, LARAVEL_DATA, simPages, SIMS, SIM_IDS, type EnvEntry } from './sims.ts';
 
 export type Watch = 'always' | 'errors' | 'asked';
 export interface DebugOpts {
   db: Db; data: string; brains: string; runs: RunManager; transport: Transport; browsers: Browsers; nodes: () => NodeConf[];
-  confOf: (project: string) => ProjectConf; tasks: () => TaskBoard; baseOf: (project: string) => string | null; vmOf: (node: string) => string | undefined;
+  confOf: (project: string) => ProjectConf; tasks: () => TaskBoard; baseOf: (project: string) => string | null; stackOf?: (project: string) => string; vmOf: (node: string) => string | undefined;
   vmAddr: (host: string) => string | null; dockerHttp: (host: string, container: string, port: number, request: string) => Promise<{ code: number; stdout: string; stderr: string }>;
   log: (m: string) => void;
 }
@@ -66,7 +66,12 @@ const NEVER = ['Edit', 'MultiEdit', 'Write', 'NotebookEdit', B('run_code'), B('r
 const DOING: [RegExp, string][] = [[/browser_(take_screenshot|snapshot)$/, 'regarde l\'écran'], [/browser_(console|network)/, 'lit la console du navigateur'], [/browser_navigate/, 'ouvre une page'], [/browser_(type|fill|press)/, 'remplit un champ'],
   [/browser_click/, 'clique'], [/browser_/, 'utilise le navigateur'], [/^(Read|Grep|Glob)$/, 'lit le code'], [/^Bash$/, 'lit les journaux']];
 const PROBLEM: Record<string, string> = { error: 'Erreur JavaScript', console: 'Erreur dans la console', request: 'Requête en échec', slow: 'Requête lente', container: 'Erreur dans un conteneur', down: 'Conteneur arrêté', found: 'Trouvé par l\'assistant', user: 'Ajouté par toi' };
-const ERR = /\b(ERROR|FATAL|CRITICAL|PANIC|Unhandled\w*|ECONNREFUSED|EADDRINUSE|SEGFAULT)\b|\b\w*(Error|Exception)\b\s*[:\]]|Traceback \(most recent/;
+const ERR = /\b(ERROR|FATAL|CRITICAL|EMERGENCY|PANIC|Unhandled\w*|ECONNREFUSED|EADDRINUSE|SEGFAULT)\b|\bPHP (Fatal|Parse) error\b|\b\w*(Error|Exception)\b\s*[:\]]|Traceback \(most recent/;
+/** Journal de Laravel: « [2026-01-01 10:00:00] local.ERROR: message {"exception":"[object] (…)" », puis la pile (« [stacktrace] »,
+ *  « #0 /app/… », « "} ») sur les lignes suivantes. Le message seul fait le titre. */
+const LARAVEL = /^\[\d{4}-\d\d-\d\d[T ][\d:.+-]+\]\s+[\w-]+\.(?:ERROR|CRITICAL|ALERT|EMERGENCY):\s*/;
+const PHP_MORE = /^(\[(previous )?(stacktrace|exception)\]|#\d+ |"\}\s*$|\s*thrown in )/;
+const plainError = (s: string) => (LARAVEL.test(s) ? s.replace(LARAVEL, '').replace(/\s*\{(?:"[\w-]+":.*?,)?"exception":.*$/, '') : s) || s;
 const NOT_ERR = /\b(0|no|sans) errors?\b|error[-_ ]?(log|handler|page|code: 0)\b/i;
 const ANSI = /\u001b\[[0-9;?]*[A-Za-z]/g;
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -150,7 +155,7 @@ export class DebugService extends EventEmitter {
     let services: string[] = []; let seeds = false; const f = reviewRecipeFile(this.o.brains, project); const recipe = existsSync(f);
     if (recipe) { try { const text = readFileSync(f, 'utf8'); seeds = /\bSEED_[A-Z]/.test(text); services = Object.keys(parseYaml(text)?.services ?? {}).filter(x => SVC.test(x)); } catch { /* dite illisible au lancement */ } }
     return { target: typeof t === 'string' ? null : { node: t.node, host: t.host }, missing: typeof t === 'string' ? why[t] : null, recipe, services, base: this.o.baseOf(project) ?? '',
-      sims: SIMS.map(({ id, label, what }) => ({ id, label, what })), data: seeds ? DATA.map(({ id, label, what }) => ({ id, label, what })) : [], env: this.savedEnv(project).map(e => ({ service: e.service, name: e.name })) };
+      sims: SIMS.map(({ id, label, what }) => ({ id, label, what })), data: (seeds ? DATA : !recipe && this.o.stackOf?.(project) === 'laravel' ? LARAVEL_DATA : []).map(({ id, label, what }) => ({ id, label, what })), env: this.savedEnv(project).map(e => ({ service: e.service, name: e.name })) };
   }
   /** sims: l'onglet des simulateurs est ouvert (leur état est alors relu en continu). */
   view(id: string, events = false, sims = false) {
@@ -199,7 +204,7 @@ export class DebugService extends EventEmitter {
     const sims = Array.isArray(p.sims) ? SIM_IDS.filter(x => (p.sims as unknown[]).includes(x)) : [...SIM_IDS];
     const model = String(p.model ?? 'sonnet'); if (model && !/^[a-z0-9][a-z0-9.-]{0,63}$/.test(model)) throw new Error('modèle invalide');
     const watch: Watch = ['always', 'errors', 'asked'].includes(String(p.watch)) ? p.watch as Watch : 'always';
-    const data = c.data.length ? (DATA.find(d => d.id === p.data) ?? DATA[0]!).id : '';
+    const data = (c.data.find(d => d.id === p.data) ?? c.data[0])?.id ?? '';
     const id = ident('d_'); const o: Opts = { sims, watch, control: p.control !== false, model, device: 'desktop', data };
     const t = reviewTarget(this.o.confOf(project), this.o.nodes(), this.o.vmOf) as { node: string; host: string; app: string };
     this.o.runs.launch({ nodeId: t.node, purpose: 'debug-app', onDenied: 'ignore', task: { kind: 'script', script: 'preview', repo: project, branch, detach: true, prompt: '', app: t.app, docker_host: t.host, debug: true } }, (run) => {
@@ -386,11 +391,11 @@ export class DebugService extends EventEmitter {
       if (m[1]! <= (l.last[svc] ?? '')) continue; l.last[svc] = m[1]!; n++;
       const line = m[2]!.replace(ANSI, ''); if (l.acc.read(line)) this.setOpts(id, { accounts: l.acc.list() }); const txt = cleanLine(line, 1000); if (!txt) continue;
       const prev = err[err.length - 1]; const bad = ERR.test(txt) && !NOT_ERR.test(txt);
-      if (prev && prev.s === svc && /^\s+(at |\S+:|\.\.\.)|^\s{2,}/.test(line)) { if (prev.more.length < 10) prev.more.push(txt); }
+      if (prev && prev.s === svc && (/^\s+(at |\S+:|\.\.\.)|^\s{2,}/.test(line) || PHP_MORE.test(line))) { if (prev.more.length < 10) prev.more.push(txt); }
       else if (bad) err.push({ s: svc, msg: txt, more: [] }); else if (prev?.s === svc) err.push({ s: '', msg: '', more: [] });
       this.event(id, bad ? 'container-error' : 'container', txt.slice(0, 500), svc, null, Date.parse(m[1]!) || Date.now());
     }
-    for (const e of err) if (e.s) this.problem(id, l, { kind: 'container', key: `container:${e.s}:${norm(e.msg)}`, title: `${e.s} : ${e.msg.replace(/^\S*\d{2}:\d{2}:\d{2}\S*\s*/, '')}`, where: `conteneur ${e.s}`, seen: [e.msg, ...e.more].join('\n').slice(0, 2500) });
+    for (const e of err) if (e.s) this.problem(id, l, { kind: 'container', key: `container:${e.s}:${norm(plainError(e.msg))}`, title: `${e.s} : ${plainError(e.msg).replace(/^\S*\d{2}:\d{2}:\d{2}\S*\s*/, '')}`, where: `conteneur ${e.s}`, seen: [e.msg, ...e.more].join('\n').slice(0, 2500) });
     if (JSON.stringify(cs) !== JSON.stringify(l.containers)) { l.containers = cs; this.changed(id); }
     l.since = Math.max(l.since, next); if (n) this.save(id, l);
   }

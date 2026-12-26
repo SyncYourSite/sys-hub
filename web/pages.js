@@ -118,6 +118,14 @@ async function updateScripts(n) {
   if (['old', 'locked'].includes(n.scripts.state)) { if (await act(() => api(`/api/setup/${n.id}/reset`, 'POST', { from: 'scripts' }), null)) { delete S.setup[n.id]; openDrawer({ type: 'setup', node: n.id }); } return; }
   await act(() => api(`/api/nodes/${n.id}/scripts`, 'POST', {}), `Scripts de ${n.id} à jour.`);
 }
+// PHP et Composer, pour les projets PHP ou Laravel de la machine (src/machinephp.ts): le hub les installe seul, avec sa clé
+const PHP_STATE = { installing: ['', 'installation en cours…'], wanted: ['wait', 'bientôt installés'], failed: ['ko', 'pas installés'] };
+export const phpTools = (n) => { const v = n.php || {}; return !v.state || v.state === 'none' ? [] : v.php ? [h('span', { text: `php ${v.php}` }), h('span', { text: v.composer ? `composer ${v.composer}` : 'composer absent' })] : [h('span', { class: 'warn', title: 'Un projet PHP est cloné ici. Le hub installe PHP et Composer tout seul (page Serveurs).', text: 'php absent' })]; };
+function phpInfo(n) {
+  const v = n.php || {}; if (!v.state || v.state === 'none') return null; const x = PHP_STATE[v.state];
+  const help = v.state === 'failed' ? `${v.error ? `Raison : ${v.error.replace(/[.\s]+$/, '')}. ` : ''}Le hub réessaie dans l'heure.` : v.state === 'wanted' ? 'Le hub s\'en occupe tout seul, sans mot de passe.' : '';
+  return [h('dt', { text: 'PHP et Composer' }), h('dd', { 'data-php': v.state }, h('span', { class: `chip ${x ? x[0] : 'ok'}`, text: x ? x[1] : v.php ? `PHP ${v.php}${v.composer ? `, Composer ${v.composer}` : ''}` : 'absents' }), help ? h('span', { class: 'muted', text: ` ${help}` }) : null)];
+}
 export function renderNodesPage() {
   const setupOf = (id) => (S.setupInfo && S.setupInfo.nodes.find((x) => x.id === id) || {}).snapshot;
   const cards = S.state.nodes.map((n) => {
@@ -131,6 +139,7 @@ export function renderNodesPage() {
         h('dt', { text: 'claude' }), h('dd', { text: `${String(n.claude_version || '?').slice(0, 60)}, login ${n.claude_login && n.claude_login !== 'unknown' ? n.claude_login : 'inconnu'}` }),
         h('dt', { text: 'Santé' }), h('dd', { text: hl.disk_free_gb !== undefined ? `${hl.disk_free_gb} Go libres, charge ${hl.load}, git ${hl.git}, Brains ${hl.brains_commit}` : 'pas encore mesurée' }),
         h('dt', { text: 'Scripts du hub' }), scriptsInfo(n),
+        phpInfo(n),
         h('dt', { text: 'Dépôts' }), h('dd', {}, Object.entries(hl.repos || {}).map(([k, v]) => h('span', { class: `chip ${v === 'ok' ? 'ok' : 'ko'}`, text: k })))),
       h('div', { class: 'row' },
         todo || (has && !sn.done) ? h('button', { class: 'primary', 'data-act': 'setup', text: 'Terminer l\'installation', onclick: () => openDrawer({ type: 'setup', node: n.id }) }) : null,

@@ -34,7 +34,7 @@ const WHITELIST = [
   new RegExp(`^repo-(check|remove) (?!.*\\.\\.)${NAME}$`),
   /^sync$/, /^health( deep)?$/, /^claude-login$/, /^vscode-(install|start|stop|status|pipe|focus|requests)$/, /^github-(install|status|login|cancel|token|logout|repos)$/,
   // les scripts du hub sur la machine: leur état, et leur remplacement (archive en base64 sur stdin)
-  /^scripts-status( docker)?$/, /^scripts-update [0-9a-f]{12}$/,
+  /^scripts-status( docker)?$/, /^scripts-update [0-9a-f]{12}$/, /^php-install$/,
   /^logs( [0-9]{1,3})?$/, /^mcp-apply$/, /^mcp-status$/,
   /^docker-(active|reap|stacks|status|allow|revoke|watch)$/, /^docker-stop [pr]_[a-z0-9]{6,40}$/, /^docker-log( [0-9]{1,4})?$/, /^docker-client-(key|config|status|remove)$/, /^docker-browser-start [pr]_[a-z0-9]{6,40} r_[a-z0-9]{6,40}$/, /^docker-browser-(pipe|stop) r_[a-z0-9]{6,40}$/, /^docker-browser-image$/,
   // relecture: relais HTTP vers l'application de la branche, dans un conteneur du hub sur la VM Docker
@@ -58,7 +58,7 @@ export const REPO_REMOVE_MS = 180_000; export const REPO_CHECK_MS = 60_000;
 const LONGER: [RegExp, number][] = [[/^repo-remove /, REPO_REMOVE_MS], [/^repo-check /, REPO_CHECK_MS],
   // branches d'une tâche supprimée: une question à GitHub par branche, puis des espaces de travail à effacer
   [/^git-drop-check /, 120_000], [/^git-drop /, 180_000],
-  [/^scripts-update /, 180_000], [/^docker-browser-image$/, 1_200_000],
+  [/^scripts-update /, 180_000], [/^docker-browser-image$/, 1_200_000], [/^php-install$/, 600_000],
   [/^docker-publish /, 180_000]];   // la première fois, la VM télécharge l'image du relais (node:22-alpine)
 /** Délai d'une commande: celui du transport, au moins le sien pour celles qui durent plus. */
 export function timeoutFor(command: string, base: number): number {

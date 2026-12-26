@@ -27,11 +27,12 @@ export function botStateOf(w) {
 
 // ---------- la dernière action, en clair ----------
 const ACTIONS = [
-  [/^(npm|pnpm|yarn|bun)\s+(run\s+)?test\b|^node\s+--test\b|^(npx\s+)?(vitest|jest|mocha)\b|^pytest\b|^go\s+test\b|^cargo\s+test\b/, 'a lancé les tests'],
-  [/^(npm|pnpm|yarn|bun)\s+(ci|install|i|add)\b|^pip3?\s+install\b/, 'a installé les dépendances'],
+  [/^(npm|pnpm|yarn|bun)\s+(run\s+)?test\b|^node\s+--test\b|^(npx\s+)?(vitest|jest|mocha)\b|^pytest\b|^go\s+test\b|^cargo\s+test\b|^php\s+artisan\s+test\b|^(php\s+)?(\.\/)?(vendor\/bin\/)?(phpunit|pest)\b|^composer\s+(run(-script)?\s+)?test\b/, 'a lancé les tests'],
+  [/^(npm|pnpm|yarn|bun)\s+(ci|install|i|add)\b|^pip3?\s+install\b|^composer\s+(install|require|update)\b/, 'a installé les dépendances'],
   [/^(npm|pnpm|yarn|bun)\s+run\s+(build|compile)\b|^(npx\s+)?(tsc|vite\s+build)\b/, 'a construit le projet'],
-  [/^(npm|pnpm|yarn|bun)\s+run\s+(lint|format)\b|^(npx\s+)?(eslint|prettier)\b/, 'a vérifié le style du code'],
-  [/^(npm|pnpm|yarn|bun)\s+(run\s+)?(start|dev|serve)\b/, 'a démarré l\'application'],
+  [/^(npm|pnpm|yarn|bun)\s+run\s+(lint|format)\b|^(npx\s+)?(eslint|prettier)\b|^(php\s+)?(\.\/)?(vendor\/bin\/)?(pint|phpstan|larastan|php-cs-fixer)\b/, 'a vérifié le style du code'],
+  [/^(npm|pnpm|yarn|bun)\s+(run\s+)?(start|dev|serve)\b|^php\s+artisan\s+serve\b/, 'a démarré l\'application'],
+  [/^php\s+artisan\s+(migrate|db:)/, 'a préparé la base de données'],
   [/^(npx\s+)?playwright\b/, 'a testé dans un navigateur'],
   [/^git\s+commit\b/, 'a enregistré ses modifications (commit)'],
   [/^git\s+push\b/, 'a envoyé sa branche (push)'],
@@ -44,7 +45,7 @@ const ACTIONS = [
   [/^(curl|wget|http)\b/, 'a appelé une adresse web'],
   [/^(python3?|node|deno|bash|sh|ruby|perl)\b/, 'a lancé un script'],
   [/^(docker|podman)\b/, 'a utilisé un conteneur'],
-  [/^(semgrep|trivy|gitleaks|npm\s+audit|osv-scanner)\b/, 'a cherché des failles de sécurité'],
+  [/^(semgrep|trivy|gitleaks|npm\s+audit|composer\s+audit|osv-scanner)\b/, 'a cherché des failles de sécurité'],
 ];
 /** « cd x && npm test 2>&1 | tail » -> « a lancé les tests ». La commande brute reste visible à côté. */
 export function humanCommand(cmd) {

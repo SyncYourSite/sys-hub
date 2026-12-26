@@ -237,6 +237,28 @@ forced command carries the orders, and a single journal records everything.
 
 <p align="center"><img src="docs/screenshots/debug-payments.png" alt="Debug mode, payments: what each clinic received and can withdraw, its IBAN to verify and its withdrawal to approve" width="100%"></p>
 
+### PHP and Laravel projects
+
+- **Nothing to set up**: the hub recognises a Laravel application (`artisan` next to a `composer.json` that requires
+  `laravel/framework`, at the root or up to two folders down) and a plain PHP site (`index.php` or `public/index.php`).
+  The review and debug mode start it on the Docker VM, with its database next to it.
+- **How it is started**, in this order: the project's review recipe, its own compose file, its `Dockerfile`, and otherwise
+  an image the hub builds: the PHP version and extensions `composer.json` asks for, Composer, the front end (Vite) and a
+  queue worker. A compose file that mounts the code from a folder (Sail, php-fpm behind nginx) cannot run on another
+  machine: the hub's image replaces it, with the same database (MySQL, MariaDB, PostgreSQL or SQLite) and Redis.
+- **A new database each time**: migrations, then the project's seeders. In debug mode, *Base vide* skips the seeders. The
+  demo accounts found are shown in the console and in the *Comptes* tab.
+- **Never your real data**: the `.env` of the review is a test one. The database, Redis and mail servers it names are
+  replaced and production keys (`live_…`) are emptied, even when a `.env` was committed by mistake. Other values are
+  kept: do not commit real secrets.
+- **Debug mode**: e-mail, S3 files and Mollie go to the simulators under Laravel's own variable names. Calls to a simulated
+  service written with its real address are redirected too, when they go through Laravel's `Http` client, Guzzle or an SDK
+  built on it (not a call made directly with `curl_setopt` or `file_get_contents`).
+- **PHP for the agents**: when a PHP project is cloned on a machine, the hub installs PHP and Composer there with its own
+  SSH key, without a password or administrator rights: the distribution's signed packages, unpacked in `~/hub/php`. A PHP
+  already on the machine is used first. Debian and Ubuntu only. `touch ~/hub/no-php` forbids it.
+- **Limits**: PHP 8 only, and Docker Compose 2.23.1 or later on the machine that starts the application in debug mode.
+
 ### Live, everywhere
 
 - **Activity**: one journal, streamed live (SSE). It records every command sent to a machine, every agent line, every question and every refusal.

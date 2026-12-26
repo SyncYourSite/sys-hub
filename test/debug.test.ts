@@ -2,8 +2,8 @@
 // docker, faux claude), relevé des erreurs, tours de l'assistant, bugs → tâches, et la page du hub (Playwright).
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -192,6 +192,26 @@ services:
       assert.match(by.api!.SMTP_HOST!, /^(hub-sim|127\.0\.0\.1)$/, 'jamais le vrai serveur d\'e-mails'); assert.equal(by.api!.DEV_SIMULATION, 'true'); assert.match(by.api!.JWT!, /^[0-9a-f]{48}$/); assert.ok(by.api!.DIDIT_WEBHOOK_SECRET);
       assert.equal(by.front!.COULEUR, 'ble$u "x"'); assert.equal(by.front!.SEUL_FRONT, 'oui'); assert.equal(by.api!.SEUL_FRONT, undefined); assert.match(by.front!.NODE_OPTIONS!, /^--max-old-space-size=256 --import=data:/);
       assert.deepEqual(Object.keys(by.db!), ['MYSQL_ROOT_PASSWORD'], 'une image toute faite ne reçoit rien'); await t.hub.debug.stopSession(id); await waitFor(() => !dockerState(t).containers.length, 30_000, 'tout supprimé');
+    } finally { await t.close(); }
+  });
+
+  it('projet Laravel sans aucun réglage: simulateurs sous ses noms de variables, appels externes détournés, données et erreurs du projet', async () => {
+    const t = await debugHub();
+    try {
+      const d = join(t.sb.root, 'lv'); const git = (...a: string[]) => execFileSync('git', a, { cwd: d, stdio: 'ignore', env: { ...process.env, GIT_AUTHOR_NAME: 'x', GIT_AUTHOR_EMAIL: 'x@x', GIT_COMMITTER_NAME: 'x', GIT_COMMITTER_EMAIL: 'x@x' } });
+      execFileSync('git', ['clone', '-q', t.sb.origin('demo'), d]); mkdirSync(join(d, 'public')); writeFileSync(join(d, 'artisan'), ''); writeFileSync(join(d, 'public/index.php'), ''); writeFileSync(join(d, 'index.html'), '<title>Boutique</title>');
+      writeFileSync(join(d, 'composer.json'), '{"require":{"php":"^8.2","laravel/framework":"^11.0"}}'); writeFileSync(join(d, '.env.example'), 'DB_CONNECTION=mysql\nFILESYSTEM_DISK=s3\nMAIL_HOST=smtp.vrai.example\n'); git('checkout', '-qB', 'feat/laravel'); git('add', '-A'); git('commit', '-qm', 'laravel'); git('push', '-q', 'origin', 'feat/laravel');
+      t.hub.db.run(`UPDATE nodes SET last_health=? WHERE id='dev'`, JSON.stringify({ stacks: { demo: 'laravel' } })); assert.deepEqual(t.hub.debug.setup('demo').data.map(x => x.id), ['seed', 'empty']);
+      const id = t.hub.debug.start('demo', { branch: 'feat/laravel', watch: 'asked', data: 'empty' }).id; const s = await ready(t, id); const st = dockerState(t);
+      const ctr = (n: string) => st.containers.find((c: any) => c.Name === `/hub-${s.app_run}-${n}-1`); const env = (n: string) => Object.fromEntries(ctr(n).Config.Env.map((x: string) => [x.slice(0, x.indexOf('=')), x.slice(x.indexOf('=') + 1)]));
+      const e = env('app'); assert.match(e.MAIL_HOST, /^(hub-sim|127\.0\.0\.1)$/); assert.equal(e.MAIL_MAILER, 'smtp'); assert.match(e.AWS_ENDPOINT, /\/s3$/); assert.match(e.MOLLIE_KEY, /^test_/); assert.equal(e.HUB_SEED, '0'); assert.equal(e.HUB_SIM_PORT, '8080'); assert.equal(e.PHP_INI_SCAN_DIR, ':/opt/hub-php'); assert.equal(e.FILESYSTEM_DISK, undefined, 'le disque s3 du projet va au simulateur');
+      assert.deepEqual(Object.keys(env('db')).filter(k => /MAIL|AWS|HUB|MOLLIE/.test(k)), [], 'la base ne reçoit rien');
+      assert.deepEqual(st.lastUp.services.app.configs.map((c: any) => c.target), ['/opt/hub-php/hub.php', '/opt/hub-php/hub.ini', '/usr/local/etc/php/conf.d/zz-hub-sim.ini', '/opt/hub-php/env.json']); assert.deepEqual(st.lastUp.services.db.configs, []);
+      assert.equal(st.lastUp.configs['hub-php'].content, readFileSync(join(import.meta.dirname, '..', 'node/sim/hub.php'), 'utf8').trimEnd(), 'le fichier entier, ses « $ » intacts'); assert.match(JSON.parse(st.lastUp.configs['hub-php-env'].content).HUB_SIM_HOSTS, /api\.mollie\.com/);
+      // journal de Laravel: une seule erreur, son message pour titre, sa pile dans le détail
+      appendFileSync(join(t.sb.stubState, 'ctr', `${ctr('app').Id}.log`), '[2026-01-01 10:00:00] local.INFO: tout va bien\n[2026-01-01 10:00:01] local.ERROR: Panier introuvable {"userId":3,"exception":"[object] (RuntimeException(code: 0): Panier introuvable at /app/app/Panier.php:12)\n[stacktrace]\n#0 /app/routes/web.php(9): Panier->total()\n"}\n');
+      const bug = await waitFor(() => t.hub.debug.view(id, true).items.find(i => i.kind === 'container'), 20_000, 'erreur du journal'); assert.equal(bug.title, 'app : Panier introuvable'); assert.match(bug.seen ?? '', /Panier->total/); assert.equal(t.hub.debug.view(id, true).items.filter(i => i.kind === 'container').length, 1);
+      await t.hub.debug.stopSession(id); await waitFor(() => !dockerState(t).containers.length, 30_000, 'tout supprimé');
     } finally { await t.close(); }
   });
 

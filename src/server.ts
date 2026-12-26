@@ -151,7 +151,7 @@ export function createServerFor(hub: Hub): Server {
     return out;
   };
   /** Les machines, et où en sont les scripts du hub sur chacune. */
-  const nodeRows = () => runs.nodeRows().map(n => ({ ...n, scripts: hub.scripts.view(String(n.id)) }));
+  const nodeRows = () => runs.nodeRows().map(n => ({ ...n, scripts: hub.scripts.view(String(n.id)), php: hub.php.view(String(n.id)) }));
   /** Le projet d'un dépôt: lui-même, ou celui qui le lie (le back d'un front…). */
   const ownerOf = (repo: string) => hub.confOf(repo).exists ? repo : Object.entries(projectLinks()).find(([, l]) => l.some(x => x.name === repo))?.[0] ?? repo;
   /** Projet supprimé (ou en train de l'être): rien ne lui redonne du travail ni ne recrée son dossier (tâche, session,

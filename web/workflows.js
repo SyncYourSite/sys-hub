@@ -13,7 +13,7 @@ const WHENS_FOR = (t) => (t === 'input' ? ['always'] : t === 'gate' ? ['ok', 'fi
 const EFFORTS = [['', 'celui du compte'], ...ALL_EFFORTS];
 const effortField = (s, hint) => field('Effort', sel('wfi-effort', s.effort || '', [...EFFORTS, ...(s.effort && !EFFORTS.some(([v]) => v === s.effort) ? [[s.effort, s.effort]] : [])], (v) => { setOrDel(s, 'effort', v); changed(); }), hint);
 const MODELS = [['', 'celui du compte'], ['auto', 'Auto · choisi par l\'analyse selon la taille de la tâche'], ...ALL_MODELS];
-const TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash(node --test*)', 'Bash(npm test*)', 'Bash(git status*)', 'Bash(git diff*)', 'Bash(git log*)', 'Bash(git add*)', 'Bash(git commit*)', 'Bash(docker *)', 'Bash(docker compose *)', 'WebFetch', 'WebSearch', 'Agent'];
+const TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash(node --test*)', 'Bash(npm test*)', 'Bash(php artisan *)', 'Bash(composer *)', 'Bash(git status*)', 'Bash(git diff*)', 'Bash(git log*)', 'Bash(git add*)', 'Bash(git commit*)', 'Bash(docker *)', 'Bash(docker compose *)', 'WebFetch', 'WebSearch', 'Agent'];
 const ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
 const PROJECT_RE = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;   // comme le hub: acme.github.io, MyApp
 const clone = (o) => JSON.parse(JSON.stringify(o));

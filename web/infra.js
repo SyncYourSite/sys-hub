@@ -3,6 +3,7 @@
 import { S, $, h, fill, api, act, ago, tint, confirmDialog, toast } from './core.js';
 import { icon, isStub } from './flow.js';
 import { authOf, authLabel, loginButton } from './claude.js';
+import { phpTools } from './pages.js';
 import { bot, botStateOf, humanCommand } from './bot.js';
 import { openWorkspaceInCode } from './vsweb.js';
 import { dockerSection, loadDocker, dockerSig } from './docker.js';
@@ -83,7 +84,7 @@ export async function renderInfraPage(force = false) {
         dvm ? null : kv('Claude Code', stub ? h('span', { class: 'warn', text: 'faux Claude (démo)' }) : (n.claude_version || '?').replace(' (Claude Code)', '')),
         dvm ? null : kv('Compte Claude', stub ? h('span', { class: 'muted', text: 'sans objet (faux Claude)' }) : authOf(n).loggedIn === true ? h('span', { class: 'ok', text: authLabel(n) }) : authOf(n).loggedIn === false ? h('span', { class: 'acct' }, h('span', { class: 'bad', text: 'non connecté' }), loginButton(n.id, 'Connecter')) : n.claude_login === 'ok' ? 'connecté' : n.claude_login === 'ko' ? h('span', { class: 'bad', text: 'non connecté' }) : 'non vérifié'),
         kv('Ressources', [hl.cpus ? `${hl.cpus} processeurs` : '', hl.mem_gb ? `${hl.mem_gb} Go de mémoire` : '', hl.disk_free_gb !== undefined ? `${hl.disk_free_gb} Go libres` : ''].filter(Boolean).join(' · ') || '?'),
-        kv('Outils', [hl.git && hl.git !== 'absent' ? `git ${hl.git}` : 'git absent', hl.node && hl.node !== 'absent' ? `node ${hl.node}` : 'node absent'].map((t) => h('span', { text: t })).concat(hl.npm && hl.npm !== 'absent' ? h('span', { text: `npm ${hl.npm}` }) : h('span', { class: 'warn', title: 'L\'application de test démarre quand même (script du package.json), mais les dépendances ne peuvent pas être installées.', text: 'npm absent' }))),
+        kv('Outils', [hl.git && hl.git !== 'absent' ? `git ${hl.git}` : 'git absent', hl.node && hl.node !== 'absent' ? `node ${hl.node}` : 'node absent'].map((t) => h('span', { text: t })).concat(hl.npm && hl.npm !== 'absent' ? h('span', { text: `npm ${hl.npm}` }) : h('span', { class: 'warn', title: 'L\'application de test démarre quand même (script du package.json), mais les dépendances ne peuvent pas être installées.', text: 'npm absent' })).concat(phpTools(n))),
         // identité des commits des agents (scripts récents seulement): absente, ils signent « sys-hub »
         dvm || hl.git_ident === undefined ? null : kv('Identité Git', hl.git_ident ? h('span', { text: hl.git_ident }) : h('span', { class: 'warn', title: 'Connecte le compte GitHub de cette machine (Connexions) : son nom et son adresse « noreply » deviennent l\'identité des commits. Sinon les commits sont signés « sys-hub ».', text: 'absente : commits signés « sys-hub »' })),
         dvm ? null : kv('Projets', repos.length ? repos.map(([k, v]) => h('span', { class: `repo ${v}` }, icon('repo', 'xs'), k)) : h('span', { class: 'muted', text: 'aucun' })),

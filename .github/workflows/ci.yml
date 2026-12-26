@@ -28,6 +28,21 @@ jobs:
       - run: npm run typecheck
       - run: npm run test:fast
 
+  laravel:
+    name: PHP and Laravel, for real (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [generated, compose, dockerfile, machine]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: test/real/laravel.sh ${{ matrix.mode }}
+
   docker:
     name: Docker image and Compose
     runs-on: ubuntu-latest

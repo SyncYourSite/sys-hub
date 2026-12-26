@@ -34,12 +34,18 @@ mem=$(awk '/MemTotal/{printf "%.1f", $2/1048576}' /proc/meminfo 2>/dev/null); [[
 wts=$(ls -1 "$WORK/.wt" 2>/dev/null | wc -l | tr -d ' ')
 wt_list=$(ls -1 "$WORK/.wt" 2>/dev/null | grep -E '^[A-Za-z0-9_-]{8,64}$' | head -500 | jq -R . | jq -sc . 2>/dev/null); wt_list=${wt_list:-[]}
 
-repos='{}'; bases='{}'
+# PHP et Composer (projets PHP, Laravel): ceux de la machine, ou ceux que le hub y a mis (php.sh)
+if [[ -f "$HUB/bin/php.sh" ]]; then . "$HUB/bin/php.sh"; else php_stack() { :; }; fi
+php_v=$(to 10 php -r 'echo PHP_VERSION;' 2>/dev/null); [[ "$php_v" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] && php_v=${BASH_REMATCH[0]} || php_v=absent
+comp_v=$(to 20 composer --version --no-ansi 2>/dev/null </dev/null | sed -n 's/^Composer version \([0-9.]*\).*/\1/p' | head -1); comp_v=${comp_v:-absent}
+
+repos='{}'; bases='{}'; stacks='{}'
 for d in "$WORK"/*/; do
   # un clone, comme pour repo.sh: son .git est un vrai dossier. Un espace de travail d'un autre dépôt (« git worktree add
   # ../x » fait à la main: un fichier .git) ou un .git en lien n'est pas un projet: il ne s'affiche pas dans le hub
   [[ -d "$d/.git" && ! -L "${d%/}/.git" ]] || continue
   n=$(basename "$d")
+  st=$(php_stack "${d%/}"); [[ -n "$st" ]] && stacks=$(jq -c --arg n "$n" --arg s "$st" '.[$n]=$s' <<<"$stacks")
   # une seule lecture d'origin: l'accès au dépôt, et sa branche par défaut (« ref: refs/heads/dev<TAB>HEAD »)
   if o=$(to 10 git -C "$d" ls-remote --symref origin HEAD 2>/dev/null); then s=ok; else s=ko; o=''; fi
   repos=$(jq -c --arg n "$n" --arg s "$s" '.[$n]=$s' <<<"$repos")
@@ -47,6 +53,14 @@ for d in "$WORK"/*/; do
   if [[ -z "$b" ]]; then b=$(git -C "$d" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || true); b=${b#origin/}; fi
   [[ "$b" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$ && "$b" != *..* && "$b" != HEAD ]] && bases=$(jq -c --arg n "$n" --arg b "$b" '.[$n]=$b' <<<"$bases")
 done
+
+# un projet PHP ici, et PHP ou Composer absents (ou ceux du hub vieux de plus d'un mois): le hub les installe, sans mot de
+# passe (commande « php-install »). Debian et Ubuntu seulement; interdit par ~/hub/no-php
+php_want=false
+if [[ "$stacks" != '{}' && ! -e "$HUB/no-php" ]] && command -v apt-get >/dev/null 2>&1 && command -v dpkg-deb >/dev/null 2>&1; then
+  if [[ "$php_v" == absent || "$comp_v" == absent ]]; then php_want=true
+  elif [[ "$(command -v php)" == "$HUB/php/"* && -n "$(find "$HUB/php/bin" -maxdepth 0 -mtime +30 2>/dev/null)" ]]; then php_want=true; fi
+fi
 
 # identité Git des commits (celle que run.sh donnera aux agents): « Nom <adresse> », vide si elle manque
 gn=${GIT_AUTHOR_NAME:-$(git -C / config --get user.name 2>/dev/null)}; ge=${GIT_AUTHOR_EMAIL:-$(git -C / config --get user.email 2>/dev/null)}
@@ -73,6 +87,8 @@ jq -nc --arg claude "$ver" --arg jq "${jqv:-absent}" --arg git "${gitv:-absent}"
   --arg disk "${disk:-0}" --arg load "${load:-0}" --arg brains "$brains" --arg login "$login" \
   --arg mcp "$mcp_hash" --arg nodev "$node_v" --argjson repos "$repos" --argjson bases "$bases" \
   --arg npmv "$npm_v" --arg os "$os" --arg arch "$arch" --arg virt "$virt" --arg hostv "$hostv" --argjson wtl "$wt_list" --argjson auth "$auth" --arg gid "${gid:0:200}" --arg cpus "${cpus:-0}" --arg mem "$mem" --arg wts "${wts:-0}" --argjson automode "$auto" --arg sv "$sv" --argjson upd "$upd" \
+  --arg phpv "$php_v" --arg compv "$comp_v" --argjson stacks "$stacks" --argjson phpw "$php_want" \
   '{claude_version:$claude, jq:$jq, git:$git, disk_free_gb:($disk|tonumber), load:($load|tonumber? // 0),
     brains_commit:$brains, claude_login:$login, mcp_hash:$mcp, node:$nodev, repos:$repos, bases:$bases,
-    npm:$npmv, os:$os, arch:$arch, virt:$virt, host:$hostv, cpus:($cpus|tonumber? // 0), mem_gb:($mem|tonumber? // 0), workspaces:($wts|tonumber? // 0), wt_ids:$wtl, claude_auth:$auth, git_ident:$gid, auto_mode:$automode, scripts:$sv, self_update:$upd}'
+    npm:$npmv, os:$os, arch:$arch, virt:$virt, host:$hostv, cpus:($cpus|tonumber? // 0), mem_gb:($mem|tonumber? // 0), workspaces:($wts|tonumber? // 0), wt_ids:$wtl, claude_auth:$auth, git_ident:$gid, auto_mode:$automode, scripts:$sv, self_update:$upd,
+    php:$phpv, composer:$compv, stacks:$stacks, php_want:$phpw}'

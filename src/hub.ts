@@ -12,6 +12,7 @@ import { LogStore, LoggingTransport } from './logs.ts';
 import { McpSync } from './mcp.ts';
 import { ProposalService } from './proposals.ts';
 import { MachineScripts } from './selfupdate.ts';
+import { MachinePhp } from './machinephp.ts';
 import { SetupEngine, SshAdmin, LocalAdmin, SshKeyscan, dockerOnly, type Admin, type HostKeys } from './setup.ts';
 import { indexBrains, listRoles, loadNodes, readPipeline, writeJournal } from './brains.ts';
 import { GitHubs } from './github.ts';
@@ -76,7 +77,7 @@ export function loadConfig(file?: string, env = process.env): HubConfig {
 }
 
 export interface Hub {
-  cfg: HubConfig; relays: Relays; db: Db; runs: RunManager; engine: PipelineEngine; previews: PreviewService; bus: EventEmitter; logs: LogStore; transport: Transport; mcp: McpSync; setup: SetupEngine; scripts: MachineScripts; brainsSync: BrainsSync; proposals: ProposalService; logins: ClaudeLogins; vscode: VsCodes; github: GitHubs; ghHub: GitHubAccount; obsidian: Obsidian; plane: Plane; docker: DockerHosts; browsers: Browsers;
+  cfg: HubConfig; relays: Relays; db: Db; runs: RunManager; engine: PipelineEngine; previews: PreviewService; bus: EventEmitter; logs: LogStore; transport: Transport; mcp: McpSync; setup: SetupEngine; scripts: MachineScripts; php: MachinePhp; brainsSync: BrainsSync; proposals: ProposalService; logins: ClaudeLogins; vscode: VsCodes; github: GitHubs; ghHub: GitHubAccount; obsidian: Obsidian; plane: Plane; docker: DockerHosts; browsers: Browsers;
   nodes: () => NodeConf[]; ctx: () => ValidationCtx; reload: () => void; start: () => void; stop: () => Promise<void>;
   tasks: TaskBoard; taskDel: TaskRemoval; git: GitView; memory: ProjectMemory; confOf: (project: string) => ProjectConf;
   /** Les workflows qu'un projet peut lancer (les siens et les communs); ownPipelinesOf: les siens seulement (dans son dossier). */
@@ -258,23 +259,32 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   runs.on('run:finished', (r: RunRow) => { try { writeJournal(cfg.brains, r); } catch (e) { log(`journal: ${(e as Error).message}`); } });
   const reload = () => { confCache.clear(); nodes = loadNodes(cfg.brains); for (const n of nodes) db.run('INSERT OR IGNORE INTO nodes(id) VALUES(?)', n.id); indexBrains(db, cfg.brains); mcp.reload(); };
   const localMode = cfg.transport === 'local';
+  /** Dernière santé connue d'une machine (JSON de health.sh), null si aucune. */
+  const lastHealth = (id: string): Record<string, unknown> | null => { const x = db.get<{ last_health: string | null }>('SELECT last_health FROM nodes WHERE id=?', id)?.last_health; try { return x ? JSON.parse(x) : null; } catch { return null; } };
   // les scripts des machines suivent la version du hub, avec sa clé: plus de mot de passe après une mise à jour
   const scripts: MachineScripts = new MachineScripts({
     transport, node: id => nodes.find(n => n.id === id), refresh: id => runs.health(id),
-    health: id => { const x = db.get<{ last_health: string | null }>('SELECT last_health FROM nodes WHERE id=?', id)?.last_health; try { return x ? JSON.parse(x) : null; } catch { return null; } },
+    health: lastHealth,
     busy: id => setup.isRunning(id) || !!db.get(`SELECT 1 FROM runs WHERE node_id=? AND state='starting' LIMIT 1`, id),
+    log: (node, level, text) => { logs.add({ source: 'hub', node, level, kind: 'setup', text }); },
+    onChange: id => bus.emit('push', { type: 'node:state', data: id }),
+  });
+  // PHP et Composer là où un projet PHP est cloné, avec la même clé
+  const php: MachinePhp = new MachinePhp({
+    transport, node: id => nodes.find(n => n.id === id), refresh: id => runs.health(id), health: lastHealth,
+    busy: id => setup.isRunning(id) || scripts.view(id).state === 'updating',
     log: (node, level, text) => { logs.add({ source: 'hub', node, level, kind: 'setup', text }); },
     onChange: id => bus.emit('push', { type: 'node:state', data: id }),
   });
   // les Brains suivent GitHub: le hub reprend ce qui y arrive, puis chaque machine d'agents
   const brainsSync: BrainsSync = new BrainsSync({
     brains: cfg.brains, node: id => nodes.find(n => n.id === id), reload,
-    health: id => { const x = db.get<{ last_health: string | null }>('SELECT last_health FROM nodes WHERE id=?', id)?.last_health; try { return x ? JSON.parse(x) : null; } catch { return null; } },
+    health: lastHealth,
     sync: async id => { await runs.sync(id); await runs.health(id).catch(() => { /* le prochain contrôle le dira */ }); },
     busy: id => setup.isRunning(id) || !!db.get(`SELECT 1 FROM runs WHERE node_id=? AND state='starting' LIMIT 1`, id),
     log: (node, level, text) => { logs.add({ source: 'hub', node, level, kind: 'brains', text }); },
   });
-  runs.on('node:health', (id: string) => { scripts.onHealth(id); void brainsSync.onHealth(id); });
+  runs.on('node:health', (id: string) => { scripts.onHealth(id); void brainsSync.onHealth(id); php.onHealth(id); });
   const setup: SetupEngine = new SetupEngine({
     db, brains: cfg.brains, data: cfg.data, localMode, nodes: () => nodes, reload,
     clone: (id, name, slug) => runs.clone(id, name, slug), health: (id, deep) => runs.health(id, deep), sync: id => runs.sync(id), setPaused: (id, p) => runs.setPaused(id, p),
@@ -286,8 +296,10 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
     brainsRepo: cfg.brainsRepo, owners: cfg.owners,
   });
   setup.on('change', (id: string) => bus.emit('push', { type: 'setup', data: id }));
+  /** « laravel » ou « php » si un clone de ce dépôt en est un, d'après la santé des machines; vide sinon. */
+  const stackOf = (repo: string): string => { for (const n of nodes) { const s = (lastHealth(n.id)?.stacks as Record<string, unknown> | undefined)?.[repo]; if (s === 'laravel' || s === 'php') return s; } return ''; };
   const proposals = new ProposalService({
-    db, brains: cfg.brains, runs, nodes: () => nodes, ctx, mcpNames: () => Object.keys(mcp.cur.servers),
+    stackOf, db, brains: cfg.brains, runs, nodes: () => nodes, ctx, mcpNames: () => Object.keys(mcp.cur.servers),
     log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'proposal', text }); },
   });
   proposals.on('change', (id: string) => { bus.emit('push', { type: 'proposal', data: id }); bus.emit('push', { type: 'inbox', data: null }); });
@@ -346,7 +358,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
   setup.grantDocker = id => docker.grant(id);     // option « accès à la VM Docker » de l'installation d'une machine
   const browsers = new Browsers({ db, transport, relays, nodes: () => nodes, vmOf: id => docker.vmOf(id), log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'docker', text }); } });
   runs.on('run:finished', (r: RunRow) => browsers.release(r.id));    // navigateur de test arrêté quand plus rien ne s'en sert
-  const debug = new DebugService({ db, data: cfg.data, brains: cfg.brains, runs, transport, browsers, nodes: () => nodes, confOf, tasks: () => tasks, baseOf: p => baseFor(p, p), vmOf: id => docker.vmOf(id)?.id,
+  const debug = new DebugService({ db, data: cfg.data, brains: cfg.brains, runs, transport, browsers, nodes: () => nodes, confOf, tasks: () => tasks, baseOf: p => baseFor(p, p), stackOf, vmOf: id => docker.vmOf(id)?.id,
     vmAddr: host => { const n = nodes.find(x => x.id === host); return n ? publicAddr(n) : null; }, dockerHttp: (host, ctr, port, req) => docker.http(host, ctr, port, req),
     log: text => { logs.add({ source: 'hub', node: null, level: 'info', kind: 'debug', text }); } });
   fwd(debug, 'change', 'debug');
@@ -363,7 +375,7 @@ export function createHub(cfg: HubConfig, opts: { transport?: Transport; logger?
       if (snap && !setup.isRunning(id) && snap.steps.some(s => s.id === 'login' && s.state === 'manual')) setup.run(id, {}).catch(e => log(`installation de ${id} après connexion: ${(e as Error).message}`));
     } });
   return {
-    cfg, relays, db, runs, engine, previews, bus, logs, transport, mcp, setup, scripts, brainsSync, proposals, logins, vscode, github, ghHub, obsidian, plane, docker, browsers, nodes: () => nodes, ctx,
+    cfg, relays, db, runs, engine, previews, bus, logs, transport, mcp, setup, scripts, php, brainsSync, proposals, logins, vscode, github, ghHub, obsidian, plane, docker, browsers, nodes: () => nodes, ctx,
     tasks, taskDel, git, memory: memory!, confOf, publish, pipelinesOf, ownPipelinesOf, forgetConf: (p?: string) => { if (p) confCache.delete(p); else confCache.clear(); },
     observer, debug, reload, uploads,
     start: () => { indexBrains(db, cfg.brains); mcp.reload(); runs.start(); engine.recover(); previews.recover(); debug.recover(); mcp.watch(); docker.start(); if (mcp.cur.exists && mcp.valid) void mcp.pushAll();

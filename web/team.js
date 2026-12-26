@@ -134,7 +134,7 @@ function toolActivity(it) {
       : /\b(xcodebuild|xcrun\s+simctl|simctl)\b/.test(cmd) ? { kind: 'mcp', icon: 'phone', label: 'simulateur iOS' }
         : /\bplaywright\b/.test(cmd) ? { kind: 'browser', icon: 'globe', label: 'navigateur' }
           : /\bgit\s+(push|commit)\b/.test(cmd) ? { kind: 'git', icon: 'branch', label: 'git' }
-            : /\b(test|vitest|jest|pytest|mocha)\b/.test(cmd) ? { kind: 'tests', icon: 'test', label: 'tests' } : { kind: 'shell', icon: 'term', label: 'terminal' };
+            : /\b(test|vitest|jest|pytest|mocha|phpunit|pest)\b/.test(cmd) ? { kind: 'tests', icon: 'test', label: 'tests' } : { kind: 'shell', icon: 'term', label: 'terminal' };
     return { text: humanCommand(cmd), res };
   }
   if (['Edit', 'MultiEdit', 'Write', 'NotebookEdit'].includes(tool)) { const f = shortPath(inp.file_path || inp.notebook_path || ''); return { text: `modifie ${f.split('/').pop() || 'un fichier'}`, res: { kind: 'file', icon: 'file', label: f.split('/').pop() || 'fichier' } }; }

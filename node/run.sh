@@ -380,6 +380,14 @@ start() {
         printf -- "- Le hub pousse ta branche dans chaque dépôt qui a des commits, et ouvre la pull request dans chacun.\n"; } >>"$rolefile"
     fi
   fi
+  # projet PHP ou Laravel (ce dépôt ou un dépôt lié): ce qui n'est pas dans Git, comment tester, et ce que la relecture lance
+  if [[ "$kind" == agent && -n "$rolefile" && -f "$HUB/bin/php.sh" ]]; then
+    . "$HUB/bin/php.sh"
+    while IFS=$'\t' read -r L LW; do
+      [[ -d "$LW" ]] || continue; IFS=$'\t' read -r pk pd < <(php_where "$LW") || continue; [[ -n "${pk:-}" && ( "$pk" == laravel || -f "$LW/composer.json" ) ]] || continue
+      php_brief "$L" "$LW" "$pk" "$pd" >>"$rolefile"
+    done < <(printf '%s\t%s\n' "$repo" "$WT"; [[ -s "$RUN/links" ]] && cat "$RUN/links")
+  fi
   # Docker partagé (VM dédiée, accès donné depuis le hub): les conteneurs de l'agent tournent là-bas, au nom de son
   # workflow; le hub les fait supprimer quand plus aucun agent de ce workflow ne travaille. L'application d'une relecture
   # (script preview avec « app ») y tourne aussi, au nom de son run: supprimée quand la relecture est décidée.

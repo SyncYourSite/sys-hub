@@ -18,4 +18,6 @@ relit puisse tester tout de suite, sans chercher :
 - À la relecture, le hub démarre l'application de la branche avec `npm run demo` (script du `package.json`, qui doit écouter
   sur `$PORT` et `$HOST`), sinon `npm start`, sinon il sert le site statique. Si le projet n'a pas de script `demo`, ajoute-le,
   avec des données de démo réalistes et des comptes fictifs : jamais de vraies données, jamais de secrets.
+- Projet Laravel ou PHP : pas de script `demo` à ajouter. Le hub lance l'application sur une base neuve, avec les migrations puis
+  les seeders : mets-y les données de démo et un compte fictif par rôle.
 - La checklist décrit ce qu'il faut cliquer et ce qu'on doit voir, cas d'erreur compris.

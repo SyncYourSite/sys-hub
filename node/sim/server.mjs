@@ -2,7 +2,7 @@
 // Faux services externes du mode debug, dans un conteneur à côté de l'application testée. Rien ne sort d'ici.
 //  - SMTP (1025)        : chaque e-mail envoyé par l'application est gardé, jamais distribué.
 //  - WhatsApp (open-wa) : POST /whatsapp/api/sessions/<id>/messages/send-text
-//  - S3                 : PUT, GET, HEAD, DELETE /s3/<bucket>/<clé>  (fichiers en mémoire)
+//  - S3                 : PUT (et copie), GET, HEAD, DELETE /s3/<bucket>/<clé>, liste et suppression groupée (fichiers en mémoire)
 //  - Didit              : /didit/v3/session/ …, et une page où la personne qui teste choisit Approuvé, Refusé ou En cours
 //  - Mollie             : /mollie/v2/… (mollie.mjs), page de paiement et connexion d'un compte
 //  - Cal.com            : /calcom/v2/… (calcom.mjs), connexion d'un agenda et réservations
@@ -100,8 +100,34 @@ export function unchunk(b) {
   for (;;) { const e = b.indexOf('\r\n', i); if (e < 0) return Buffer.concat(o); const n = parseInt(b.toString('latin1', i, e), 16); if (!n) return Buffer.concat(o); o.push(b.subarray(e + 2, e + 2 + n)); i = e + 4 + n; }
 }
 const xml = (res, code, c) => { res.writeHead(code, { 'content-type': 'application/xml' }); res.end(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>${c}</Code><Message>${c}</Message></Error>`); };
-async function s3(req, res, path) {
-  const key = decodeURIComponent(path); const f = files.get(key);
+const xmlOk = (res, body) => { res.writeHead(200, { 'content-type': 'application/xml' }); res.end(`<?xml version="1.0" encoding="UTF-8"?>${body}`); };
+/** Ce que le contenu d'un bucket montre: les fichiers sous un préfixe, et les « dossiers » si un séparateur est demandé. */
+function s3List(res, bucket, q) {
+  const prefix = q.get('prefix') || ''; const sep = q.get('delimiter') || ''; const url = q.get('encoding-type') === 'url'; const name = (k) => esc(url ? encodeURIComponent(k).replace(/%2F/g, '/') : k); const dirs = new Set(); const keys = [];
+  for (const [k, f] of files) {
+    if (!k.startsWith(`${bucket}/${prefix}`)) continue; const key = k.slice(bucket.length + 1); const i = sep ? key.indexOf(sep, prefix.length) : -1;
+    if (i >= 0) dirs.add(key.slice(0, i + sep.length)); else keys.push([key, f]);
+  }
+  const max = Math.min(Number(q.get('max-keys')) || 1000, 1000); keys.sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  xmlOk(res, `<ListBucketResult><Name>${esc(bucket)}</Name><Prefix>${name(prefix)}</Prefix><KeyCount>${Math.min(keys.length, max) + dirs.size}</KeyCount><MaxKeys>${max}</MaxKeys><IsTruncated>false</IsTruncated>${keys.slice(0, max).map(([k, f]) => `<Contents><Key>${name(k)}</Key><LastModified>${new Date().toISOString()}</LastModified><ETag>${esc(f.etag)}</ETag><Size>${f.b.length}</Size><StorageClass>STANDARD</StorageClass></Contents>`).join('')}${[...dirs].map((d) => `<CommonPrefixes><Prefix>${name(d)}</Prefix></CommonPrefixes>`).join('')}</ListBucketResult>`);
+}
+async function s3(req, res, path, q) {
+  const key = decodeURIComponent(path); const f = files.get(key); const bucket = key.split('/')[0];
+  if (key.replace(/\/$/, '') === bucket) {
+    if (req.method === 'GET' && (q.has('list-type') || q.has('prefix') || q.has('delimiter'))) return s3List(res, bucket, q);
+    if (req.method === 'POST' && q.has('delete')) {
+      const ks = [...(await read(req, 1_000_000)).toString().matchAll(/<Key>([^<]*)<\/Key>/g)].map((m) => m[1].replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&'));
+      for (const k of ks) { const o = files.get(`${bucket}/${k}`); if (o) { stored -= o.b.length; files.delete(`${bucket}/${k}`); } }
+      return xmlOk(res, `<DeleteResult>${ks.map((k) => `<Deleted><Key>${esc(k)}</Key></Deleted>`).join('')}</DeleteResult>`);
+    }
+    if (req.method === 'HEAD') { res.writeHead(200); return res.end(); }
+  }
+  if (req.method === 'GET' && q.has('acl')) return xmlOk(res, '<AccessControlPolicy><Owner><ID>debug</ID></Owner><AccessControlList></AccessControlList></AccessControlPolicy>');
+  if (req.method === 'PUT' && q.has('acl')) { await read(req, 100_000); res.writeHead(f ? 200 : 404); return res.end(); }
+  if (req.method === 'PUT' && req.headers['x-amz-copy-source']) {
+    const from = files.get(decodeURIComponent(String(req.headers['x-amz-copy-source']).replace(/^\//, '').replace(/\?.*$/, ''))); if (!from) return xml(res, 404, 'NoSuchKey');
+    if (f) stored -= f.b.length; files.set(key, { ...from }); stored += from.b.length; return xmlOk(res, `<CopyObjectResult><ETag>${esc(from.etag)}</ETag><LastModified>${new Date().toISOString()}</LastModified></CopyObjectResult>`);
+  }
   if (req.method === 'PUT') {
     let b = await read(req, MAX.file); if (/aws-chunked/.test(req.headers['content-encoding'] || '') || /^STREAMING/.test(req.headers['x-amz-content-sha256'] || '')) b = unchunk(b);
     if (f) stored -= f.b.length;
@@ -142,7 +168,7 @@ async function handle(req, res) {
   const u = new URL(req.url || '/', 'http://x'); const p = u.pathname; svc.seen(req);
   if (p.startsWith('/mollie/')) return mollie.http(req, res, p.slice(7), u.searchParams);
   if (p.startsWith('/calcom/')) return calcom.http(req, res, p.slice(7), u.searchParams);
-  if (p.startsWith('/s3/')) return s3(req, res, p.slice(4));
+  if (p.startsWith('/s3/')) return s3(req, res, p.slice(4), u.searchParams);
   if (p.startsWith('/didit/')) return diditApi(req, res, p.slice(6));
   if (p === '/_hello') { res.writeHead(204); return res.end(); }      // un service de l'application dit où il écoute (svc.seen)
   if (p === '/_out' && req.method === 'POST') { const h = cut((await read(req, 300)).toString(), 200); if (/^[A-Za-z0-9.-]+$/.test(h) && out.size < 200) out.add(h); res.writeHead(204); return res.end(); }

@@ -7,6 +7,8 @@
 #    sur la VM: le hub joint le conteneur par son adresse sur le réseau Docker (commande docker-http de la VM).
 #      0. recette de relecture du projet dans les Brains (projects/<projet>/review.compose.yaml) → l'application COMPLÈTE
 #         (front, API des dépôts liés, base), ses services publiés sur l'adresse de la VM (voir docker_stack)
+#      0 bis. projet Laravel → la même chose sans recette: application, base, file d'attente, migrations et données de départ
+#         (bin/laravel.sh); un simple site PHP passe aussi par là quand il n'a ni fichier compose ni Dockerfile
 #    Construit vite: rien de ce qui change à chaque relecture n'entre dans les images (ignore_in), cache d'un front Next.js
 #    gardé (keep_next_cache), mêmes ports d'une relecture à l'autre (pick_ports), dernière image de chaque service gardée
 #    sur la VM (cache_images).
@@ -35,6 +37,7 @@ last() { tail -n 4 "$1" 2>/dev/null | tr '\n' ' ' | cut -c1-400; }
 if timeout --foreground 5 true >/dev/null 2>&1; then to() { timeout --foreground "$@"; }; else to() { shift; "$@"; }; fi
 here="$PWD"; gone() { [[ ! -d "$here" ]]; }   # espace de travail supprimé (nettoyage, fin d'un test): l'aperçu s'arrête
 command -v jq >/dev/null || { echo '{"type":"result","subtype":"error","is_error":true,"result":"jq manque sur cette machine"}'; exit 1; }
+PHPLIB=0; for f in php laravel; do [[ -f "${HUB_HOME:-$HOME/hub}/bin/$f.sh" ]] && . "${HUB_HOME:-$HOME/hub}/bin/$f.sh" && PHPLIB=$((PHPLIB + 1)); done
 
 # Site statique (Node): sur la machine (127.0.0.1) ou dans le conteneur générique (0.0.0.0). Jamais .git ni .hub.
 STATIC='
@@ -90,6 +93,7 @@ DEBUG_JQ='def esc: tostring | gsub("\\$"; "$$");
   def envmap: if type == "array" then map(split("=") | {key: .[0], value: (.[1:] | join("="))}) | from_entries else (. // {}) end;
   def hosts($D): ($D.hosts // {}) | map_values(fill);
   def simenv($D): if $D.sims == true then (($D.simEnv // {}) | map_values(fill)) else {} end;
+  def phpenv($D): if $D.sims == true then (($D.phpEnv // {}) | map_values(fill)) else {} end;
   def redirect($D; $e): if $D.sims == true and ((hosts($D)) | length) > 0 then {NODE_OPTIONS: ([$e.NODE_OPTIONS // empty, $imp] | join(" ")), HUB_SIM_HOSTS: (hosts($D) | tojson), HUB_SIM_URL: "http://hub-sim:8026", HUB_SIM_ADDR: $addr} else {} end;'
 debug_args() {   # arguments communs des filtres du mode debug (jq)
   local pub="http://hub-sim:8026"; [[ -n "${HUB_PORT_HUB_SIM:-}" ]] && pub="http://$HUB_DOCKER_ADDR:$HUB_PORT_HUB_SIM"
@@ -99,16 +103,29 @@ debug_args() {   # arguments communs des filtres du mode debug (jq)
 debug_src() {
   [[ -n "$DBG" ]] || return 0
   (( SIM )) && [[ ! -f "$SIMDIR/server.mjs" ]] && fail "simulateurs absents sur cette machine : relance l'étape « Scripts du moteur sur la machine » de son installation"
-  local DJ; debug_args
-  jq "${DJ[@]}" --slurpfile d <(printf '%s' "$DBG") "$DEBUG_JQ"'
-    $d[0] as $D | ([.services[] | select(.build) | (.networks // {}) | if type == "array" then .[] else keys[] end] | unique) as $nets
+  local DJ php='[]' svc ctx hubphp ini; debug_args
+  # services PHP: leurs appels à un service externe sont détournés par hub.php, posé dans le conteneur (« configs »)
+  while IFS=$'\t' read -r svc ctx; do [[ -f "$ctx/composer.json" ]] && php=$(jq -c --arg s "$svc" '. + [$s]' <<<"$php"); done \
+    < <(jq -r '(.services // {}) | to_entries[] | .key as $k | .value.build | select(. != null) | [$k, (if type == "string" then . else (.context // ".") end)] | @tsv' "$1" 2>/dev/null)
+  hubphp=$(cat "$SIMDIR/hub.php" 2>/dev/null); ini=$(cat "$SIMDIR/hub-php.ini" 2>/dev/null)
+  jq "${DJ[@]}" --argjson php "$php" --arg hubphp "$hubphp" --arg ini "$ini" --slurpfile d <(printf '%s' "$DBG") "$DEBUG_JQ"'
+    $d[0] as $D | ([.services[] | select(.build) | .image // empty]) as $built | ([.services[$php[]].image // empty]) as $phpimg
+    | ([.services[] | select(.build) | (.networks // {}) | if type == "array" then .[] else keys[] end] | unique) as $nets
     | .services |= with_entries(.key as $k | .value |= (
-        (.environment | envmap) as $e | (.build != null) as $own
+        (.environment | envmap) as $e | .image as $i | (.build != null or ($built | index($i)) != null) as $own    # même image qu’un service construit: à nous aussi
+        | (($php | index($k)) != null or ($phpimg | index($i)) != null) as $isphp
         | ((if $own then (($D.env["*"] // {}) | map_values(esc)) else {} end) + (($D.env[$k] // {}) | map_values(esc))) as $mine
-        | ((if $own then simenv($D) else {} end) + $mine) as $over
+        | ((if $own then simenv($D) else {} end) + (if $isphp then phpenv($D) else {} end) + $mine) as $over
         | .environment = ($e + $over) | (if $own then .environment += redirect($D; .environment) else . end)
+        | (if $isphp and $D.sims == true and $hubphp != "" then
+            (((.ports // [])[0] | if type == "object" then .target else null end) // "" | tostring) as $port
+            | .environment += {PHP_INI_SCAN_DIR: ":/opt/hub-php"} + (if $port != "" then {HUB_SIM_PORT: $port} else {} end)
+            | .configs = ((.configs // []) + [{source: "hub-php", target: "/opt/hub-php/hub.php"}, {source: "hub-php-ini", target: "/opt/hub-php/hub.ini"}, {source: "hub-php-ini", target: "/usr/local/etc/php/conf.d/zz-hub-sim.ini"}, {source: "hub-php-env", target: "/opt/hub-php/env.json"}])
+          else . end)
         | (if $own and ((.build | type) == "object") and ((.build.args | type) == "object") then .build.args |= with_entries(if $over[.key] != null then .value = $over[.key] else . end) else . end)
         | (if $own and $D.sims == true then .depends_on = (((.depends_on // {}) | if type == "array" then map({key: ., value: {condition: "service_started", required: true}}) | from_entries else . end) + {"hub-sim": {condition: "service_started", required: true}}) else . end)))
+    | (if $D.sims == true and $hubphp != "" and ($php | length) > 0 then .configs = ((.configs // {}) + {"hub-php": {content: ($hubphp | esc)}, "hub-php-ini": {content: $ini},
+        "hub-php-env": {content: ({HUB_SIM_HOSTS: (hosts($D) | tojson), HUB_SIM_URL: "http://hub-sim:8026", HUB_SIM_ADDR: $addr} | tojson | esc)}}) else . end)
     | (if $D.sims == true then .services["hub-sim"] = {build: {context: $ctx, dockerfile: "Dockerfile"}, environment: {SIM_PUBLIC: $pub, SIM_SECRET: $sec},
         ports: [{mode: "ingress", target: 8026, protocol: "tcp"}], expose: ["1025", "8027"], networks: (if ($nets | length) > 0 then ($nets | map({key: ., value: null}) | from_entries) else {default: null} end)} else . end)' \
     "$1" >"$1.dbg" 2>>.hub/preview-docker.log && mv -f "$1.dbg" "$1" || fail "réglages du mode debug impossibles à appliquer : $(last .hub/preview-docker.log)"
@@ -132,7 +149,7 @@ debug_single() {
 # variables effacés: l'application tourne, plus rien ne les lit
 debug_up() {
   [[ -n "$DBG" ]] || return 0
-  rm -f .hub/debug.env .hub/preview-compose.json .hub/preview-compose.src.json
+  rm -f .hub/debug.env .hub/preview-compose.json .hub/preview-compose.src.json .hub/laravel.compose.json .hub/laravel.env
   [[ -n "$DBROWSER" ]] || return 0
   local x; for x in $(to 30 docker network ls -q --filter "label=com.docker.compose.project=$project" 2>/dev/null); do to 30 docker network connect "$x" "$DBROWSER" >/dev/null 2>&1; done
 }
@@ -360,7 +377,8 @@ docker_image() {
 # rien qui sorte de la pile: ni mode privilégié, ni capacités ou périphériques en plus, ni réseau/processus/IPC de la VM,
 # ni le réseau ou les volumes du conteneur d'une autre pile; étiquettes du hub sur chaque conteneur et image construite.
 # (filtre testé par test/review-docker.test.ts)
-COMPOSE_CLEAN='.services |= with_entries(.value |= (
+COMPOSE_CLEAN='([.services | to_entries[] | select(.value.build and .value.image) | {key: .value.image, value: "hub-\($o)-\(.key)"}] | from_entries) as $names
+  | .services |= with_entries(.value |= (
     ([(.expose // [])[] | tostring] + [(.ports // [])[] | (.target // empty) | tostring] | unique) as $e
     | del(.ports, .container_name, .privileged, .cap_add, .devices, .device_cgroup_rules, .pid, .ipc, .userns_mode, .cgroup, .cgroup_parent, .uts)
     | (if ((.network_mode // "") | test("^(host|container:)")) then del(.network_mode) else . end)
@@ -368,6 +386,8 @@ COMPOSE_CLEAN='.services |= with_entries(.value |= (
     | (if ($e | length) > 0 then .expose = $e else . end)
     | (if .volumes then .volumes |= map(select(if type == "object" then .type != "bind" else (tostring | test("^[./~]") | not) end)) else . end)
     | .labels = ((.labels // {}) + {"syshub.owner": $o, "syshub.app": $a, "syshub.preview": $b})
+    # nom fixe: deux relectures en même temps se remplaceraient cette image. Un service qui reprend celle d’un autre suit
+    | (.image // "") as $i | (if $names[$i] then .image = $names[$i] else . end)
     | (if .build then .build.labels = ((.build.labels // {}) + {"syshub.owner": $o, "syshub.app": $a}) else . end)))'
 compose_up() {   # construit et démarre la pile (cache d'un front abîmé: une deuxième fois, fresh_next)
   until to 1800 docker compose -p "$project" -f .hub/preview-compose.json --project-directory "$PWD" up -d --build >>.hub/preview-docker.log 2>&1; do
@@ -402,17 +422,17 @@ docker_compose() {
 upname() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9' '_'; }
 STACK_URL=""
 docker_stack() {
-  local rf="$1" ids p svc open
-  how="recette de relecture du projet (Brains)"
+  local rf="$1" ids p svc open what="recette de relecture"
+  how="${2:-recette de relecture du projet (Brains)}"; [[ -n "${2:-}" ]] && what="$2"
   [[ "${HUB_DOCKER_ADDR:-}" =~ ^[A-Za-z0-9.-]{1,253}$ ]] || fail "adresse de la VM Docker inconnue sur cette machine : redonne-lui l'accès (Infrastructure → VM Docker)"
-  step "Lecture de la recette de relecture du projet (Brains)…"
+  [[ -n "${2:-}" ]] || step "Lecture de la recette de relecture du projet (Brains)…"
   export "HUB_REPO_$(upname "$HUB_PROJECT")=$PWD"
   if [[ -n "${HUB_LINKS:-}" && -f "$HUB_LINKS" ]]; then
     while IFS=$'\t' read -r L LW; do [[ "$L" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && -d "$LW" ]] && export "HUB_REPO_$(upname "$L")=$LW"; done <"$HUB_LINKS"
   fi
   HUB_SECRET=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n'); export HUB_SECRET
   to 120 docker compose -f "$rf" --project-directory "$PWD" config --no-interpolate --format json >.hub/preview-stack.json 2>.hub/preview-docker.log \
-    || fail "recette de relecture illisible : $(last .hub/preview-docker.log)"
+    || fail "$what : fichier illisible : $(last .hub/preview-docker.log)"
   PUB=$(jq -c '[(.services // {}) | to_entries[] | select((.value.ports // []) | length > 0) | .key]' .hub/preview-stack.json 2>/dev/null || echo '[]')
   [[ "$PUB" != '[]' ]] || fail "la recette de relecture ne publie aucun service : ajoute « ports » au front et à l'API"
   (( SIM )) && PUB=$(jq -c '. + ["hub-sim"]' <<<"$PUB")
@@ -421,14 +441,14 @@ docker_stack() {
     pick_ports
     while IFS=$'\t' read -r svc p; do export "HUB_PORT_$(upname "$svc")=$p"; done < <(jq -r 'to_entries[] | "\(.key)\t\(.value)"' <<<"$pmap")
     to 120 docker compose -f "$rf" --project-directory "$PWD" config --format json >.hub/preview-compose.src.json 2>>.hub/preview-docker.log \
-      || fail "recette de relecture : $(last .hub/preview-docker.log)"
+      || fail "$what : $(last .hub/preview-docker.log)"
     debug_src .hub/preview-compose.src.json
     # mêmes règles que pour un fichier compose (VM partagée), puis le premier port de chaque service publié sur son port
     jq --arg o "$owner" --arg a "$app" --arg b "${HUB_BRANCH:-oui}" --argjson P "$pmap" --slurpfile src .hub/preview-compose.src.json "$COMPOSE_CLEAN"'
       | .services |= with_entries(if $P[.key] then .value.ports = [{mode: "ingress", target: ($src[0].services[.key].ports[0].target), published: ($P[.key] | tostring), protocol: "tcp"}] else . end)' \
-      .hub/preview-compose.src.json >.hub/preview-compose.json 2>>.hub/preview-docker.log || fail "recette de relecture : adaptation impossible pour la VM partagée"
+      .hub/preview-compose.src.json >.hub/preview-compose.json 2>>.hub/preview-docker.log || fail "$what : adaptation impossible pour la VM partagée"
     ready_builds .hub/preview-compose.json
-    (( try == 1 )) && step "Construction et démarrage de l'application complète (recette de relecture) sur la VM Docker… cela peut prendre plusieurs minutes"
+    (( try == 1 )) && step "Construction et démarrage de l'application complète sur la VM Docker ($what)… cela peut prendre plusieurs minutes"
     if compose_up; then cache_images; break; fi
     cache_images
     # port pris entre le choix et le démarrage (autre machine, conteneur d'un agent): un autre lot, sans reconstruire l'API
@@ -438,7 +458,8 @@ docker_stack() {
     fail "docker compose up a échoué : $(last .hub/preview-docker.log)"
   done
   ids=$(to 60 docker ps -q --filter "label=com.docker.compose.project=$project" 2>/dev/null)
-  [[ -n "$ids" ]] || fail "la recette de relecture n'a démarré aucun service"
+  [[ -n "$ids" ]] || fail "$what : aucun service démarré"
+  [[ -n "${2:-}" ]] && lv_prepare
   # shellcheck disable=SC2086
   targets=$(targets_of $ids)
   # le service à ouvrir: x-hub-open, sinon le service publié au port le plus « web » (3000 avant 4000…)
@@ -497,8 +518,10 @@ if [[ $mode == docker ]]; then
   cf=""; for f in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do [[ -f "$f" ]] && { cf="$f"; break; }; done
   rf="${HUB_BRAINS:-$HOME/brains}/projects/${HUB_PROJECT:-}/review.compose.yaml"
   if [[ "${HUB_PROJECT:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$HUB_PROJECT" != *..* && -f "$rf" ]]; then docker_stack "$rf"
+  elif (( PHPLIB == 2 )) && lv_here && [[ $LV_KIND == laravel ]]; then lv_stack "$cf"
   elif [[ -n "$cf" ]]; then docker_compose "$cf"
   elif [[ -f Dockerfile ]]; then docker_image
+  elif [[ -n "${LV_KIND:-}" ]]; then lv_stack
   else docker_generic; fi
   debug_up
   [[ "$(jq length <<<"$targets")" -gt 0 ]] || fail "aucun port exposé par l'application (ajoute EXPOSE au Dockerfile, ou ports/expose dans le fichier compose)"

@@ -47,8 +47,8 @@ Règles: chaque agent a un rôle qui existe dans Brains; node_cap doit exister s
 Champ optionnel mcp: liste de serveurs MCP (ou "none"); par défaut les serveurs « default » du hub sont déjà attachés.`;
 
 /** Workflow standard sans IA: build → tests → scan → relecture humaine → livraison, adapté aux machines et rôles disponibles. */
-export function templatePipeline(o: { project: string; repo: string; nodes: NodeConf[]; roles: Set<string>; scripts: Set<string> }): { yaml: string; rationale: string; error?: string } {
-  const caps = new Set(o.nodes.flatMap(n => n.caps));
+export function templatePipeline(o: { project: string; repo: string; nodes: NodeConf[]; roles: Set<string>; scripts: Set<string>; stack?: string }): { yaml: string; rationale: string; error?: string } {
+  const caps = new Set(o.nodes.flatMap(n => n.caps)); const php = o.stack === 'laravel' || o.stack === 'php';
   if (!o.roles.has('build')) return { yaml: '', rationale: '', error: 'le rôle « build » n\'existe pas dans Brains (global/claude/roles/build.md)' };
   const buildCap = caps.has('build') ? 'build' : [...caps][0];
   if (!buildCap) return { yaml: '', rationale: '', error: 'aucune machine n\'a de capacité: ajoute une machine d\'abord' };
@@ -56,11 +56,11 @@ export function templatePipeline(o: { project: string; repo: string; nodes: Node
   const withTest = o.roles.has('qa'); const withScan = withTest && o.scripts.has('scan');
   const steps: Record<string, unknown>[] = [{ id: 'task', type: 'input', ui: { x: 30, y: 170 } }];
   const edges: Record<string, unknown>[] = [];
-  steps.push({ id: 'build', type: 'agent', role: 'build', node_cap: buildCap, push: true, tools: ['Edit', 'Write', 'Bash(git *)'], ui: { x: 370, y: 170 } });
+  steps.push({ id: 'build', type: 'agent', role: 'build', node_cap: buildCap, push: true, tools: ['Edit', 'Write', 'Bash(git *)', ...(php ? ['Bash(composer *)', 'Bash(php artisan *)', 'Bash(npm *)'] : [])], ui: { x: 370, y: 170 } });
   edges.push({ id: 'e_start', from: 'task', to: 'build', label: 'Implémente la tâche.', handoff: { task: true } });
   let last = 'build'; let x = 710;
   if (withTest) {
-    steps.push({ id: 'test', type: 'agent', role: 'qa', node_cap: qaCap, detach: true, verdict: '.hub/verdict.json', tools: ['Read', 'Bash(npm test)'], ui: { x, y: withScan ? 60 : 170 } });
+    steps.push({ id: 'test', type: 'agent', role: 'qa', node_cap: qaCap, detach: true, verdict: '.hub/verdict.json', tools: ['Read', ...(php ? ['Bash(composer install*)', 'Bash(php artisan *)'] : ['Bash(npm test)'])], ui: { x, y: withScan ? 60 : 170 } });
     edges.push({ id: 'e_build', from: 'build', to: 'test', label: 'Teste le parcours modifié. Écris .hub/verdict.json.', handoff: { summary: true } });
     edges.push({ id: 'e_fix', from: 'test', to: 'build', when: 'fail', label: 'Les tests échouent: {{from.test.summary}}', max: 3, then: 'stuck' });
     last = 'test'; x += 340;
@@ -97,7 +97,7 @@ Serveurs MCP configurés sur le hub: ${o.mcp.join(', ') || '(aucun)'}
 ${PIPELINE_SCHEMA_DOC}
 
 ## Ce que tu dois faire
-1. Lis le dépôt (README, package.json, tests, CI, structure) pour comprendre comment il se construit, se teste et se livre.${o.research ? '\n2. Si une compétence externe (skill, serveur MCP) apporterait vraiment quelque chose, cherche-la sur le web. Tu NE l\'installes PAS et tu ne télécharges rien: tu notes seulement le lien, ce que c\'est, pourquoi, et les risques. L\'humain décide.' : ''}
+1. Lis le dépôt (README, package.json ou composer.json, tests, CI, structure) pour comprendre comment il se construit, se teste et se livre.${o.research ? '\n2. Si une compétence externe (skill, serveur MCP) apporterait vraiment quelque chose, cherche-la sur le web. Tu NE l\'installes PAS et tu ne télécharges rien: tu notes seulement le lien, ce que c\'est, pourquoi, et les risques. L\'humain décide.' : ''}
 3. Écris ces fichiers dans \`.hub/\` et nulle part ailleurs:
    - \`.hub/proposal-pipeline.yml\`: le pipeline (YAML valide au format ci-dessus, tools minimaux, boucles bornées, relecture humaine avant ship).
    - \`.hub/proposal-rationale.md\`: en 10 lignes max, pourquoi ces étapes et ces droits, et ce qui reste à décider.${o.research ? '\n   - `.hub/proposal-skills.md` (optionnel): les skills/MCP externes envisagés: lien, rôle, risque.' : ''}
@@ -116,7 +116,7 @@ ${o.previous.yaml.slice(0, 6000)}
 interface Row { id: string; kind: string; state: ProposalState; project: string; repo: string; node_id: string | null; run_id: string | null; goal: string; payload: string | null; errors: string | null; warnings: string | null; created_at: number; decided_at: number | null }
 
 export class ProposalService extends EventEmitter {
-  private d: { db: Db; brains: string; runs: RunManager; nodes: () => NodeConf[]; ctx: () => ValidationCtx; log: (m: string) => void; mcpNames: () => string[] };
+  private d: { db: Db; brains: string; runs: RunManager; nodes: () => NodeConf[]; ctx: () => ValidationCtx; log: (m: string) => void; mcpNames: () => string[]; stackOf?: (repo: string) => string };
   constructor(d: ProposalService['d']) { super(); this.d = d; }
 
   private view(r: Row): Proposal {
@@ -149,7 +149,7 @@ export class ProposalService extends EventEmitter {
     this.d.db.run(`INSERT INTO proposals(id,kind,state,project,repo,node_id,run_id,goal,payload,errors,warnings,created_at) VALUES(?,?,?,?,?,?,NULL,?,?,?,?,?)`,
       id, mode, 'drafting', i.project, i.repo, i.nodeId ?? null, goal, '{}', '[]', '[]', Date.now());
     if (mode === 'template') {
-      const t = templatePipeline({ project: i.project, repo: i.repo, nodes: this.d.nodes(), roles: this.d.ctx().roles ?? new Set(), scripts: this.d.ctx().scripts ?? new Set() });
+      const t = templatePipeline({ project: i.project, repo: i.repo, nodes: this.d.nodes(), roles: this.d.ctx().roles ?? new Set(), scripts: this.d.ctx().scripts ?? new Set(), stack: this.d.stackOf?.(i.repo) });
       if (t.error) { this.save(id, { state: 'failed', errors: [t.error] }); return this.get(id)!; }
       const v = this.validate(t.yaml);
       this.save(id, { state: v.ok ? 'ready' : 'invalid', payload: { yaml: t.yaml, rationale: t.rationale }, errors: v.errors, warnings: v.warnings });
