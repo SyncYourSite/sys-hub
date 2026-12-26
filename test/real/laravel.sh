@@ -81,7 +81,8 @@ check() {   # $1 = name, $2 = database, $3 = sims
   docker exec "$(docker ps -q --filter "label=syshub.owner=p_check$1" --filter label=com.docker.compose.service=hub-sim)" node -e 'fetch("http://127.0.0.1:8027/_box?after=0").then((r) => r.text()).then(console.log)' >"$T/box.json"
   jq -e '([.items[] | select(.kind == "mail" and .subject == "Test du hub" and (.to | test("client@exemple.test")))] | length) == 1' "$T/box.json" >/dev/null || { cat "$T/box.json"; die "$1: mailbox"; }
   ok "$1: e-mail, files and Mollie went to the simulators, a real site is still reached"
-  get /hub-error >/dev/null; sleep 1; docker logs "$(web)" 2>&1 | grep -q 'Panne voulue' || die "$1: errors are not in the container's log"; ok "$1: errors in the container's log"
+  # grep reads to the end: with -q it stops early, "docker logs" is cut and pipefail calls that a failure
+  get /hub-error >/dev/null; sleep 1; docker logs "$(web)" 2>&1 | grep 'Panne voulue' >/dev/null || die "$1: errors are not in the container's log"; ok "$1: errors in the container's log"
 }
 
 case "$mode" in
