@@ -251,6 +251,8 @@ forced command carries the orders, and a single journal records everything.
 - **Never your real data**: the `.env` of the review is a test one. The database, Redis and mail servers it names are
   replaced and production keys (`live_…`) are emptied, even when a `.env` was committed by mistake. Other values are
   kept: do not commit real secrets.
+- **The project's own encryption keys**: a key that `config/` reads without a default (`APPLICATION_HASH_KEY`…) gets a test value.
+  For any other required variable, put a test value in `.env.example`: the review starts from that file.
 - **Debug mode**: e-mail, S3 files and Mollie go to the simulators under Laravel's own variable names. A simulated service
   written with its real address in the code (`https://api.mollie.com`) is redirected too: on the session's network, that
   name leads to the simulators, with a certificate made for the session. Your code and PHP are not changed. Other outside

@@ -43,13 +43,27 @@ lv_engine() {   # $1 = bases du fichier compose, une par ligne; $2 = DB_CONNECTI
 }
 lv_redis() { grep -qsE '^[[:space:]]*(CACHE_STORE|CACHE_DRIVER|SESSION_DRIVER|QUEUE_CONNECTION)[[:space:]]*=[[:space:]]*"?redis' "$LV_BASE" 2>/dev/null; }
 
+# Clés de chiffrement du projet lui-même (« APPLICATION_HASH_KEY »…), lues dans config/ sans valeur par défaut et que rien ici ne
+# donne: une valeur de test (32 caractères, 64 en hexadécimal pour CipherSweet), sinon l'application refuse d'écrire ses données.
+# Pas celles d'un service externe (paiement, stockage): inventées, elles ne serviraient à rien.
+lv_own() {
+  local k v o='{}'
+  while IFS= read -r k; do
+    [[ -n "$k" && -z "$(lv_get "$k")" ]] || continue
+    v="$LV_PASS"; [[ "$k" == CIPHERSWEET* ]] && v="$LV_PASS$LV_PASS"
+    o=$(jq -c --arg k "$k" --arg v "$v" '.[$k] = $v' <<<"$o")
+  done < <(grep -rhoE --include='*.php' "env\( *['\"][A-Z][A-Z0-9_]*['\"] *(, *(null|''|\"\") *)?\)" "$LV_APP/config" 2>/dev/null | grep -oE '[A-Z][A-Z0-9_]+' \
+    | grep -E '(^|_)(HASH|HASHING|ENCRYPT|ENCRYPTION|CRYPT|CIPHER|CIPHERSWEET|PEPPER|HMAC|BLIND_INDEX)(_|$)' | grep -E '(KEY|SECRET|SALT|PEPPER)$' | grep -vE '^(AWS|S3|AZURE|GOOGLE|GCP)_' | sort -u)
+  echo "$o"
+}
+
 # Variables de test (JSON), communes au .env et aux conteneurs
 lv_vars() {   # $1 = Dockerfile du projet, ou rien
   local env=local
   # sans les paquets de développement, un service « local » qui en a besoin planterait au démarrage
   [[ -n "${1:-}" ]] && grep -qE 'composer.*--no-dev' "$1" 2>/dev/null && env=staging
-  LV_E=$(jq -nc --arg env "$env" --arg key "base64:$LV_KEY" --arg pass "$LV_PASS" --arg jwt "$(grep -qsE '^[[:space:]]*JWT_SECRET[[:space:]]*=' "$LV_BASE" && echo 1)" --arg disk "$(lv_get FILESYSTEM_DISK)" --argjson sim "$SIM" '
-    {APP_ENV: $env, APP_DEBUG: "true", APP_KEY: $key, LOG_CHANNEL: "stderr", SESSION_DOMAIN: "null", SESSION_SECURE_COOKIE: "false", MAIL_MAILER: "log", BROADCAST_CONNECTION: "log", BROADCAST_DRIVER: "log", SCOUT_DRIVER: "collection", DB_URL: "", DATABASE_URL: "", REDIS_URL: ""}
+  LV_E=$(jq -nc --arg env "$env" --arg key "base64:$LV_KEY" --arg pass "$LV_PASS" --arg jwt "$(grep -qsE '^[[:space:]]*JWT_SECRET[[:space:]]*=' "$LV_BASE" && echo 1)" --arg disk "$(lv_get FILESYSTEM_DISK)" --argjson sim "$SIM" --argjson own "$(lv_own)" '
+    $own + {APP_ENV: $env, APP_DEBUG: "true", APP_KEY: $key, LOG_CHANNEL: "stderr", SESSION_DOMAIN: "null", SESSION_SECURE_COOKIE: "false", MAIL_MAILER: "log", BROADCAST_CONNECTION: "log", BROADCAST_DRIVER: "log", SCOUT_DRIVER: "collection", DB_URL: "", DATABASE_URL: "", REDIS_URL: ""}
     + (if $jwt == "1" then {JWT_SECRET: ($pass + $pass)} else {} end)
     + (if $disk == "s3" and $sim == 0 then {FILESYSTEM_DISK: "public"} else {} end)')
 }

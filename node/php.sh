@@ -75,6 +75,7 @@ php_brief() {
   [[ "$3" == laravel ]] || return 0
   cat <<'NOTE'
 - Pas de .env ? Copie `.env.example`, puis `php artisan key:generate`. Pour une base sans serveur : `DB_CONNECTION=sqlite`, `touch database/database.sqlite`, `php artisan migrate --seed`. Jamais une vraie base.
+- Une variable que l'application exige pour démarrer doit être dans `.env.example`, avec une valeur de test : la relecture part de ce fichier. Jamais une vraie clé.
 - Teste avec `php artisan test` ; si le front change, `npm install` puis `npm run build` doit passer.
 - La relecture et le mode debug lancent l'application sur une base neuve : `migrate`, puis `db:seed`. Tout changement de la base passe donc par une migration, et ce qu'il faut pour essayer ta fonction (données, un compte par rôle) par les seeders.
 NOTE

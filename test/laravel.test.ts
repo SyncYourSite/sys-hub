@@ -132,6 +132,22 @@ describe('PHP et Laravel: la pile lancée sur la VM Docker', () => {
     stackOf(of(blank, '.env', ', environment: { DB_CONNECTION: mysql }'), s => { same(s, 'mysql', 'root'); });
     stackOf(of(blank, '.env.example', '', 'DB_CONNECTION=mysql\n'), s => { same(s, 'mysql', 'root'); });
   });
+  it('clé de chiffrement propre au projet, que rien ne donne: une valeur de test (sinon les données de départ échouent); pas celles des services externes', () => {
+    const conf = "<?php return ['hash' => env('APPLICATION_HASH_KEY'), 'sweet' => env('CIPHERSWEET_KEY', null), 'given' => env(\"FIELD_ENCRYPTION_KEY\"), 'empty' => env('DATA_CIPHER_KEY', ''), 'fixed' => env('OLD_HASH_KEY', 'deja'),"
+      + " 'pay' => env('MOLLIE_KEY'), 's3' => env('AWS_SSE_ENCRYPTION_KEY'), 'hook' => env('PAY_WEBHOOK_SECRET')];\n";
+    const files = LARAVEL('^8.2', { 'config/services.php': conf, '.env.example': 'FIELD_ENCRYPTION_KEY=la-mienne\nDATA_CIPHER_KEY=\n' });
+    const check = (s: Stack, dotenv: string) => {
+      const e = s.stack.services.app.environment; assert.match(e.APPLICATION_HASH_KEY, /^[0-9a-f]{32}$/, s.out); assert.match(e.CIPHERSWEET_KEY, /^[0-9a-f]{64}$/); assert.match(e.DATA_CIPHER_KEY, /^[0-9a-f]{32}$/);
+      for (const k of ['FIELD_ENCRYPTION_KEY', 'OLD_HASH_KEY', 'MOLLIE_KEY', 'AWS_SSE_ENCRYPTION_KEY', 'PAY_WEBHOOK_SECRET']) assert.ok(!(k in e) || e[k] === 'la-mienne', k);
+      assert.match(s.read(dotenv), /^FIELD_ENCRYPTION_KEY=la-mienne$/m); assert.match(s.read(dotenv), new RegExp(`^APPLICATION_HASH_KEY=${e.APPLICATION_HASH_KEY}$`, 'm'));
+      assert.equal(s.read(dotenv).match(/^DATA_CIPHER_KEY=/gm)!.length, 1);
+    };
+    stackOf(files, s => check(s, '.hub/laravel.env'));
+    // avec le fichier compose du projet: aussi pour la file d'attente, qui reprend la même image
+    stackOf({ ...files, Dockerfile: 'FROM php:8.3-cli\nCOPY . .\n', 'compose.yaml': 'services:\n  app: { build: ., image: "moi:latest", ports: ["8000:8000"] }\n  queue: { image: "moi:latest", command: "php artisan queue:work" }\n' }, s => {
+      check(s, '.env'); assert.equal(s.stack.services.queue.environment.APPLICATION_HASH_KEY, s.stack.services.app.environment.APPLICATION_HASH_KEY);
+    });
+  });
   it('Sail, ou php-fpm derrière nginx avec le code monté: ce fichier ne peut pas servir, l\'image du hub le remplace avec la même base', () => {
     stackOf(LARAVEL('^8.2', { 'compose.yaml': 'services:\n  laravel.test: { build: { context: ./vendor/laravel/sail/runtimes/8.4 }, ports: ["80:80"], volumes: [".:/var/www/html"] }\n  pgsql: { image: "postgres:16-alpine" }\n  redis: { image: "redis:alpine" }\n' }), s => {
       assert.equal(s.how, 'Laravel, PHP 8.4 et PostgreSQL'); assert.equal(s.stack.services.db.image, 'postgres:16-alpine'); assert.ok(s.stack.services.redis);

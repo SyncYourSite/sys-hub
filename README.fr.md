@@ -260,6 +260,8 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
   vide* les saute. Les comptes de démonstration trouvés s'affichent dans la console et dans l'onglet *Comptes*.
 - **Jamais tes vraies données** : le `.env` de la relecture est un fichier de test. Les serveurs de base, Redis et d'e-mail
   qu'il désigne sont remplacés et les clés de production (`live_…`) vidées, même si un `.env` a été mis dans Git par erreur.
+- **Clés de chiffrement du projet** : une clé que `config/` lit sans valeur par défaut (`APPLICATION_HASH_KEY`…) reçoit une valeur
+  de test. Pour toute autre variable obligatoire, mets une valeur de test dans `.env.example` : la relecture part de ce fichier.
   Les autres valeurs sont gardées : ne mets pas de vrais secrets dans Git.
 - **Mode debug** : les e-mails, les fichiers S3 et Mollie vont aux simulateurs, sous les noms de variables de Laravel. Un
   service simulé écrit avec sa vraie adresse dans le code (`https://api.mollie.com`) est détourné aussi : sur le réseau de la
