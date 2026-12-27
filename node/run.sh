@@ -103,13 +103,20 @@ reuse_prep() {
 }
 
 # Le projet se lance-t-il dans des conteneurs? (son dossier, ou un dépôt lié: $2 = lignes « nom, dossier »)
+# La liste est lue jusqu'au bout, même une fois la réponse connue: s'arrêter avant coupait le tube de « cut » (dépôts liés),
+# dont l'échec passait par le piège ERR du démarrage.
 has_containers() {
-  local d f
+  local d f no=1
   while IFS= read -r d; do
-    for f in compose.yaml compose.yml docker-compose.yaml docker-compose.yml Dockerfile; do [[ -n "$d" && -f "$d/$f" ]] && return 0; done
+    for f in compose.yaml compose.yml docker-compose.yaml docker-compose.yml Dockerfile; do if [[ -n "$d" && -f "$d/$f" ]]; then no=0; fi; done
   done < <(printf '%s\n' "$1"; [[ -s "$2" ]] && cut -f2 "$2")
-  return 1
+  return $no
 }
+
+# Un start qui échoue ne laisse rien (piège ERR). Seulement pour le script lui-même: le piège est hérité (set -E) par les
+# sous-shells, « < <(…) » compris, et une commande ratée là-bas effaçait le run pendant que son démarrage continuait. Un
+# échec qui compte arrive de toute façon ici. BASHPID n'existe pas dans bash 3.2: le parent d'un sh lancé d'ici le donne.
+start_undo() { [[ "${BASHPID:-$(exec sh -c 'echo $PPID')}" == "$$" ]] || return 0; rm -rf "$RUN" "$STAGE"; }
 
 # Un seul start à la fois pour un run. Sur une machine chargée, un start peut dépasser le délai du hub, qui le renvoie alors
 # que le premier tourne encore ici: sans verrou, le second effaçait le dossier de run du premier, dont l'agent partait quand
@@ -159,7 +166,7 @@ start() {
     # elle serait effacée et l'agent partirait malgré l'annulation; gardée, elle est relue juste avant le lancement
     find "$RUN" -mindepth 1 -maxdepth 1 ! -name cancel -exec rm -rf {} +
   fi
-  mkdir -p "$RUN"; trap 'rm -rf "$RUN" "$STAGE"' ERR      # un start qui échoue ne laisse rien
+  mkdir -p "$RUN"; trap start_undo ERR                    # un start qui échoue ne laisse rien
   cat >"$RUN/task.json"
   kind=$(jq -r '.kind // "agent"' "$RUN/task.json")
   repo=$(jq -r .repo "$RUN/task.json"); branch=$(jq -r .branch "$RUN/task.json")
@@ -533,7 +540,7 @@ case "$cmd" in
   stderr)   [[ -f "$RUN/stderr.log" ]] && tail -c +"$((arg + 1))" "$RUN/stderr.log" | head -c 65536 || true ;;
   artifact) f="$(wt)/.hub/$arg"
             [[ -f "$f" ]] || { echo '{"missing":true}'; exit 3; }
-            head -c 200000 "$f" ;;
+            head -c 2000000 "$f" ;;                         # ARTIFACT_MAX du hub (runs.ts)
   cancel)   # la marque d'abord: un start pas encore lancé (ou en cours) la voit et ne lance pas claude, ou l'arrête aussitôt
             mkdir -p "$RUN"; : >"$RUN/cancel"
             pid=$(cat "$RUN/pid" 2>/dev/null || true)

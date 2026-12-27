@@ -65,6 +65,21 @@ describe('dépôts liés: scripts de nœud (run.sh, merge.sh, repo.sh) avec de v
     } finally { rmSync(join(hubHome, 'docker'), { recursive: true, force: true }); }
   });
 
+  it('projet à conteneurs ET dépôt lié: le démarrage garde son dossier de run (la reprise d\'une session aussi)', () => {
+    // la réponse trouvée au 1er dossier laissait « cut » (dépôts liés) écrire dans un tube fermé: son échec effaçait le run
+    const id = ID('dk4'); const r = ssh(`start ${id}`, task({ branch: 'n/ctr2', prompt: 'STUB write Dockerfile FROM scratch\nSTUB commit image' }));
+    assert.equal(r.code, 0, r.err + r.out); waitDone(id);
+    for (const n of ['dk5', 'dk6', 'dk7']) {
+      const b = ssh(`start ${ID(n)}`, task({ branch: 'n/ctr2', wt_of: id })); assert.equal(b.code, 0, b.err + b.out);
+      assert.ok(existsSync(join(hubHome, 'runs', ID(n), 'task.json'))); waitDone(ID(n));
+      const role = readFileSync(join(hubHome, 'runs', ID(n), 'role.md'), 'utf8');
+      assert.match(role, /## Docker : pas sur cette machine/); assert.match(role, /## Dépôts liés du projet/);
+    }
+    // un start qui échoue pour de bon ne laisse toujours rien
+    const ko = ID('dk8'); const f = ssh(`start ${ko}`, task({ repo: 'absent', links: [] })); assert.notEqual(f.code, 0);
+    assert.ok(!existsSync(join(hubHome, 'runs', ko)));
+  });
+
   it('push: la branche part dans le dépôt du projet ET dans le dépôt lié qui a des commits', () => {
     const id = ID('ln1');
     const r = ssh(`push ${id}`); assert.equal(r.code, 0, r.err);

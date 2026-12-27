@@ -41,6 +41,17 @@ export interface RunManagerOptions {
 
 /** Préparation pas encore prête (ex. image du navigateur en construction): la session reste en attente et réessaie. */
 export class StartLater extends Error { retryMs: number; constructor(msg: string, retryMs = 5000) { super(msg); this.retryMs = retryMs; } }
+/** Ce qu'une machine envoie d'un fichier de .hub/, au plus (run.sh artifact). 200 Ko avec ses anciens scripts. */
+const ARTIFACT_MAX = 2_000_000; const ARTIFACT_OLD = 200_000;
+/** Un fichier lu sur une machine a-t-il été coupé en route? 'big': plus gros que le maximum; 'old': coupé par des scripts pas
+ *  encore à jour (le caractère coupé au milieu ajoute un ou deux octets une fois relu). */
+export function cutArtifact(txt: string): 'big' | 'old' | null {
+  const n = Buffer.byteLength(txt);
+  return n >= ARTIFACT_MAX ? 'big' : n >= ARTIFACT_OLD && n <= ARTIFACT_OLD + 2 ? 'old' : null;
+}
+/** Une session refusée au démarrage (ou dont la machine n'a jamais répondu): elle n'a rien fait. */
+export const neverStarted = (r: Pick<RunRow, 'state' | 'note'>) => ['failed', 'lost', 'cancelled'].includes(r.state) && NEVER_STARTED.test(r.note ?? '');
+
 /** Préparation impossible: la session échoue avec ce message (démarrage refusé). */
 export class StartRefused extends Error {}
 const PREPARE_MAX_MS = 20 * 60_000;
@@ -739,6 +750,14 @@ export class RunManager extends EventEmitter {
       r = this.get(r.resolved_by);
     }
     return r ? r.id : null;
+  }
+
+  /** Des reprises refusées au démarrage n'ont rien fait: la session d'avant (terminée) redevient le dernier passage. */
+  forget(dead: string[], keep: string) {
+    this.db.tx(() => {
+      this.db.run('UPDATE runs SET resolved_by=NULL WHERE id=?', keep);
+      for (const id of dead) this.db.run('UPDATE runs SET resolved_by=? WHERE id=?', keep, id);
+    });
   }
 
   /** Relance un run perdu ou en échec avec la même tâche, sur le même nœud, avec un nouvel identifiant. */

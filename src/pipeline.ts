@@ -4,7 +4,7 @@ import { okBase } from './projectconf.ts';
 import { randomBytes } from 'node:crypto';
 import { parse as parseYaml, parseDocument, isMap, isSeq } from 'yaml';
 import type { Db } from './db.ts';
-import { COMMITS, type OnDenied, type RunManager } from './runs.ts';
+import { COMMITS, cutArtifact, neverStarted, type OnDenied, type RunManager } from './runs.ts';
 import type { NodeConf, RunRow, TaskSpec } from './types.ts';
 import { extBlock, type ExtItem } from './plane.ts';
 import { IMAGES_ONLY, RUN_IMAGES, runAttachments, type UploadRow } from './uploads.ts';
@@ -405,6 +405,18 @@ interface TeamRound { pipeline_run_id: string; step_id: string; round: number; m
 interface ParsedTask { key: string; title: string; details: string; ref?: string }
 const TASK_STATE: Record<string, string> = { todo: 'à faire', running: 'en cours', done: 'faite', failed: 'en échec', cancelled: 'annulée' };
 
+/** Ce qu'un dev reçoit de sa tâche, au plus (en octets): la consigne part en un seul argument de commande (128 Ko sous
+ *  Linux), avec la mission commune et la demande d'origine. */
+const DETAILS_MAX = 80_000;
+const DETAILS_CUT = '\n\n[…] (détail coupé par le hub : trop long)';
+const LIST_BAD = 'liste des tâches illisible';
+/** Pourquoi une liste ne se lit pas: coupée en route plutôt que mal écrite, si c'est le cas. */
+const listWhy = (txt: string, e: unknown) => {
+  const cut = cutArtifact(txt);
+  return cut === 'old' ? OLD_SCRIPTS : cut === 'big' ? 'fichier trop gros (plus de 2 Mo)' : (e as Error).message;
+};
+const OLD_SCRIPTS = 'coupée à 200 Ko à la lecture, les scripts du hub ne sont pas encore à jour sur cette machine (page Serveurs)';
+
 /** Le découpage écrit par le manager: {"tasks":[{"id","title","details","ref"}]} (1 à 20 tâches). */
 export function parseTeamTasks(txt: string): ParsedTask[] {
   let j: any; try { j = JSON.parse(txt); } catch { throw new Error('JSON invalide'); }
@@ -420,8 +432,9 @@ export function parseTeamTasks(txt: string): ParsedTask[] {
     if (!/^[a-z0-9][a-z0-9-]*$/.test(key) || seen.has(key)) key = `t${i + 1}`;
     while (seen.has(key)) key = `${key}-${i + 1}`;
     seen.add(key);
-    const ref = t.ref ?? t.external_id; const details = t.details ?? t.description ?? '';
-    return { key, title, details: String(details).slice(0, 8000), ...(ref !== undefined && ref !== null && String(ref).trim() ? { ref: String(ref).trim().slice(0, 120) } : {}) };
+    const ref = t.ref ?? t.external_id; const all = String(t.details ?? t.description ?? '');
+    const details = Buffer.byteLength(all) > DETAILS_MAX ? Buffer.from(all).subarray(0, DETAILS_MAX).toString('utf8').replace(/\uFFFD+$/, '') + DETAILS_CUT : all;
+    return { key, title, details, ...(ref !== undefined && ref !== null && String(ref).trim() ? { ref: String(ref).trim().slice(0, 120) } : {}) };
   });
 }
 
@@ -1089,7 +1102,7 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
       const fix = human?.trim();
       tasks = [{ key: 'dev', title: via.id.startsWith(SYNC_PREFIX) ? 'Conflits de branches à régler' : fix ? 'Correction demandée à la relecture' : (pr.task.trim().split('\n')[0] ?? '').slice(0, 200), details: fix || pr.task }];
     } else {
-      try { tasks = parseTeamTasks(txt); } catch (e) { this.stuck(prId, `liste des tâches illisible (.hub/${file}) : ${(e as Error).message}`, via.from); return; }
+      try { tasks = parseTeamTasks(txt); } catch (e) { this.stuck(prId, `${LIST_BAD} (.hub/${file}) : ${listWhy(txt, e)}`, via.from); return; }
     }
     const round = (this.teamMeta(prId, step.id)?.round ?? 0) + 1; const now = Date.now();
     const mission = [via.label, step.prompt].filter((x): x is string => !!x).join('\n\n');
@@ -1465,13 +1478,52 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
       return `entry:${stepId}`;
     }
     if (tstep?.type === 'team') return this.retryTeam(prId, tstep);
+    // liste de tâches que le hub n'a pas su lire: relue d'abord, l'agent n'a peut-être rien à refaire. Une consigne est pour lui
+    const again = note.trim() || extraImages.length ? null : this.unreadList(pr, stepId);
+    if (again) { void this.enqueue(() => this.reread(prId, stepId, again, pr.stuck_reason!)); return `entry:${stepId}`; }
+    return this.redo(prId, stepId, pr.stuck_reason, note, extraImages);
+  }
+  /** L'étape arrêtée repart avec son agent: relancé s'il a échoué, sinon sa session reprise avec la raison de l'arrêt. */
+  private redo(prId: string, stepId: string, reason: string, note = '', images: string[] = []): string {
     const r = this.lastRunOf(prId, stepId); if (!r) throw new Error(`l'étape « ${stepId} » n'a pas encore tourné`);
     if (['failed', 'lost', 'cancelled'].includes(r.state)) return this.runs.retry(r.id);
     if (r.state !== 'done') throw new Error(`l'étape « ${stepId} » n'est pas terminée`);
     if (((JSON.parse(r.task) as TaskSpec).kind ?? 'agent') !== 'agent' || !r.session_id) throw new Error('seule une étape agent terminée peut être reprise');
     const extra = note.trim() ? `\n\nConsigne de l'utilisateur:\n${note.trim().slice(0, 4000)}` : '';
-    return this.runs.resumeRun(r.id, { purpose: null, prompt: `Le workflow s'est arrêté après ton passage: ${pr.stuck_reason}.\nCorrige ce point (par exemple en écrivant le fichier attendu), puis termine.${extra}`,
-      attachments: this.attachmentsFor(extraImages) });
+    return this.runs.resumeRun(r.id, { purpose: null, prompt: `Le workflow s'est arrêté après ton passage: ${reason}.\nCorrige ce point (par exemple en écrivant le fichier attendu), puis termine.${extra}`,
+      attachments: this.attachmentsFor(images) });
+  }
+
+  /** Le workflow est-il arrêté sur une liste de tâches que le hub n'a pas su lire? → la session qui l'a écrite, le fichier, et
+   *  les reprises refusées au démarrage depuis (elles n'ont rien fait: la liste est toujours celle de cette session). */
+  private unreadList(pr: PRow, stepId: string): { run: string; last: string; file: string; dead: string[] } | null {
+    let r = this.lastRunOf(pr.id, stepId); let why = pr.stuck_reason ?? ''; const dead: string[] = [];
+    while (r && neverStarted(r) && r.parent_run_id && dead.length < 100) {
+      dead.push(r.id); why = (JSON.parse(r.task) as TaskSpec).prompt ?? ''; r = this.runs.get(r.parent_run_id);
+    }
+    const file = /liste des tâches illisible \(\.hub\/([a-z0-9][a-z0-9._-]*)\)/.exec(why)?.[1];
+    if (r?.state !== 'done' || !file) return null;
+    let own: RunRow | undefined = r;                        // une discussion depuis: c'est le passage d'avant qui finit l'étape
+    while (own?.purpose === 'chat' && own.parent_run_id) own = this.runs.get(own.parent_run_id);
+    return own?.state === 'done' && own.purpose !== 'chat' ? { run: own.id, last: r.id, file, dead } : null;
+  }
+  /** Relit cette liste. Lisible maintenant: l'étape se termine comme si elle l'avait été du premier coup (push, verdict,
+   *  flèches), sans refaire travailler l'agent. Encore coupée en route: rien à lui demander, l'arrêt dit quoi attendre. Vraiment
+   *  mal écrite: sa session reprend pour la corriger. */
+  private async reread(prId: string, stepId: string, l: { run: string; last: string; file: string; dead: string[] }, was: string) {
+    const cur = this.row(prId); if (!cur || cur.state === 'cancelled' || cur.stuck_reason !== was) return;   // annulé, ou déjà relancée (double clic)
+    const bad = (why: string) => { this.unstick(prId); this.stuck(prId, `${LIST_BAD} (.hub/${l.file}) : ${why}`, stepId); };
+    try {
+      const txt = await this.runs.artifact(l.run, l.file); let why = '';
+      // elle était là: sa machine ne répond pas. Rien à demander à l'agent (une consigne, elle, lui parvient toujours)
+      if (txt === null) { bad('fichier introuvable pour le moment sur sa machine, réessaie dans un instant'); return; }
+      try { parseTeamTasks(txt); } catch (e) { why = listWhy(txt, e); }
+      if (why === OLD_SCRIPTS) { this.runs.forget(l.dead, l.last); bad(why); return; }
+      if (why) { this.redo(prId, stepId, was); return; }
+      this.runs.forget(l.dead, l.last); this.unstick(prId);
+      this.log(`${stepId} : liste des tâches relue, le workflow continue sans refaire l'étape`);
+      await this.onFinishedInner(this.runs.get(l.run)!);
+    } catch (e) { bad((e as Error).message); }              // machine injoignable…: reste arrêté, toujours relançable
   }
 
   /** L'étape bloquée qu'un message à ce run ferait reprendre (messageIfStuck), sinon null: le workflow est arrêté sur l'étape
