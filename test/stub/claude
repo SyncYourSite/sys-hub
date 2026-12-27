@@ -93,7 +93,9 @@ let cost = 0.01;
 let exitCode = 0;
 
 // STUB_NO_AUTO: le mode auto n'est pas disponible (modèle, compte), la session démarre en mode manuel comme le vrai claude
-out({ type: 'system', subtype: 'init', session_id: sessionId, cwd: process.cwd(), permissionMode: opt('--permission-mode') === 'auto' && !process.env.STUB_NO_AUTO ? 'auto' : 'default' });
+// comme le vrai: le nom court demandé (--model opus) devient la version exacte que cette version de claude connaît
+const asked0 = opt('--model'); const model = { opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-5', haiku: 'claude-haiku-5-5', fable: 'claude-fable-5-2' }[asked0 || 'opus'] ?? asked0;
+out({ type: 'system', subtype: 'init', session_id: sessionId, cwd: process.cwd(), model, permissionMode: opt('--permission-mode') === 'auto' && !process.env.STUB_NO_AUTO ? 'auto' : 'default' });
 if (resume && fork) say(`(session reprise : ${copied} messages de contexte)`);
 
 process.on('SIGINT', () => {

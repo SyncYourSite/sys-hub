@@ -7,7 +7,8 @@
 // sa description, l'avancement du workflow, ses sous-tâches, ses pièces jointes, sa branche; à droite l'activité: commentaires,
 // réponses des agents, événements, et l'envoi d'un message à l'agent qui y travaille.
 import { S, $, h, fill, api, toast, act, confirmDialog, showModal, typing, token, imagePicker, uploadImage, thumbs, openLightbox } from './core.js';
-import { icon, order, explainStuck, pipesOf, isCommon, FAST_TIP, MODELS, EFFORTS, tuneName } from './flow.js';
+import { icon, order, explainStuck, pipesOf, isCommon, FAST_TIP, EFFORTS, tuneName } from './flow.js';
+import { modelItems, modelLabel, modelName, nowText, tooOld, usedModels } from './models.js';
 import { teamModel, activityOf, GROUPS, confOf, knownRuns } from './team.js';
 import { openDiff, newBranchDialog, prDialog, commitDialog, loadGit, reposText, loadBranches, baseSelect, lossText } from './gitview.js';
 import { quickTitle } from './blocks.js';
@@ -230,7 +231,7 @@ const menuAfter = new Map();    // ce qui attend qu'un menu se ferme: une partie
 function closeMenu() { if (menuOpen) menuOpen.close(false); }
 /** fn juste après la fermeture du menu ouvert (une par clé: la dernière demandée). */
 const whenMenuClosed = (key, fn) => { menuAfter.set(key, fn); };
-/** items: { label, icon, hint, radio, on, danger, why, run } | '-' (séparateur) | null (sauté). */
+/** items: { label, icon, hint, radio, on, danger, why, run } | '-' (séparateur) | { head } (titre d'un groupe) | null (sauté). */
 function openMenu(btn0, list, label) {
   closeMenu();
   let btn = btn0;                 // son bouton: le même tant que rien ne le redessine (rebind: son remplaçant)
@@ -240,6 +241,7 @@ function openMenu(btn0, list, label) {
   const entries = [];
   for (const it of clean) {
     if (it === '-') { el.append(h('div', { class: 'tm-sep', role: 'separator' })); continue; }
+    if (it.head) { el.append(h('div', { class: 'tm-h', role: 'presentation', text: it.head })); continue; }
     const b = h('button', { type: 'button', role: it.radio ? 'menuitemradio' : 'menuitem', tabindex: '-1', class: `tm-i${it.danger ? ' danger' : ''}${it.on ? ' on' : ''}`,
       'aria-checked': it.radio ? String(!!it.on) : null, 'aria-disabled': it.why ? 'true' : null, title: it.why || it.title || null },
     it.icon || null, h('span', { class: 'tm-t', text: it.label }), it.hint ? h('span', { class: 'tm-k', text: it.hint }) : null, it.radio && it.on ? icon('check', 'xs tm-on') : null);
@@ -1224,7 +1226,7 @@ function panel(d, t0) {
               : muted(t.parentId && t.status === 'done' ? 'Un dev de l\'équipe' : 'Personne')),
       row('merge', 'Workflow', wf),
       skipEl ? row('check', 'Étapes', skipEl) : null,
-      t.parentId ? null : row('cpu', 'Modèle', tunePick(t, 'model', 'Modèle', MODELS)),
+      t.parentId ? null : row('cpu', 'Modèle', modelPick(t)),
       t.parentId ? null : row('brain', 'Effort', tunePick(t, 'effort', 'Effort', EFFORTS)),
       row('branch', 'Branche', t.branch ? h('span', { class: 'td-val-row' }, h('span', { class: 'td-br', title: t.branch }, icon('branch', 'xs'), h('span', { text: t.branch })), push) : muted('Pas encore de branche')),
       row('clock', 'Créée', h('span', {}, timeEl(t.createdAt), t.origin && t.origin !== 'hub' ? muted(` · ${{ auto: 'par un workflow', team: 'par le manager', observer: 'par l\'observateur' }[t.origin] || t.origin}`) : null)),
@@ -1402,14 +1404,22 @@ function panel(d, t0) {
 
   // ---- modèle Claude et niveau d'effort de tous les agents de cette tâche: ceux du workflow, ou les tiens. Gardés pour les
   // prochains lancements; pendant un lancement, pour les agents qui n'ont pas démarré ----
-  function tunePick(t, key, label, list) {
+  function modelPick(t) {
+    const v = t.model || ''; const steps = st.snap && t.pipelineRunId && st.snap.id === t.pipelineRunId ? st.snap.steps : null;
+    // ce que ses agents ont vraiment eu; sinon ce que donne le nom court choisi, sur tes serveurs
+    const used = usedModels(steps); const now = v ? nowText(v) : '';
+    const note = used.length ? h('span', { class: 'muted td-real', title: `Dit par Claude Code : ${used.join(', ')}`, text: `A tourné avec ${used.map(modelName).join(', ')}` })
+      : now ? h('span', { class: 'muted td-real', title: 'La version que connaît le Claude Code de tes serveurs', text: `${now} en ce moment` }) : null;
+    return h('span', { class: 'td-val-row' }, tunePick(t, 'model', 'Modèle', modelItems(v), modelLabel, tooOld), note);
+  }
+  function tunePick(t, key, label, list, nameOf = (x) => tuneName(list, x), warn = () => '') {
     const v = t[key] || ''; const busy = wfActive(t);
-    const opts = [['', 'Comme le workflow'], ...list, ...(v && !list.some(([k]) => k === v) ? [[v, v]] : [])];
+    const items = [{ v: '', label: 'Comme le workflow' }, ...list.map((x) => (Array.isArray(x) ? { v: x[0], label: x[1] } : x))];
     const set = (x) => { if (x === v) return; act(async () => { const r = await api(`/api/tasks/${t.id}`, 'PATCH', { [key]: x }); t[key] = r[key]; refresh(true); },
-      `${label} : ${x ? tuneName(list, x) : 'comme le workflow'}${busy ? ', pour les agents qui n\'ont pas encore démarré' : ''}.`); };
-    const name = v ? tuneName(list, v) : 'Comme le workflow';
+      `${label} : ${x ? nameOf(x) : 'comme le workflow'}${busy ? ', pour les agents qui n\'ont pas encore démarré' : ''}.${warn(x) ? ` Attention : ${warn(x)}` : ''}`); };
+    const name = v ? nameOf(v) : 'Comme le workflow';
     return menuBtn({ class: `ghost td-val${v ? '' : ' soft'}`, 'data-key': `tp-${key}`, 'aria-label': `${label} des agents de ${t.key} : ${name}. Changer` }, [h('span', { text: name }), icon('chevron', 'xs')],
-      () => opts.map(([k, text]) => ({ label: text, radio: true, on: k === v, run: () => set(k) })), label);
+      () => items.map((x) => (x.head ? x : { label: x.label, hint: x.hint, title: x.title, radio: true, on: x.v === v, run: () => set(x.v) })), label);
   }
   // ---- étapes du workflow pour cette tâche: décochée, une étape est sautée (ex. Test et Sécurité, pour tester toi-même
   // l'application à la relecture). Gardé pour les prochains lancements; pendant un lancement, celles qui n'ont pas commencé ----

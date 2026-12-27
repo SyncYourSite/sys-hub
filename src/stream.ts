@@ -165,6 +165,8 @@ export interface Meta {
   ctxTokens?: number;
   /** Mode de permissions dans lequel la session a vraiment démarré (default, auto…). */
   permissionMode?: string;
+  /** Modèle exact de la session (« claude-opus-5-5 »): dit à son démarrage, puis par chaque message du fil principal. */
+  model?: string;
 }
 
 /** Contexte du fil principal d'après l'usage d'un message assistant: entrée + cache (créé et lu) + sortie, en jetons.
@@ -183,6 +185,9 @@ export function metaFrom(p: ParsedLine, acc: Meta): void {
   const ctx = ctxTokensOf(j); if (ctx !== null) acc.ctxTokens = ctx;      // le dernier du lot l'emporte
   if (j.type === 'system' && j.subtype === 'init' && j.session_id) acc.sessionId = j.session_id;
   if (j.type === 'system' && j.subtype === 'init' && typeof j.permissionMode === 'string') acc.permissionMode = j.permissionMode;
+  // le nom court demandé (« opus ») devient une version exacte sur la machine; claude peut aussi en changer en route (modèle indisponible)
+  const mod = j.type === 'system' && j.subtype === 'init' ? j.model : j.type === 'assistant' && !j.parent_tool_use_id ? j.message?.model : undefined;
+  if (typeof mod === 'string' && /^claude-[a-z0-9.\[\]-]{1,80}$/.test(mod)) acc.model = mod;
   if (j.type === 'system' && j.subtype === 'permission_denied') {
     // sans l'action refusée (claude ne la redonne qu'à la fin, dans « result »): rien à noter, la règle serait l'outil entier
     // (« Bash »), et l'autoriser donnerait toutes les commandes

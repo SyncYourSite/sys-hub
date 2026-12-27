@@ -26,7 +26,7 @@ import { OBS_PREFIX } from './obsidian.ts';
 
 const WEB = join(fileURLToPath(new URL('..', import.meta.url)), 'web');
 const STATIC: Record<string, string> = { '/': 'index.html', '/index.html': 'index.html', '/style.css': 'style.css', '/ui.css': 'ui.css', '/cockpit.css': 'cockpit.css', '/debug.css': 'debug.css' };
-for (const m of ['app', 'core', 'blocks', 'canvas', 'drawer', 'pages', 'console', 'buildlog', 'notify', 'flow', 'story', 'infra', 'agents', 'projects', 'workflows', 'claude', 'vsweb', 'github', 'bot', 'brains', 'plane', 'docker', 'shell', 'team', 'cockpit', 'tasks', 'gitview', 'settings', 'preview', 'observer', 'apps', 'containers', 'nodeedit', 'debug', 'debugsims']) STATIC[`/${m}.js`] = `${m}.js`;
+for (const m of ['app', 'core', 'blocks', 'canvas', 'drawer', 'pages', 'console', 'buildlog', 'notify', 'flow', 'story', 'infra', 'agents', 'projects', 'workflows', 'claude', 'vsweb', 'github', 'bot', 'brains', 'plane', 'docker', 'shell', 'team', 'cockpit', 'tasks', 'gitview', 'settings', 'preview', 'observer', 'apps', 'containers', 'nodeedit', 'debug', 'debugsims', 'models']) STATIC[`/${m}.js`] = `${m}.js`;
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
 const SEC = {
   'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",

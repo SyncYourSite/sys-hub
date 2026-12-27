@@ -955,12 +955,41 @@ describe('tâches: tableau, panneau, activité, glisser (Playwright + Chrome)', 
     const s = (await call('GET', '/api/tasks?project=demo')).items.find((x: any) => x.title === 'Réglée à la main'); assert.equal(s.model, 'opus'); assert.equal(s.effort, 'high');
     await openTask(s.id); const val = (k: string) => page.locator(`#drawer [data-key="tp-${k}"]`);
     assert.equal((await val('model').textContent())?.trim(), 'Opus'); assert.equal((await val('effort').textContent())?.trim(), 'Élevé');
-    await val('model').click(); await page.locator('.tm [role=menuitemradio]', { hasText: 'Haiku' }).click(); await until(s.id, (x) => x.model === 'haiku', 'modèle changé'); await waitFor(async () => /Modèle : Haiku\./.test((await toast()) ?? ''), 5000, 'message du modèle');
+    await val('model').click(); await page.locator('.tm [role=menuitemradio]', { hasText: 'Haiku · rapide' }).click(); await until(s.id, (x) => x.model === 'haiku', 'modèle changé'); await waitFor(async () => /Modèle : Haiku\./.test((await toast()) ?? ''), 5000, 'message du modèle');
     await val('effort').click(); await page.locator('.tm [role=menuitemradio]', { hasText: 'Comme le workflow' }).click(); await until(s.id, (x) => x.effort === null, 'effort du workflow');
     await waitFor(async () => (await val('effort').textContent())?.trim() === 'Comme le workflow', 5000, 'affiché');
     const l = await call('POST', `/api/tasks/${s.id}/launch`, { pipeline: 'demo/relire.yml' });
     const dev = await waitFor(async () => (await call('GET', `/api/pipeline-runs/${l.pipelineRunId}`)).steps.find((x: any) => x.modelUsed), 15_000, 'dev parti'); assert.equal(dev.modelUsed, 'haiku');
+    // la fiche dit le modèle exact que ses agents ont eu
+    await waitFor(async () => /A tourné avec Haiku 5\.5/.test((await page.locator('#drawer .td-real').textContent().catch(() => '')) ?? ''), 15_000, 'modèle exact affiché');
     await call('POST', `/api/pipeline-runs/${l.pipelineRunId}/cancel`, {}); await closeDrawer();
+  });
+
+  it('le menu dit quelle version donne chaque nom court sur les serveurs, propose les versions précises et prévient si un serveur est trop ancien', async () => {
+    const was = t.hub.db.all<{ id: string; claude_version: string | null }>('SELECT id, claude_version FROM nodes');
+    try {
+      t.hub.db.run(`UPDATE nodes SET claude_version='2.1.353 (Claude Code)'`);
+      const s = await create('Quel modèle exactement'); await page.goto(base); await openTab(page, 'cockpit'); await openTask(s.id);
+      const btn = page.locator('#drawer [data-key="tp-model"]'); const item = (x: string | RegExp) => page.locator('.tm [role=menuitemradio]', { hasText: x });
+      await btn.click(); assert.deepEqual(await page.locator('.tm .tm-h').allTextContents(), ['La plus récente que connaît le serveur', 'Une version précise']);
+      assert.match((await item('Opus · très capable').textContent()) ?? '', /Opus 5\.5$/); assert.match((await item('Fable · le plus puissant').textContent()) ?? '', /Fable 5\.2$/);
+      assert.match((await item(/^Opus 5\.5/).textContent()) ?? '', /claude-opus-5-5/);
+      assert.match((await item(/^Opus 5\.6/).textContent()) ?? '', /Claude Code 2\.1\.354 requis/);
+      if (process.env.SHOT_DIR) await page.screenshot({ path: `${process.env.SHOT_DIR}/menu-modele.png` });
+      // choisie quand même: gardée sous son nom exact, avec l'avertissement qui nomme les serveurs
+      await item(/^Opus 5\.6/).click(); await until(s.id, (x) => x.model === 'claude-opus-5-6', 'version précise gardée');
+      await waitFor(async () => /Modèle : Opus 5\.6\. Attention : Opus 5\.6 demande Claude Code 2\.1\.354 ou plus récent\. À mettre à jour : .*2\.1\.353/.test((await toast()) ?? ''), 5000, 'avertissement');
+      await waitFor(async () => (await btn.textContent())?.trim() === 'Opus 5.6', 5000, 'nom lisible');
+      // nom court: ce qu'il donne en ce moment, à côté
+      await btn.click(); await item('Opus · très capable').click(); await waitFor(async () => /Opus 5\.5 en ce moment/.test((await page.locator('#drawer .td-real').textContent().catch(() => '')) ?? ''), 5000, 'ce que donne « opus »');
+      if (process.env.SHOT_DIR) await page.screenshot({ path: `${process.env.SHOT_DIR}/fiche-modele.png` });
+      // un serveur mis à jour: les deux versions tant qu'ils diffèrent, puis la nouvelle seule
+      const [first] = was; t.hub.db.run(`UPDATE nodes SET claude_version='2.1.354 (Claude Code)' WHERE id=?`, first!.id);
+      const names = await page.evaluate(async () => { const c = await import('/core.js' as string); const m = await import('/models.js' as string); const o = c.S.state; const at = (...v: string[]) => { c.S.state = { ...o, nodes: v.map((x, i) => ({ id: `n${i}`, claude_version: x })) }; return m.nowText('opus'); };
+        try { return [at('2.1.353 (Claude Code)', '2.1.354 (Claude Code)'), at('2.1.360 (Claude Code)'), at('absent'), m.modelName('claude-opus-5-5[1m]'), m.modelName('claude-haiku-4-5-20251001'), m.modelName('autre-chose')]; } finally { c.S.state = o; } });
+      assert.deepEqual(names, ['Opus 5.5 ou Opus 5.6', 'Opus 5.6', '', 'Opus 5.5', 'Haiku 4.5', 'autre-chose']);
+      await closeDrawer();
+    } finally { for (const n of was) t.hub.db.run('UPDATE nodes SET claude_version=? WHERE id=?', n.claude_version, n.id); }
   });
 
   it('supprimer un ticket: corbeille de la carte (survol, Suppr) et bouton de la fiche; la fenêtre dit ce que devient sa branche', async () => {

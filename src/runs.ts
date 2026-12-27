@@ -495,9 +495,9 @@ export class RunManager extends EventEmitter {
       for (const d of meta.denials) if (!known.has(d.rule)) { known.add(d.rule); all.push({ tool: d.tool, rule: redact(d.rule) }); }
       this.db.run(
         `UPDATE runs SET stream_offset=stream_offset+?, session_id=COALESCE(?,session_id), cost_usd=COALESCE(?,cost_usd),
-         result_text=COALESCE(?,result_text), denials=?, ctx_tokens=COALESCE(?,ctx_tokens), perm=COALESCE(?,perm), note=COALESCE(?,note) WHERE id=?`,
+         result_text=COALESCE(?,result_text), denials=?, ctx_tokens=COALESCE(?,ctx_tokens), perm=COALESCE(?,perm), model=COALESCE(?,model), note=COALESCE(?,note) WHERE id=?`,
         advance, meta.sessionId, meta.costUsd, meta.resultText === undefined ? null : redact(meta.resultText),
-        all.length ? JSON.stringify(all) : null, meta.ctxTokens, perm, noAuto, row.id);
+        all.length ? JSON.stringify(all) : null, meta.ctxTokens, perm, meta.model, noAuto, row.id);
     });
     if (meta.rateLimited) { this.rateLimitedUntil = Date.now() + this.rateLimitPauseMs; this.emit('ratelimit', this.rateLimitedUntil); }
     for (const e of emitted) this.emit('run:event', { runId: row.id, nodeId: row.node_id, ...e });

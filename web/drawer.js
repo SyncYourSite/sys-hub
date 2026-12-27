@@ -9,6 +9,7 @@ import { containersPanel } from './containers.js';
 import { current, drawEdges } from './canvas.js';
 import { renderConsole, agentList, composer } from './console.js';
 import { icon, projects, projectLinks, linkedTo, isCommon } from './flow.js';
+import { modelName } from './models.js';
 import { loginPanel, loggedOut, loginButton } from './claude.js';
 import { connectedRepos } from './github.js';
 import { planePicker } from './plane.js';
@@ -371,7 +372,7 @@ async function runPanel(el, d) {
     // sous le titre: la tâche (pastille de sa couleur), l'état, le projet et la branche, les tours et le coût; le navigateur à droite
     const t = taskOfPr(r.pipelineRunId);
     fill(meta, t ? taskChip(t) : null, t && hasKey(t) ? h('span', { class: 'dw-sub-t', text: t.title, title: t.title }) : null, pill(r.state),
-      h('span', { class: 'muted', text: [`${r.repo}@${r.branch}`, chain.length > 1 ? `${chain.length} tours` : '', fmtCost(r.cost)].filter(Boolean).join(' · ') }), r.note ? h('span', { class: 'hint', text: r.note }) : null,
+      h('span', { class: 'muted', text: [`${r.repo}@${r.branch}`, chain.length > 1 ? `${chain.length} tours` : '', fmtCost(r.cost)].filter(Boolean).join(' · ') }), r.model ? h('span', { class: 'muted', title: `Modèle de cette session : ${r.model}`, text: modelName(r.model) }) : null, r.note ? h('span', { class: 'hint', text: r.note }) : null,
       r.browser && r.state !== 'pending' ? h('button', { class: 'ghost sm bwr', id: 'run-browser', title: 'Le navigateur de test de cet agent, en direct', onclick: () => openBrowserView(r.id, title.textContent) }, icon('globe', 'xs'), 'Navigateur') : null);
     draw();
     const sig = JSON.stringify([r.id, r.state, r.waitingFor, (r.approvals || []).length]);

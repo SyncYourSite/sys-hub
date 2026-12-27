@@ -77,6 +77,8 @@ export interface RunRow {
   cancelling: number; interrupting: number; on_denied: string; note: string | null; handled: number; purpose: string | null; err_offset: number;
   /** Permissions avec lesquelles la session a tourné: « auto » ou « list » (null: session d'avant ce réglage). */
   perm: string | null;
+  /** Modèle exact de la session (claude-opus-5-5…), dit par claude; null: pas encore démarrée, ou un script. */
+  model: string | null;
   created_at: number; finished_at: number | null;
   /** Contexte du fil principal au dernier message de l'agent (jetons); reused_from/reuse_ctx: session continuée, confirmée par le nœud. */
   ctx_tokens: number | null; reused_from: string | null; reuse_ctx: number | null;

@@ -127,6 +127,10 @@ forced command carries the orders, and a single journal records everything.
   Claude model (Sonnet, Opus, Fable, Haiku) and the effort level (low to max) of all its agents. They come before the ones
   set in the workflow's steps. The choice stays on the task; during a launch, it applies to the agents that have not started
   yet and to the ones you relaunch. Left on « Comme le workflow », nothing changes.
+- **Which model exactly**: a short name such as « Opus » follows the Claude Code version of the machine, so the menu says
+  which version it gives right now (« Opus 5.5 »). You can also pick a precise version (`claude-opus-5-6`); if a machine's
+  Claude Code is too old for it, the hub says which one to update. The exact model each session really ran on, as reported
+  by Claude Code, is shown on its terminal, its console, its workflow step and the task.
 - **Quick launch for a small task**: « Rapide », next to « Lancer », gives the whole request to a single dev, then to your
   review. The manager, the test and the security steps are skipped (a check stays when no human review follows it), the
   brief is short and the effort is `medium` at most. The next launch of the task is a normal one again.

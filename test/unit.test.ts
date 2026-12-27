@@ -9,7 +9,7 @@ import { Db } from '../src/db.ts';
 import { loadNodes, indexBrains, searchBrains, readPipeline, writePipeline } from '../src/brains.ts';
 import { buildSandbox } from '../src/sandbox.ts';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 describe('redactor', () => {
@@ -204,5 +204,28 @@ describe('Brains (nœuds, pipelines, recherche)', () => {
       assert.ok(hits.length >= 1, JSON.stringify(hits));
       db.close();
     } finally { rmSync(sb.root, { recursive: true, force: true }); }
+  });
+});
+
+describe('modèle exact d\'une session', () => {
+  const line = (o: unknown) => parseLine(JSON.stringify(o));
+  it('dit au démarrage, puis par les messages du fil principal; un sous-agent, un message synthétique ou un nom étrange ne le changent pas', () => {
+    const m: Meta = { denials: [], rateLimited: false };
+    metaFrom(line({ type: 'system', subtype: 'init', session_id: 's', model: 'claude-opus-5-5[1m]' }), m); assert.equal(m.model, 'claude-opus-5-5[1m]');
+    metaFrom(line({ type: 'assistant', parent_tool_use_id: 'toolu_1', message: { model: 'claude-haiku-5-5', content: [] } }), m);
+    metaFrom(line({ type: 'assistant', message: { model: '<synthetic>', content: [] } }), m); assert.equal(m.model, 'claude-opus-5-5[1m]');
+    metaFrom(line({ type: 'assistant', message: { model: 'claude-opus-4-8', content: [] } }), m); assert.equal(m.model, 'claude-opus-4-8', 'claude a changé de modèle en route');
+  });
+  it('les sessions d\'avant cette colonne la retrouvent dans leur premier événement', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hub-model-')); const path = join(dir, 'hub.sqlite');
+    try {
+      let db = new Db(path); db.raw.exec('ALTER TABLE runs DROP COLUMN model');
+      const ev = (run: string, seq: number, type: string, json: string) => db.run('INSERT INTO run_events(run_id,seq,ts,type,json) VALUES(?,?,?,?,?)', run, seq, 1, type, json);
+      for (const id of ['r_a', 'r_b', 'r_c']) db.run('INSERT INTO runs(id,task) VALUES(?,?)', id, '{}');
+      ev('r_a', 1, 'raw', 'pas du JSON'); ev('r_a', 2, 'system/init', JSON.stringify({ model: 'claude-opus-5-5' })); ev('r_b', 1, 'system/init', '{coupé'); db.close();
+      db = new Db(path); const of = (id: string) => db.get<{ model: string | null }>('SELECT model FROM runs WHERE id=?', id)!.model;
+      assert.deepEqual([of('r_a'), of('r_b'), of('r_c')], ['claude-opus-5-5', null, null]);
+      db.run(`UPDATE runs SET model=NULL WHERE id='r_a'`); db.close(); db = new Db(path); assert.equal(of('r_a'), null, 'une seule fois, à l\'ajout de la colonne'); db.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

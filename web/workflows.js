@@ -3,7 +3,8 @@
 // par le hub, enregistrement dans Brains (projects/<projet>/pipelines/<fichier>.yml). Mode YAML pour tout le reste.
 // Un workflow commun (global/pipelines/<fichier>.yml) sert à tous les projets: il travaille sur celui choisi au lancement.
 import { S, $, h, fill, api, toast, confirmDialog } from './core.js';
-import { icon, iconOf, purpose, explain, renderFlow, projects, COMMON, isCommon, MODELS as ALL_MODELS, EFFORTS as ALL_EFFORTS } from './flow.js';
+import { icon, iconOf, purpose, explain, renderFlow, projects, COMMON, isCommon, EFFORTS as ALL_EFFORTS } from './flow.js';
+import { modelPairs } from './models.js';
 import { allProjects } from './projects.js';
 
 const W = () => (S.wf ||= { id: null, def: null, draft: null, desc: '', dirty: false, sel: null, mode: 'form', check: null, meta: null, rev: 0 });
@@ -12,7 +13,7 @@ const WHEN_FR = { always: 'quand elle a fini', pass: 'si réussi', fail: 'si éc
 const WHENS_FOR = (t) => (t === 'input' ? ['always'] : t === 'gate' ? ['ok', 'fix'] : t === 'agent' || t === 'script' || t === 'team' ? ['always', 'pass', 'fail'] : ['always']);
 const EFFORTS = [['', 'celui du compte'], ...ALL_EFFORTS];
 const effortField = (s, hint) => field('Effort', sel('wfi-effort', s.effort || '', [...EFFORTS, ...(s.effort && !EFFORTS.some(([v]) => v === s.effort) ? [[s.effort, s.effort]] : [])], (v) => { setOrDel(s, 'effort', v); changed(); }), hint);
-const MODELS = [['', 'celui du compte'], ['auto', 'Auto · choisi par l\'analyse selon la taille de la tâche'], ...ALL_MODELS];
+const models = (cur) => [['', 'celui du compte'], ['auto', 'Auto · choisi par l\'analyse selon la taille de la tâche'], ...modelPairs(cur === 'auto' ? '' : cur)];
 const TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash(node --test*)', 'Bash(npm test*)', 'Bash(php artisan *)', 'Bash(composer *)', 'Bash(git status*)', 'Bash(git diff*)', 'Bash(git log*)', 'Bash(git add*)', 'Bash(git commit*)', 'Bash(docker *)', 'Bash(docker compose *)', 'WebFetch', 'WebSearch', 'Agent'];
 const ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
 const PROJECT_RE = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;   // comme le hub: acme.github.io, MyApp
@@ -139,7 +140,7 @@ function stepInspector(s) {
     rows.push(
       field('Rôle (agent)', sel('wfi-role', s.role, withCur(m.roles, s.role).map((r) => [r, r]), (v) => { s.role = v; changed(); }), 'Les consignes du rôle se modifient dans l\'onglet Agents.'),
       field('Machine', sel('wfi-cap', s.node_cap, withCur(m.caps, s.node_cap).map((c) => [c, `une machine « ${c} »`]), (v) => { s.node_cap = v; changed(); })),
-      field('Modèle Claude', sel('wfi-model', s.model || '', [...MODELS, ...(s.model && !MODELS.some(([v]) => v === s.model) ? [[s.model, s.model]] : [])], (v) => { setOrDel(s, 'model', v); changed(); }), '« Auto » : l\'agent d\'analyse choisit Haiku, Sonnet ou Opus selon la taille de la demande. Sonnet suffit pour la plupart des étapes.'),
+      field('Modèle Claude', sel('wfi-model', s.model || '', models(s.model), (v) => { setOrDel(s, 'model', v); changed(); }), '« Auto » : l\'agent d\'analyse choisit Haiku, Sonnet ou Opus selon la taille de la demande. Sonnet suffit pour la plupart des étapes.'),
       effortField(s, 'Combien l\'agent réfléchit avant d\'agir, quel que soit le modèle. Plus haut : plus soigné, plus lent, plus d\'usage. Demande un Claude Code récent sur la machine.'),
       check('wfi-plan', 'Analyse la tâche et choisit les modèles', s.plan, (v) => { setOrDel(s, 'plan', v || undefined); changed(true); }, 'L\'agent écrit .hub/plan.json (taille, plan, modèle par étape) ; les étapes en modèle « auto » suivent son choix.'),
       toolsField(s),
@@ -155,7 +156,7 @@ function stepInspector(s) {
       field('Nombre de devs en même temps', h('input', { id: 'wfi-agents', type: 'number', min: 1, max: 10, value: s.agents ?? 3, oninput: (e) => { const n = parseInt(e.target.value, 10); if (Number.isInteger(n) && n >= 1 && n <= 10) { s.agents = n; changed(true); } } }),
         'Les tâches en plus attendent qu\'un dev se libère. Chaque dev prend une session sur une machine « ' + (s.node_cap || 'build') + ' ».'),
       field('Machine', sel('wfi-cap', s.node_cap, withCur(m.caps, s.node_cap).map((c) => [c, `une machine « ${c} »`]), (v) => { s.node_cap = v; changed(); }), 'Les devs se répartissent sur les machines de ce type qui ont de la place.'),
-      field('Modèle Claude', sel('wfi-model', s.model || '', [...MODELS, ...(s.model && !MODELS.some(([v]) => v === s.model) ? [[s.model, s.model]] : [])], (v) => { setOrDel(s, 'model', v); changed(); })),
+      field('Modèle Claude', sel('wfi-model', s.model || '', models(s.model), (v) => { setOrDel(s, 'model', v); changed(); })),
       effortField(s, 'Pour chaque dev de l\'équipe. Plus haut : plus soigné, plus lent, plus d\'usage.'),
       toolsField(s),
       check('wfi-browser', 'Un navigateur de test par dev', s.browser, (v) => { setOrDel(s, 'browser', v || undefined); changed(true); }, m.caps.includes('docker') ? 'Chaque dev a son Chromium sur la VM Docker ; tu les regardes en direct depuis leurs cartes.' : 'Demande une VM Docker : ajoute une machine avec la seule capacité « docker » (page Machines).'),

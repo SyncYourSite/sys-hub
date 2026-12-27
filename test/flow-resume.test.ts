@@ -92,6 +92,9 @@ describe('workflow: reprises, étapes sautées, modèle choisi par l\'analyse', 
     assert.equal(modelOf('marqueur-test'), 'haiku', 'pas d\'entrée pour test: le modèle global du plan');
     assert.ok(stubCalls(t.sb).find(x => x.args.join(' ').includes('marqueur-build'))!.args.join(' ').includes('"taille":"grande"'), 'build reçoit le plan');
     assert.equal(step(id, 'build').modelUsed, 'opus');
+    // le modèle exact que la session a eu, dit par claude, sur l'étape et sur le run
+    assert.equal(step(id, 'build').modelReal, 'claude-opus-5-5'); assert.equal(step(id, 'test').modelReal, 'claude-haiku-5-5');
+    assert.equal((await req('GET', `/api/runs/${step(id, 'build').runId}`)).body.model, 'claude-opus-5-5');
     // sans étape d'analyse, « auto » est refusé
     await assert.rejects(() => t.hub.engine.start(pipelineToYaml({ name: 'x', repo: 'demo', steps: [{ id: 'task', type: 'input' }, { ...BUILD, model: 'auto' }], edges: [{ id: 'e', from: 'task', to: 'build' }] }), 't'), /demande une étape d'analyse/);
   });

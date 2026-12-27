@@ -1297,7 +1297,7 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
     const tasks = this.teamTasks(prId, step.id, meta.round).map(t => {
       const r = this.latestRun(t.run_id);
       return { key: t.key, title: t.title, details: (t.details ?? '').slice(0, 800), ref: t.ref, state: r?.state === 'waiting_human' ? 'waiting_human' : t.state === 'running' && r?.state === 'pending' ? 'queued' : t.state,
-        agent: t.agent, runId: r?.id ?? null, branch: t.branch, node: r?.node_id ?? null, cost: r?.cost_usd ?? null, note: t.note,
+        agent: t.agent, runId: r?.id ?? null, branch: t.branch, node: r?.node_id ?? null, cost: r?.cost_usd ?? null, model: r?.model ?? null, note: t.note,
         waitingFor: r?.state === 'waiting_human' ? r.waiting_for ?? null : null, question: r?.question ? JSON.parse(r.question) : null, approvals: r?.state === 'waiting_human' ? this.runs.pendingApprovals(r.id) : [], ext: t.ext_id ? { source: t.ext_source, id: t.ext_id, url: t.ext_url, key: this.db.get<{ ext_key: string }>('SELECT ext_key FROM pipeline_ext WHERE pipeline_run_id=? AND source=? AND ext_id=?', prId, t.ext_source, t.ext_id)?.ext_key ?? null } : null };
     });
     const m = meta.merge_run ? this.runs.get(meta.merge_run) : undefined;
@@ -1807,7 +1807,7 @@ Ne le commite pas : le hub le lit dans .hub/, le montre à l'humain à la relect
         : [];
       return { ...s, state, runId: last?.id ?? null, runs: ids, chain, node: last?.node_id ?? null, gate,
         waitingFor: last?.waiting_for ?? null, question: last?.question ? JSON.parse(last.question) : null,
-        approvals: last ? this.runs.pendingApprovals(last.id) : [], cost: last?.cost_usd ?? null, modelUsed: last ? modelOf(last) : null,
+        approvals: last ? this.runs.pendingApprovals(last.id) : [], cost: last?.cost_usd ?? null, modelUsed: last ? modelOf(last) : null, modelReal: last?.model ?? null,
         ...(s.type === 'team' ? { team: this.teamView(prId, s) } : {}) };
     });
     return {

@@ -403,6 +403,7 @@ export function summary(r: RunRow) {
     // reprise de session: le run dont la session est continuée (confirmée par le nœud) et le contexte repris; ctxTokens: contexte
     // du fil principal de ce run (dernier message de l'agent)
     reusedFrom: r.reused_from ?? undefined, reuseCtx: r.reused_from ? r.reuse_ctx ?? undefined : undefined, ctxTokens: r.ctx_tokens ?? undefined,
+    model: r.model ?? undefined,   // le modèle exact que la session a eu
   };
 }
 function dockerHostOf(task: string) { try { const h = (JSON.parse(task) as { docker_host?: unknown }).docker_host; return typeof h === 'string' && h ? h : undefined; } catch { return undefined; } }

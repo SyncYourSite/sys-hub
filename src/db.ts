@@ -146,6 +146,8 @@ const MIGRATIONS: [table: string, column: string, ddl: string][] = [
   ['gates', 'direct', 'INT'], ['pipeline_runs', 'direct', 'TEXT'], ['pipeline_runs', 'sync', 'TEXT'], ['pipeline_runs', 'sync_wait', 'TEXT'], ['pipeline_runs', 'delivered', 'TEXT'],
   // permissions avec lesquelles la session a vraiment démarré (dites par claude): auto | list
   ['runs', 'perm', 'TEXT'],
+  // modèle exact que la session a eu (« opus » demandé: claude-opus-5-5…), dit par claude
+  ['runs', 'model', 'TEXT'],
 ];
 
 export class Db {
@@ -157,7 +159,10 @@ export class Db {
     this.raw.exec(SCHEMA);
     for (const [table, column, ddl] of MIGRATIONS) {
       const cols = this.raw.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
-      if (!cols.some(c => c.name === column)) this.raw.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+      if (cols.some(c => c.name === column)) continue;
+      this.raw.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+      // les sessions d'avant cette colonne: leur modèle est dans leur premier événement
+      if (table === 'runs' && column === 'model') this.raw.exec(`UPDATE runs SET model=(SELECT json_extract(e.json,'$.model') FROM run_events e WHERE e.run_id=runs.id AND e.seq<=50 AND e.type='system/init' AND json_valid(e.json) ORDER BY e.seq LIMIT 1)`);
     }
     try { this.raw.exec('CREATE VIRTUAL TABLE IF NOT EXISTS brains_fts USING fts5(path, title, body)'); } catch { /* FTS5 absent */ }
   }

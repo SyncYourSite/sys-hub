@@ -3,6 +3,7 @@ import { S, $, h, fill, svg, api, act, toast, ago, fmtCost, stateChip, confirmDi
 import { questionUI, approvalUI, gateUI, retryUI } from './blocks.js';
 import { renderConsole, composer, agentLabel } from './console.js';
 import { icon, iconOf, purpose, explain, startsWhen, order, explainStuck, isStub, stubNodes, renderFlow, projects, isCommon } from './flow.js';
+import { modelLabel, modelName } from './models.js';
 import { roleExtras } from './agents.js';
 import { bot } from './bot.js';
 import { vscodeHref } from './infra.js';
@@ -268,7 +269,7 @@ function updateWindow(w, s, live) {
   w.vs.classList.toggle('hidden', !href); if (href) w.vs.href = href;
   w.bw.classList.toggle('hidden', !(live && s.type === 'agent' && s.browser && s.runId && run1 && run1.state !== 'pending'));
   const det = live
-    ? s.type === 'team' ? teamDetail(s) : [s.node, s.type === 'agent' ? (s.modelUsed ? `${s.modelUsed}${s.model === 'auto' ? ' (choisi par l\'analyse)' : ''}` : s.model === 'auto' ? 'modèle choisi par l\'analyse' : s.model) : '', fmtCost(s.cost), s.runs && s.runs.length > 1 ? `${s.runs.length} passages` : '', s.state === 'skip' ? 'sautée à ta demande' : '']
+    ? s.type === 'team' ? teamDetail(s) : [s.node, s.type === 'agent' ? (s.modelReal || s.modelUsed ? `${s.modelReal ? modelName(s.modelReal) : modelLabel(s.modelUsed)}${s.model === 'auto' ? ' (choisi par l\'analyse)' : ''}` : s.model === 'auto' ? 'modèle choisi par l\'analyse' : s.model) : '', fmtCost(s.cost), s.runs && s.runs.length > 1 ? `${s.runs.length} passages` : '', s.state === 'skip' ? 'sautée à ta demande' : '']
     : (s.type === 'team' ? [s.node_cap, `${s.agents ?? 3} devs`] : s.type === 'agent' || s.type === 'script' ? [s.node_cap, s.push ? 'push' : '', s.detach ? 'détaché' : ''] : []);
   w.l2.textContent = det.filter(Boolean).join(', '); w.l2.title = w.l2.textContent;
   w.exp.classList.toggle('hidden', !live || !s.runId || s.type === 'team');
@@ -321,7 +322,7 @@ function updateTeam(w, s) {
       h('div', { class: 'tc-top' }, bot(TASK_BOT[st] || 'idle', s.role, 'sm'),
         h('div', { class: 'tc-main' },
           h('div', { class: 'tc-t' }, h('b', { text: t.title }), t.ext && t.ext.url ? h('a', { class: 'tc-ref', href: t.ext.url, target: '_blank', rel: 'noopener noreferrer', title: 'Ouvrir la tâche dans Plane', text: `${t.ext.key || t.ref || 'Plane'} ↗` }) : t.ref ? h('span', { class: 'tc-ref', text: t.ref }) : null),
-          h('div', { class: 'tc-m' }, h('span', { class: `state ${TASK_CHIP[st] || st}`, text: TASK_FR[st] || st }), h('span', { text: [who, t.node, fmtCost(t.cost)].filter(Boolean).join(' · ') }))),
+          h('div', { class: 'tc-m' }, h('span', { class: `state ${TASK_CHIP[st] || st}`, text: TASK_FR[st] || st }), h('span', { text: [who, t.node, t.model ? modelName(t.model) : '', fmtCost(t.cost)].filter(Boolean).join(' · ') }))),
         t.runId && s.browser && ['running', 'waiting_human', 'done', 'failed'].includes(st) ? h('button', { class: 'ghost sm tc-open', title: `Navigateur de test de ce dev, en direct`, onclick: () => openBrowserView(t.runId, `${s.id} · ${t.title}`) }, icon('globe', 'xs'), 'Navigateur') : null,
         t.runId ? h('button', { class: 'ghost sm tc-open', text: 'Console', title: `Console de ce dev (${t.branch})`, onclick: () => S.hooks.openDrawer({ type: 'run', id: t.runId, step: s.id }) }) : null),
       st === 'failed' && t.note ? h('div', { class: 'tc-note', text: t.note }) : null, ask);

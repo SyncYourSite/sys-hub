@@ -130,6 +130,10 @@ commande forcée transporte les ordres, et un journal unique enregistre tout.
   le modèle Claude (Sonnet, Opus, Fable, Haiku) et le niveau d'effort (bas à max) de tous ses agents. Ils passent avant ceux
   des étapes du workflow. Le choix reste sur la tâche ; pendant un lancement, il vaut pour les agents pas encore démarrés et
   ceux que tu relances. Laissés sur « Comme le workflow », rien ne change.
+- **Quel modèle exactement** : un nom court comme « Opus » suit la version de Claude Code de la machine ; le menu dit donc
+  quelle version il donne en ce moment (« Opus 5.5 »). Tu peux aussi choisir une version précise (`claude-opus-5-6`) ; si le
+  Claude Code d'une machine est trop ancien, le hub dit laquelle mettre à jour. Le modèle exact que chaque session a vraiment
+  eu, dit par Claude Code, est affiché sur son terminal, sa console, son étape du workflow et la tâche.
 - **Lancement rapide d'une petite tâche** : « Rapide », à côté de « Lancer », donne toute la demande à un seul dev, puis à
   ta relecture. Le manager, le test et la sécurité sont sautés (une vérification reste quand aucune relecture humaine ne
   la suit), la consigne est courte et l'effort `medium` au plus. Le lancement suivant de la tâche redevient normal.

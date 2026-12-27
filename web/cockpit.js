@@ -14,7 +14,8 @@
 import { S, $, h, fill, api, toast, act, ago, fmtCost, confirmDialog, nodeState, labelFor } from './core.js';
 import { feedOf, loadFeed, questionUI, approvalUI, retryUI } from './blocks.js';
 import { renderConsole, composer, shortPath } from './console.js';
-import { icon, projectLinks, pipesOf, pipeLabel, FAST_TIP, MODELS, EFFORTS } from './flow.js';
+import { icon, projectLinks, pipesOf, pipeLabel, FAST_TIP, EFFORTS } from './flow.js';
+import { modelName, modelPairs } from './models.js';
 import { teamModel, activityOf, botState, GROUPS, confOf, RECENT_MS, pinStore, knownRuns } from './team.js';
 import { renderTeamSide } from './shell.js';
 import { miniBoard, loadTasks } from './tasks.js';
@@ -526,13 +527,14 @@ function updateWin(w, a) {
   if (w.nameSig !== title) { w.nameSig = title; if (short === title) w.name.textContent = title; else fill(w.name, h('span', { class: 'nm-l', text: title }), h('span', { class: 'nm-s', text: short })); }
   const onVm = r.preview && r.previewHost;                       // l'application de test tourne sur la VM Docker; la machine de test l'a construite
   // ce qu'il fait pour la tâche: sa sous-tâche (dev d'équipe), sinon son rôle; le serveur reste écrit (et dans l'info-bulle)
-  const part = onVm ? null : subtaskOf(c, a); const role = [r.role || r.stepId, r.nodeId, r.branch].filter(Boolean).join(' · ');
-  w.sub.textContent = onVm ? `sur ${r.previewHost}` : part ? [part.title, r.nodeId].filter(Boolean).join(' · ') : [r.role || r.stepId, r.nodeId].filter(Boolean).join(' · ');
+  const part = onVm ? null : subtaskOf(c, a); const role = [r.role || r.stepId, r.nodeId, r.model, r.branch].filter(Boolean).join(' · ');
+  const mod = r.model ? modelName(r.model) : '';                  // la version exacte de sa session, dite par Claude Code
+  w.sub.textContent = onVm ? `sur ${r.previewHost}` : part ? [part.title, r.nodeId, mod].filter(Boolean).join(' · ') : [r.role || r.stepId, r.nodeId, mod].filter(Boolean).join(' · ');
   w.sub.title = onVm ? `tourne sur ${r.previewHost}, construite par ${r.nodeId}${r.branch ? ` · ${r.branch}` : ''}` : part ? `${part.title} — ${role}` : role;
-  const partSig = part ? JSON.stringify([part.title, r.nodeId || '', role]) : '';
+  const partSig = part ? JSON.stringify([part.title, r.nodeId || '', mod, role]) : '';
   if (w.partSig !== partSig) {
     w.partSig = partSig; w.part.classList.toggle('hidden', !part); w.part.title = part ? `${part.title} — ${role}` : '';
-    fill(w.part, part ? [h('span', { class: 'pt', text: part.title }), r.nodeId ? h('span', { class: 'pn', text: ` · ${r.nodeId}` }) : null] : null);
+    fill(w.part, part ? [h('span', { class: 'pt', text: part.title }), r.nodeId || mod ? h('span', { class: 'pn', text: [r.nodeId, mod].filter(Boolean).map((x) => ` · ${x}`).join('') }) : null] : null);
   }
   const tgSig = tk ? JSON.stringify([tk.id, tk.key, tk.title, tk.wf, tk.color]) : '';
   if (w.tgSig !== tgSig) { w.tgSig = tgSig; fill(w.tg, tk ? taskChip(tk) : null); w.tg.classList.toggle('hidden', !tk); }
@@ -1158,7 +1160,7 @@ function newTaskDialog(launch = false) {
   const wf = h('select', {}, pipes.map((x) => h('option', { value: x.id, text: pipeLabel(x), selected: x.id === (conf.workflow || (pipes[0] && pipes[0].id)) })));
   // modèle et effort de ses agents: gardés sur la tâche, modifiables ensuite dans sa fiche
   const tune = (id, list) => h('select', { id }, [['', 'Comme le workflow'], ...list].map(([v, text]) => h('option', { value: v, text })));
-  const model = tune('nt-model', MODELS); const effort = tune('nt-effort', EFFORTS);
+  const model = tune('nt-model', modelPairs()); const effort = tune('nt-effort', EFFORTS);
   // un double clic ne crée pas deux tâches; un lancement refusé ne recrée pas la tâche au deuxième essai
   let busy = false; let made = null;
   const go = async (andLaunch, fast = false) => {

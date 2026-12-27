@@ -4,6 +4,7 @@
 import { S, $, h, fill, api, toast, ago, clock, confirmDialog, draft, emptyState, imagePicker, labelFor, thumbs, typing } from './core.js';
 import { imagesReady } from './blocks.js';
 import { icon } from './flow.js';
+import { modelPairs } from './models.js';
 import { buildLog } from './buildlog.js';
 import { shotButton } from './observer.js';
 import { accShell, drawAccounts, drawSims, simShell, unread } from './debugsims.js';
@@ -16,7 +17,6 @@ if (PANEL) document.documentElement.classList.add('dbg-solo');
 const LIVE = ['starting', 'ready'];
 const DEVICES = [['desktop', 'Ordinateur', 'laptop'], ['ipad', 'iPad', 'layout'], ['iphone', 'iPhone', 'phone']];
 const WATCH = [['always', 'En continu', 'Claude regarde l\'écran pendant que tu testes, et à chaque erreur. C\'est ce qui consomme le plus ton usage Claude.'], ['errors', 'À chaque erreur', 'Claude se réveille quand une nouvelle erreur apparaît. Usage modéré.'], ['asked', 'Sur demande', 'Claude n\'agit que quand tu lui écris. Le hub continue de relever les erreurs.']];
-const MODELS = [['sonnet', 'Sonnet (rapide)'], ['opus', 'Opus (plus précis, plus lent)'], ['haiku', 'Haiku (le plus léger)'], ['', 'Celui de la machine']];
 const KIND = { error: 'bolt', console: 'term', request: 'globe', slow: 'clock', container: 'box', down: 'box', found: 'agent', user: 'person' };
 const ASKS = ['Que dois-je tester ensuite ?', 'Teste toi-même le parcours principal', 'Explique la dernière erreur', 'Vérifie cette page sur iPhone'];
 const plural = (n, one, many) => `${n} ${n > 1 ? many : one}`;
@@ -90,7 +90,7 @@ function buildForm(el) {
       h('ul', { class: 'dbg-sims' }, i.sims.map((s) => h('li', {}, h('div', {}, h('b', { text: s.label }), h('span', { class: 'hint', text: s.what })), seg(s.label, [['sim', 'Simulé'], ['real', 'Réel']], () => (f.sims.has(s.id) ? 'sim' : 'real'), (v) => { if (v === 'sim') f.sims.add(s.id); else f.sims.delete(s.id); }))))),
     h('section', { class: 'dbg-card' }, h('h3', { text: 'Variables ENV' }), h('p', { class: 'hint', text: 'Données à l\'application à la place des valeurs habituelles, seulement en mode debug. Mets seulement des clés de test. Le hub les garde pour tes prochaines sessions et ne les réaffiche jamais.' }), h('div', { id: 'dbg-env' })),
     h('section', { class: 'dbg-card' }, h('h3', { text: 'Assistant' }), h('div', { class: 'dbg-f' }, h('span', { class: 'lbl', text: 'Surveillance' }), seg('Surveillance', WATCH.map((w) => [w[0], w[1]]), () => f.watch, (v) => { f.watch = v; sayWhy(); })), why,
-      (() => { const m = h('select', { id: 'dbg-model', onchange: (e) => { f.model = e.target.value; } }, MODELS.map(([v, t]) => h('option', { value: v, selected: f.model === v, text: t }))); return h('div', { class: 'dbg-f' }, labelFor('Modèle', m), m); })(),
+      (() => { const m = h('select', { id: 'dbg-model', onchange: (e) => { f.model = e.target.value; } }, [...modelPairs(f.model), ['', 'Celui de la machine']].map(([v, t]) => h('option', { value: v, selected: f.model === v, text: t }))); return h('div', { class: 'dbg-f' }, labelFor('Modèle', m), m); })(),
       h('label', { class: 'dbg-ck' }, h('input', { type: 'checkbox', id: 'dbg-control', checked: f.control, onchange: (e) => { f.control = e.target.checked; } }), h('span', { text: 'Quand je lui demande, l\'assistant peut prendre le contrôle du navigateur de test' }))),
     h('div', { class: 'dbg-actions' }, go), h('div', { id: 'dbg-past' })));
   drawEnv(i);
